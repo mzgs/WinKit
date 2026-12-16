@@ -32,6 +32,7 @@ typedef enum {
 
 typedef struct {
     const char *settings_path;
+    const char *initial_page;
     bool software_renderer;
 } app_cli_opts;
 

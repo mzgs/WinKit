@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include "app_chrome.h"
 #include "apps_page.h"
+#include "drivers_page.h"
+#include <ctype.h>
 
 #define SIDEBAR_NARROW_BREAKPOINT 640.0f
 
@@ -59,11 +61,33 @@ typedef struct {
 struct app_state {
     app_chrome chrome;
     apps_page_state apps;
+    drivers_page_state drivers;
     app_page active_page;
     bool sidebar_collapsed;
     bool drawer_open;
     app_page_nav page_navs[APP_PAGE_COUNT];
 };
+
+static bool page_name_eq_ci(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static app_page resolve_initial_page(const char *name) {
+    if (!name || !name[0]) return APP_PAGE_APPS;
+    if (page_name_eq_ci(name, "apps")) return APP_PAGE_APPS;
+    if (page_name_eq_ci(name, "tweak")) return APP_PAGE_TWEAK;
+    if (page_name_eq_ci(name, "cleaner")) return APP_PAGE_CLEANER;
+    if (page_name_eq_ci(name, "drivers")) return APP_PAGE_DRIVERS;
+    if (page_name_eq_ci(name, "bloat") || page_name_eq_ci(name, "remove-bloat"))
+        return APP_PAGE_REMOVE_BLOAT;
+    return APP_PAGE_APPS;
+}
 
 static bool is_narrow_viewport(cui_ctx *ui) {
     return ui && cui_viewport_size(ui).x < SIDEBAR_NARROW_BREAKPOINT;
@@ -87,6 +111,8 @@ static void on_find(cui_ctx *ui, void *user) {
     app_state *app = user;
     if (app->active_page == APP_PAGE_APPS) {
         apps_page_focus_search(&app->apps);
+    } else if (app->active_page == APP_PAGE_DRIVERS) {
+        drivers_page_focus_search(&app->drivers);
     } else {
         app_chrome_notify(&app->chrome, ui, "Find triggered.", CUI_TONE_INFO);
     }
@@ -123,6 +149,7 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
         });
     }
     apps_page_provide_palette_commands(&app->apps, builder);
+    drivers_page_provide_palette_commands(&app->drivers, builder);
 }
 
 static const char *sidebar_shortcut_label(const app_state *app, cui_ctx *ui) {
@@ -136,7 +163,9 @@ static void draw_sidebar_items(cui_ctx *ui, app_state *app, const char *group) {
     cui_nav_section(ui, "Tools");
     for (int i = 0; i < APP_PAGE_COUNT; ++i) {
         const app_page_info *page = &k_pages[i];
-        const char *badge = (i == APP_PAGE_APPS) ? apps_page_sidebar_badge(&app->apps) : NULL;
+        const char *badge = NULL;
+        if (i == APP_PAGE_APPS) badge = apps_page_sidebar_badge(&app->apps);
+        else if (i == APP_PAGE_DRIVERS) badge = drivers_page_sidebar_badge(&app->drivers);
         if (cui_nav_item(ui, page->label,
                          .icon = page->icon,
                          .badge = badge,
@@ -175,9 +204,14 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
         }
         cui_separator(ui);
         if (app->active_page == APP_PAGE_APPS) {
+            drivers_page_tick_background(&app->drivers, ui, &app->chrome);
             apps_page_draw(&app->apps, ui, &app->chrome, narrow);
+        } else if (app->active_page == APP_PAGE_DRIVERS) {
+            apps_page_tick_background(&app->apps, ui, &app->chrome);
+            drivers_page_draw(&app->drivers, ui, &app->chrome, narrow);
         } else {
             apps_page_tick_background(&app->apps, ui, &app->chrome);
+            drivers_page_tick_background(&app->drivers, ui, &app->chrome);
             cui_scroll(ui, .id = "page-body", .width = CUI_FILL, .height = CUI_FILL,
                        .pad = narrow ? 16.0f : 28.0f, .gap = 16, .fade_edges = true) {
                 cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
@@ -257,13 +291,16 @@ int main(int argc, char **argv) {
     int exit_code = 0;
     if (!app_chrome_init(&app.chrome, argc, argv, &exit_code))
         return exit_code;
+    app.active_page = resolve_initial_page(app.chrome.cli.initial_page);
     apps_page_init(&app.apps, app.chrome.env_screenshot_mode);
+    drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);
     app_chrome_register_actions(&app.chrome, actions,
                                 sizeof actions / sizeof actions[0], &app);
     app_chrome_set_palette_provider(&app.chrome, provide_palette_commands, &app);
 
     cui_app_desc desc = app_chrome_app_desc(&app.chrome);
     int status = cui_app_run(&desc, frame, &app);
+    drivers_page_shutdown(&app.drivers);
     apps_page_shutdown(&app.apps);
     app_chrome_shutdown(&app.chrome);
     return status;

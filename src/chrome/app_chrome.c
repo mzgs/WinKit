@@ -853,6 +853,7 @@ static bool parse_cli(int argc, char **argv, app_cli_opts *opts, int *exit_code)
                     "Options:\n"
                     "  -h, --help             Show this help message and exit\n"
                     "  -v, --version          Print version information and exit\n"
+                    "  --page <name>          Open directly on a page (apps, tweak, cleaner, drivers, bloat)\n"
                     "  --settings <path>      Use a custom settings.json file\n"
                     "  --software             Force the software renderer\n",
                     argc > 0 && argv[0] ? argv[0] : APP_NAME);
@@ -866,6 +867,21 @@ static bool parse_cli(int argc, char **argv, app_cli_opts *opts, int *exit_code)
         }
         if (strcmp(arg, "--software") == 0) {
             opts->software_renderer = true;
+            continue;
+        }
+        const char *page_arg = NULL;
+        if (strcmp(arg, "--page") == 0) {
+            page_arg = (i + 1 < argc) ? argv[++i] : "";
+        } else if (strncmp(arg, "--page=", 7) == 0) {
+            page_arg = arg + 7;
+        }
+        if (page_arg) {
+            if (!page_arg[0]) {
+                fprintf(stderr, "Missing value for --page\n");
+                if (exit_code) *exit_code = 2;
+                return false;
+            }
+            opts->initial_page = page_arg;
             continue;
         }
         const char *settings_arg = NULL;

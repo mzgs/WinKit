@@ -91,8 +91,15 @@ add_library(app_apps STATIC
 target_include_directories(app_apps PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
 target_link_libraries(app_apps PUBLIC app_chrome PRIVATE app_common windowscodecs winhttp shell32 ole32 uuid)
 
+add_library(app_drivers STATIC
+    src/drivers/drivers_model.c
+    src/drivers/drivers_service.c
+    src/drivers/drivers_page.c)
+target_include_directories(app_drivers PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers")
+target_link_libraries(app_drivers PUBLIC app_chrome PRIVATE app_common setupapi cfgmgr32 advapi32 ole32 oleaut32 shell32 uuid)
+
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_apps app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_apps app_drivers app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -149,6 +156,10 @@ if(BUILD_TESTING)
     add_executable(apps_tests tests/apps_tests.c)
     target_link_libraries(apps_tests PRIVATE app_apps app_common)
     add_test(NAME apps_tests COMMAND apps_tests)
+
+    add_executable(drivers_tests tests/drivers_tests.c)
+    target_link_libraries(drivers_tests PRIVATE app_drivers app_common)
+    add_test(NAME drivers_tests COMMAND drivers_tests)
 
     add_test(NAME window_smoke COMMAND ${CMAKE_COMMAND} -E env
         "CUI_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window-smoke.png"
