@@ -1,0 +1,69 @@
+#ifndef WINKIT_WINGET_PARSER_H
+#define WINKIT_WINGET_PARSER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+enum {
+    WINGET_NAME_MAX = 160,
+    WINGET_ID_MAX = 160,
+    WINGET_VERSION_MAX = 64,
+    WINGET_SOURCE_MAX = 32,
+    WINGET_MATCH_MAX = 96,
+};
+
+typedef struct {
+    char name[WINGET_NAME_MAX];
+    char id[WINGET_ID_MAX];
+    char version[WINGET_VERSION_MAX];
+    char available[WINGET_VERSION_MAX];
+    char source[WINGET_SOURCE_MAX];
+    char match[WINGET_MATCH_MAX];
+    bool explicit_target;
+} winget_package;
+
+typedef struct {
+    winget_package *items;
+    size_t count;
+    size_t capacity;
+    bool truncated;
+} winget_package_list;
+
+typedef enum {
+    WINGET_PARSE_LIST = 0,
+    WINGET_PARSE_UPGRADE,
+    WINGET_PARSE_SEARCH,
+} winget_parse_mode;
+
+void winget_package_list_init(winget_package_list *list);
+void winget_package_list_clear(winget_package_list *list);
+void winget_package_list_free(winget_package_list *list);
+bool winget_package_list_push(winget_package_list *list, const winget_package *pkg);
+
+/* Parse fixed-column UTF-8 output from `winget list`, `winget upgrade`, or `winget search`. */
+bool winget_parse_table_output(const char *raw_output, winget_parse_mode mode,
+                               winget_package_list *out);
+
+/* Extract version string from `winget --version` output (e.g. "v1.30.320"). */
+bool winget_parse_version_output(const char *raw_output, char *version_out, size_t cap);
+
+/* Validation and safe Windows command-line construction. */
+bool winget_is_valid_package_id(const char *id);
+bool winget_is_valid_source(const char *source);
+bool winget_format_win32_arg(const char *arg, char *out, size_t cap);
+
+bool winget_build_list_cmdline(char *out, size_t cap);
+bool winget_build_upgrade_list_cmdline(char *out, size_t cap);
+bool winget_build_search_cmdline(const char *query, const char *source, int count,
+                                 char *out, size_t cap);
+bool winget_build_install_cmdline(const char *id, const char *source, bool silent,
+                                  char *out, size_t cap);
+bool winget_build_upgrade_cmdline(const char *id, const char *source, bool silent,
+                                  char *out, size_t cap);
+bool winget_build_uninstall_cmdline(const char *id, const char *source, bool silent,
+                                    char *out, size_t cap);
+
+/* Case-insensitive ASCII equality helper for winget IDs and sources. */
+bool winget_str_eq_ci(const char *a, const char *b);
+
+#endif

@@ -1,0 +1,1147 @@
+#include "winget_service.h"
+#include "app_log.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#include <windows.h>
+
+enum {
+    OUTPUT_RING_CAP = 128 * 1024,
+    JOB_EVENT_CAP = 64,
+    CAPTURE_MAX_BYTES = 4 * 1024 * 1024,
+};
+
+struct winget_service {
+    CRITICAL_SECTION mu;
+    bool shutdown;
+
+    HANDLE ev_inventory;
+    HANDLE ev_search;
+    HANDLE ev_queue;
+    HANDLE th_inventory;
+    HANDLE th_search;
+    HANDLE th_queue;
+
+    wchar_t winget_exe[MAX_PATH];
+    bool has_winget_exe;
+
+    /* Availability & inventory */
+    winget_availability availability;
+    char winget_version[64];
+    bool inventory_requested;
+    bool inventory_busy;
+    bool inventory_loaded;
+    char inventory_error[160];
+    uint64_t inventory_generation;
+    winget_package_list installed;
+    winget_package_list updates;
+    HANDLE active_inv_proc;
+
+    /* Search */
+    bool search_requested;
+    bool search_cancel;
+    bool search_busy;
+    bool search_completed;
+    char pending_search_query[WINGET_SEARCH_QUERY_MAX];
+    char pending_search_source[WINGET_SOURCE_MAX];
+    char active_search_query[WINGET_SEARCH_QUERY_MAX];
+    char search_error[160];
+    uint64_t search_generation;
+    winget_package_list search_results;
+    HANDLE active_search_proc;
+
+    /* Action queue */
+    winget_job jobs[WINGET_MAX_JOBS];
+    size_t job_count;
+    uint64_t next_job_id;
+    uint64_t queue_generation;
+    bool queue_running;
+    bool cancel_current_job;
+    HANDLE active_job_proc;
+
+    /* Job completion events for UI toasts */
+    winget_job events[JOB_EVENT_CAP];
+    size_t event_head;
+    size_t event_count;
+
+    /* Live output ring buffer for UI terminal */
+    char output_buf[OUTPUT_RING_CAP];
+    size_t output_head;
+    size_t output_len;
+};
+
+static void lock_svc(winget_service *s) { EnterCriticalSection(&s->mu); }
+static void unlock_svc(winget_service *s) { LeaveCriticalSection(&s->mu); }
+
+static void output_push_locked(winget_service *s, const char *data, size_t len) {
+    if (!data || len == 0) return;
+    if (len >= OUTPUT_RING_CAP) {
+        data += (len - OUTPUT_RING_CAP);
+        len = OUTPUT_RING_CAP;
+        s->output_head = 0;
+        s->output_len = 0;
+    }
+    if (s->output_len + len > OUTPUT_RING_CAP) {
+        size_t drop = (s->output_len + len) - OUTPUT_RING_CAP;
+        s->output_head = (s->output_head + drop) % OUTPUT_RING_CAP;
+        s->output_len -= drop;
+    }
+    size_t write_pos = (s->output_head + s->output_len) % OUTPUT_RING_CAP;
+    size_t first = OUTPUT_RING_CAP - write_pos;
+    if (first > len) first = len;
+    memcpy(s->output_buf + write_pos, data, first);
+    if (len > first) {
+        memcpy(s->output_buf, data + first, len - first);
+    }
+    s->output_len += len;
+}
+
+static void output_push(winget_service *s, const char *data, size_t len) {
+    lock_svc(s);
+    output_push_locked(s, data, len);
+    unlock_svc(s);
+}
+
+static void output_printf(winget_service *s, const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    size_t len = (size_t)n;
+    if (len >= sizeof buf) len = sizeof buf - 1;
+    output_push(s, buf, len);
+}
+
+static void event_push_locked(winget_service *s, const winget_job *job) {
+    if (s->event_count >= JOB_EVENT_CAP) {
+        s->event_head = (s->event_head + 1) % JOB_EVENT_CAP;
+        s->event_count--;
+    }
+    size_t idx = (s->event_head + s->event_count) % JOB_EVENT_CAP;
+    s->events[idx] = *job;
+    s->event_count++;
+}
+
+static bool resolve_winget_exe(wchar_t *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = L'\0';
+    DWORD n = SearchPathW(NULL, L"winget.exe", NULL, (DWORD)cap, out, NULL);
+    if (n > 0 && n < cap) return true;
+
+    wchar_t local_app[MAX_PATH];
+    DWORD env_n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+    if (env_n > 0 && env_n < MAX_PATH) {
+        int written = _snwprintf(out, cap, L"%ls\\Microsoft\\WindowsApps\\winget.exe", local_app);
+        if (written > 0 && (size_t)written < cap) {
+            DWORD attrs = GetFileAttributesW(out);
+            if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                return true;
+            }
+        }
+    }
+    out[0] = L'\0';
+    return false;
+}
+
+typedef bool (*proc_cancel_fn)(void *user);
+typedef void (*proc_chunk_fn)(const char *data, size_t len, void *user);
+
+typedef struct {
+    bool started;
+    bool cancelled;
+    DWORD exit_code;
+    DWORD win32_err;
+} proc_run_result;
+
+static proc_run_result run_winget_process(winget_service *s, const char *cmdline_utf8,
+                                          HANDLE *active_proc_slot,
+                                          proc_cancel_fn should_cancel,
+                                          proc_chunk_fn on_chunk, void *user) {
+    proc_run_result res = { 0 };
+    wchar_t exe_path[MAX_PATH] = { 0 };
+    bool have_exe = false;
+
+    lock_svc(s);
+    if (s->has_winget_exe) {
+        wcsncpy(exe_path, s->winget_exe, MAX_PATH - 1);
+        have_exe = true;
+    }
+    unlock_svc(s);
+
+    if (!have_exe) {
+        if (resolve_winget_exe(exe_path, MAX_PATH)) {
+            lock_svc(s);
+            wcsncpy(s->winget_exe, exe_path, MAX_PATH - 1);
+            s->has_winget_exe = true;
+            unlock_svc(s);
+            have_exe = true;
+        }
+    }
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, cmdline_utf8, -1, NULL, 0);
+    if (wlen <= 0) {
+        res.win32_err = ERROR_INVALID_PARAMETER;
+        return res;
+    }
+    wchar_t *wcmd = malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wcmd) {
+        res.win32_err = ERROR_OUTOFMEMORY;
+        return res;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, cmdline_utf8, -1, wcmd, wlen);
+
+    SECURITY_ATTRIBUTES sa = {
+        .nLength = sizeof sa,
+        .lpSecurityDescriptor = NULL,
+        .bInheritHandle = TRUE,
+    };
+    HANDLE read_pipe = NULL;
+    HANDLE write_pipe = NULL;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+        res.win32_err = GetLastError();
+        free(wcmd);
+        return res;
+    }
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = write_pipe;
+    si.hStdError = write_pipe;
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+
+    BOOL ok = CreateProcessW(have_exe ? exe_path : NULL, wcmd,
+                             NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                             NULL, NULL, &si, &pi);
+    DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(write_pipe);
+    free(wcmd);
+
+    if (!ok) {
+        CloseHandle(read_pipe);
+        res.win32_err = err;
+        return res;
+    }
+
+    res.started = true;
+    lock_svc(s);
+    if (active_proc_slot) *active_proc_slot = pi.hProcess;
+    unlock_svc(s);
+
+    char chunk[4096];
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(read_pipe, NULL, 0, NULL, &avail, NULL)) {
+            break;
+        }
+        if (avail > 0) {
+            DWORD to_read = avail < (DWORD)sizeof chunk ? avail : (DWORD)sizeof chunk;
+            DWORD got = 0;
+            if (!ReadFile(read_pipe, chunk, to_read, &got, NULL) || got == 0) {
+                break;
+            }
+            if (on_chunk) on_chunk(chunk, (size_t)got, user);
+            if (should_cancel && should_cancel(s)) {
+                TerminateProcess(pi.hProcess, 1);
+                res.cancelled = true;
+                break;
+            }
+            continue;
+        }
+        if (should_cancel && should_cancel(s)) {
+            TerminateProcess(pi.hProcess, 1);
+            res.cancelled = true;
+            break;
+        }
+        DWORD wait = WaitForSingleObject(pi.hProcess, 40);
+        if (wait == WAIT_OBJECT_0) {
+            if (PeekNamedPipe(read_pipe, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                continue;
+            }
+            break;
+        }
+    }
+
+    WaitForSingleObject(pi.hProcess, 500);
+    DWORD code = 1;
+    if (GetExitCodeProcess(pi.hProcess, &code)) {
+        res.exit_code = code;
+    }
+
+    lock_svc(s);
+    if (active_proc_slot && *active_proc_slot == pi.hProcess) {
+        *active_proc_slot = NULL;
+    }
+    unlock_svc(s);
+
+    CloseHandle(read_pipe);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return res;
+}
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} capture_buf;
+
+static void capture_chunk(const char *chunk, size_t len, void *user) {
+    capture_buf *cb = user;
+    if (!cb || len == 0 || cb->len >= CAPTURE_MAX_BYTES) return;
+    if (cb->len + len > CAPTURE_MAX_BYTES) {
+        len = CAPTURE_MAX_BYTES - cb->len;
+    }
+    if (cb->len + len + 1 > cb->cap) {
+        size_t next = cb->cap ? cb->cap * 2 : 16384;
+        while (next < cb->len + len + 1) next *= 2;
+        if (next > CAPTURE_MAX_BYTES + 1) next = CAPTURE_MAX_BYTES + 1;
+        char *grown = realloc(cb->data, next);
+        if (!grown) return;
+        cb->data = grown;
+        cb->cap = next;
+    }
+    memcpy(cb->data + cb->len, chunk, len);
+    cb->len += len;
+    cb->data[cb->len] = '\0';
+}
+
+static bool inv_should_cancel(void *user) {
+    winget_service *s = user;
+    lock_svc(s);
+    bool cancel = s->shutdown;
+    unlock_svc(s);
+    return cancel;
+}
+
+static bool search_should_cancel(void *user) {
+    winget_service *s = user;
+    lock_svc(s);
+    bool cancel = s->shutdown || s->search_cancel;
+    unlock_svc(s);
+    return cancel;
+}
+
+static bool job_should_cancel(void *user) {
+    winget_service *s = user;
+    lock_svc(s);
+    bool cancel = s->shutdown || s->cancel_current_job;
+    unlock_svc(s);
+    return cancel;
+}
+
+static void stream_job_chunk(const char *chunk, size_t len, void *user) {
+    winget_service *s = user;
+    output_push(s, chunk, len);
+}
+
+static bool copy_package_list(const winget_package_list *src, winget_package_list *dst) {
+    if (!src || !dst) return false;
+    winget_package_list_clear(dst);
+    dst->truncated = src->truncated;
+    for (size_t i = 0; i < src->count; ++i) {
+        if (!winget_package_list_push(dst, &src->items[i])) return false;
+    }
+    return true;
+}
+
+/* Merge upgrade info into installed entries so Installed/Catalog stay consistent with Updates. */
+static void merge_upgrades_into_installed(winget_package_list *installed,
+                                          const winget_package_list *upgrades) {
+    for (size_t u = 0; u < upgrades->count; ++u) {
+        const winget_package *up = &upgrades->items[u];
+        for (size_t i = 0; i < installed->count; ++i) {
+            winget_package *inst = &installed->items[i];
+            if (winget_str_eq_ci(inst->id, up->id)) {
+                if (up->available[0]) {
+                    snprintf(inst->available, sizeof inst->available, "%s", up->available);
+                }
+                if (up->explicit_target) inst->explicit_target = true;
+            }
+        }
+    }
+}
+
+static void run_inventory_refresh(winget_service *s) {
+    lock_svc(s);
+    if (s->availability == WINGET_AVAIL_UNKNOWN || s->availability == WINGET_AVAIL_UNAVAILABLE) {
+        s->availability = WINGET_AVAIL_CHECKING;
+    }
+    s->inventory_busy = true;
+    s->inventory_error[0] = '\0';
+    bool need_version = !s->winget_version[0];
+    unlock_svc(s);
+
+    if (need_version) {
+        capture_buf vbuf = { 0 };
+        proc_run_result vres = run_winget_process(
+            s, "winget.exe --version", &s->active_inv_proc,
+            inv_should_cancel, capture_chunk, &vbuf);
+        if (vres.cancelled) {
+            free(vbuf.data);
+            return;
+        }
+        char ver[64] = "";
+        bool ok = vres.started && vres.exit_code == 0 &&
+                  winget_parse_version_output(vbuf.data ? vbuf.data : "", ver, sizeof ver);
+        free(vbuf.data);
+
+        if (!ok) {
+            lock_svc(s);
+            s->availability = WINGET_AVAIL_UNAVAILABLE;
+            s->inventory_busy = false;
+            snprintf(s->inventory_error, sizeof s->inventory_error,
+                     "Windows Package Manager (winget) was not found.");
+            s->inventory_generation++;
+            unlock_svc(s);
+            app_log_warn("winget not available (started=%d, err=%lu)",
+                         vres.started ? 1 : 0, (unsigned long)vres.win32_err);
+            return;
+        }
+
+        lock_svc(s);
+        s->availability = WINGET_AVAIL_READY;
+        snprintf(s->winget_version, sizeof s->winget_version, "%s", ver);
+        unlock_svc(s);
+        app_log_info("Detected winget %s", ver);
+    }
+
+    /* Step 1: winget list */
+    char list_cmd[256];
+    winget_build_list_cmdline(list_cmd, sizeof list_cmd);
+    capture_buf lbuf = { 0 };
+    proc_run_result lres = run_winget_process(
+        s, list_cmd, &s->active_inv_proc,
+        inv_should_cancel, capture_chunk, &lbuf);
+    if (lres.cancelled) {
+        free(lbuf.data);
+        return;
+    }
+
+    winget_package_list installed;
+    winget_package_list_init(&installed);
+    winget_package_list preliminary_updates;
+    winget_package_list_init(&preliminary_updates);
+
+    if (lres.started) {
+        winget_parse_table_output(lbuf.data ? lbuf.data : "", WINGET_PARSE_LIST, &installed);
+        for (size_t i = 0; i < installed.count; ++i) {
+            if (installed.items[i].available[0]) {
+                winget_package_list_push(&preliminary_updates, &installed.items[i]);
+            }
+        }
+    }
+    free(lbuf.data);
+
+    if (!lres.started) {
+        winget_package_list_free(&installed);
+        winget_package_list_free(&preliminary_updates);
+        lock_svc(s);
+        s->availability = WINGET_AVAIL_UNAVAILABLE;
+        s->inventory_busy = false;
+        snprintf(s->inventory_error, sizeof s->inventory_error, "Could not launch winget.");
+        s->inventory_generation++;
+        unlock_svc(s);
+        return;
+    }
+
+    /* Publish installed apps immediately so the UI feels snappy while upgrade check runs. */
+    lock_svc(s);
+    s->availability = WINGET_AVAIL_READY;
+    winget_package_list_free(&s->installed);
+    s->installed = installed;
+    if (!s->inventory_loaded) {
+        winget_package_list_free(&s->updates);
+        s->updates = preliminary_updates;
+    } else {
+        winget_package_list_free(&preliminary_updates);
+    }
+    s->inventory_loaded = true;
+    s->inventory_generation++;
+    unlock_svc(s);
+
+    /* Step 2: winget upgrade */
+    char upg_cmd[256];
+    winget_build_upgrade_list_cmdline(upg_cmd, sizeof upg_cmd);
+    capture_buf ubuf = { 0 };
+    proc_run_result ures = run_winget_process(
+        s, upg_cmd, &s->active_inv_proc,
+        inv_should_cancel, capture_chunk, &ubuf);
+    if (ures.cancelled) {
+        free(ubuf.data);
+        return;
+    }
+
+    winget_package_list upgrades;
+    winget_package_list_init(&upgrades);
+    if (ures.started) {
+        winget_parse_table_output(ubuf.data ? ubuf.data : "", WINGET_PARSE_UPGRADE, &upgrades);
+    }
+    free(ubuf.data);
+
+    lock_svc(s);
+    merge_upgrades_into_installed(&s->installed, &upgrades);
+    winget_package_list_free(&s->updates);
+    s->updates = upgrades;
+    s->inventory_busy = false;
+    s->inventory_loaded = true;
+    s->inventory_generation++;
+    unlock_svc(s);
+}
+
+static DWORD WINAPI inventory_thread_main(LPVOID param) {
+    winget_service *s = param;
+    for (;;) {
+        WaitForSingleObject(s->ev_inventory, INFINITE);
+        for (;;) {
+            lock_svc(s);
+            if (s->shutdown) {
+                unlock_svc(s);
+                return 0;
+            }
+            bool do_work = s->inventory_requested;
+            s->inventory_requested = false;
+            unlock_svc(s);
+
+            if (!do_work) break;
+            run_inventory_refresh(s);
+        }
+    }
+}
+
+static void run_search_query(winget_service *s, const char *query, const char *source) {
+    char cmd[512];
+    if (!winget_build_search_cmdline(query, source, 50, cmd, sizeof cmd)) {
+        lock_svc(s);
+        s->search_busy = false;
+        s->search_completed = true;
+        snprintf(s->search_error, sizeof s->search_error, "Invalid search query.");
+        s->search_generation++;
+        unlock_svc(s);
+        return;
+    }
+
+    capture_buf buf = { 0 };
+    proc_run_result res = run_winget_process(
+        s, cmd, &s->active_search_proc,
+        search_should_cancel, capture_chunk, &buf);
+
+    if (res.cancelled) {
+        free(buf.data);
+        return;
+    }
+
+    winget_package_list parsed;
+    winget_package_list_init(&parsed);
+    if (res.started && buf.data) {
+        winget_parse_table_output(buf.data, WINGET_PARSE_SEARCH, &parsed);
+    }
+    free(buf.data);
+
+    lock_svc(s);
+    if (!s->search_requested && !s->shutdown) {
+        winget_package_list_free(&s->search_results);
+        s->search_results = parsed;
+        s->search_busy = false;
+        s->search_completed = true;
+        if (!res.started) {
+            snprintf(s->search_error, sizeof s->search_error, "Could not launch winget search.");
+        } else if (res.exit_code != 0 && res.exit_code != 0x8A150014u && parsed.count == 0) {
+            winget_format_exit_error((int)res.exit_code, s->search_error, sizeof s->search_error);
+        } else {
+            s->search_error[0] = '\0';
+        }
+        s->search_generation++;
+    } else {
+        winget_package_list_free(&parsed);
+    }
+    unlock_svc(s);
+}
+
+static DWORD WINAPI search_thread_main(LPVOID param) {
+    winget_service *s = param;
+    for (;;) {
+        WaitForSingleObject(s->ev_search, INFINITE);
+        for (;;) {
+            char query[WINGET_SEARCH_QUERY_MAX] = "";
+            char source[WINGET_SOURCE_MAX] = "";
+            lock_svc(s);
+            if (s->shutdown) {
+                unlock_svc(s);
+                return 0;
+            }
+            bool do_work = s->search_requested;
+            if (do_work) {
+                s->search_requested = false;
+                s->search_cancel = false;
+                s->search_busy = true;
+                s->search_error[0] = '\0';
+                snprintf(query, sizeof query, "%s", s->pending_search_query);
+                snprintf(source, sizeof source, "%s", s->pending_search_source);
+                snprintf(s->active_search_query, sizeof s->active_search_query, "%s", query);
+            }
+            unlock_svc(s);
+
+            if (!do_work) break;
+            run_search_query(s, query, source);
+        }
+    }
+}
+
+static const char *job_verb_label(winget_job_kind kind) {
+    switch (kind) {
+    case WINGET_JOB_INSTALL: return "Installing";
+    case WINGET_JOB_UPGRADE: return "Upgrading";
+    case WINGET_JOB_UNINSTALL: return "Uninstalling";
+    default: return "Processing";
+    }
+}
+
+static DWORD WINAPI queue_thread_main(LPVOID param) {
+    winget_service *s = param;
+    for (;;) {
+        WaitForSingleObject(s->ev_queue, INFINITE);
+        bool did_any_success = false;
+        for (;;) {
+            winget_job job;
+            memset(&job, 0, sizeof job);
+            bool found = false;
+
+            lock_svc(s);
+            if (s->shutdown) {
+                unlock_svc(s);
+                return 0;
+            }
+            for (size_t i = 0; i < s->job_count; ++i) {
+                if (s->jobs[i].status == WINGET_JOB_QUEUED) {
+                    s->jobs[i].status = WINGET_JOB_RUNNING;
+                    s->jobs[i].exit_code = 0;
+                    s->jobs[i].error[0] = '\0';
+                    s->cancel_current_job = false;
+                    s->queue_running = true;
+                    s->queue_generation++;
+                    job = s->jobs[i];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                s->queue_running = false;
+                s->queue_generation++;
+            }
+            unlock_svc(s);
+
+            if (!found) break;
+
+            char cmd[1024];
+            bool cmd_ok = false;
+            if (job.kind == WINGET_JOB_INSTALL) {
+                cmd_ok = winget_build_install_cmdline(job.pkg_id, job.source, job.silent, cmd, sizeof cmd);
+            } else if (job.kind == WINGET_JOB_UPGRADE) {
+                cmd_ok = winget_build_upgrade_cmdline(job.pkg_id, job.source, job.silent, cmd, sizeof cmd);
+            } else {
+                cmd_ok = winget_build_uninstall_cmdline(job.pkg_id, job.source, job.silent, cmd, sizeof cmd);
+            }
+
+            if (!cmd_ok) {
+                output_printf(s, "\x1b[31mError: invalid package arguments for %s (%s)\x1b[0m\n\n",
+                              job.name, job.pkg_id);
+                lock_svc(s);
+                for (size_t i = 0; i < s->job_count; ++i) {
+                    if (s->jobs[i].job_id == job.job_id) {
+                        s->jobs[i].status = WINGET_JOB_FAILED;
+                        snprintf(s->jobs[i].error, sizeof s->jobs[i].error, "Invalid package identifier.");
+                        event_push_locked(s, &s->jobs[i]);
+                        break;
+                    }
+                }
+                s->queue_generation++;
+                unlock_svc(s);
+                continue;
+            }
+
+            output_printf(s, "\x1b[1;36m==> %s %s (%s)\x1b[0m\n\x1b[2m$ %s\x1b[0m\n",
+                          job_verb_label(job.kind), job.name, job.pkg_id, cmd);
+            app_log_info("Running winget job #%llu: %s", (unsigned long long)job.job_id, cmd);
+
+            proc_run_result res = run_winget_process(
+                s, cmd, &s->active_job_proc,
+                job_should_cancel, stream_job_chunk, s);
+
+            winget_job_status final_status = WINGET_JOB_FAILED;
+            char err_msg[160] = "";
+            if (res.cancelled) {
+                final_status = WINGET_JOB_CANCELLED;
+                snprintf(err_msg, sizeof err_msg, "Cancelled.");
+                output_printf(s, "\n\x1b[33m× Cancelled: %s\x1b[0m\n\n", job.name);
+            } else if (!res.started) {
+                final_status = WINGET_JOB_FAILED;
+                snprintf(err_msg, sizeof err_msg, "Could not launch winget.");
+                output_printf(s, "\n\x1b[31m✗ Failed to launch winget (Win32 error %lu)\x1b[0m\n\n",
+                              (unsigned long)res.win32_err);
+            } else if (res.exit_code == 0 || res.exit_code == ERROR_SUCCESS_REBOOT_REQUIRED) {
+                final_status = WINGET_JOB_SUCCEEDED;
+                did_any_success = true;
+                if (res.exit_code == ERROR_SUCCESS_REBOOT_REQUIRED) {
+                    snprintf(err_msg, sizeof err_msg, "Restart required to complete.");
+                    output_printf(s, "\n\x1b[32m✓ Completed (restart required): %s\x1b[0m\n\n", job.name);
+                } else {
+                    output_printf(s, "\n\x1b[32m✓ Completed: %s\x1b[0m\n\n", job.name);
+                }
+            } else if (res.exit_code == 0x8A15002Bu || res.exit_code == 0x8A15002Cu) {
+                /* Already installed / already up to date */
+                final_status = WINGET_JOB_SUCCEEDED;
+                did_any_success = true;
+                snprintf(err_msg, sizeof err_msg, "Already up to date.");
+                output_printf(s, "\n\x1b[32m✓ Already up to date: %s\x1b[0m\n\n", job.name);
+            } else {
+                final_status = WINGET_JOB_FAILED;
+                winget_format_exit_error((int)res.exit_code, err_msg, sizeof err_msg);
+                output_printf(s, "\n\x1b[31m✗ Failed: %s — %s\x1b[0m\n\n", job.name, err_msg);
+            }
+
+            lock_svc(s);
+            for (size_t i = 0; i < s->job_count; ++i) {
+                if (s->jobs[i].job_id == job.job_id) {
+                    s->jobs[i].status = final_status;
+                    s->jobs[i].exit_code = (int)res.exit_code;
+                    snprintf(s->jobs[i].error, sizeof s->jobs[i].error, "%s", err_msg);
+                    event_push_locked(s, &s->jobs[i]);
+                    break;
+                }
+            }
+            s->queue_generation++;
+            unlock_svc(s);
+        }
+
+        if (did_any_success) {
+            lock_svc(s);
+            bool alive = !s->shutdown;
+            if (alive) s->inventory_requested = true;
+            unlock_svc(s);
+            if (alive) SetEvent(s->ev_inventory);
+        }
+    }
+}
+
+winget_service *winget_service_create(void) {
+    winget_service *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    InitializeCriticalSection(&s->mu);
+    winget_package_list_init(&s->installed);
+    winget_package_list_init(&s->updates);
+    winget_package_list_init(&s->search_results);
+    s->next_job_id = 1;
+
+    s->ev_inventory = CreateEventW(NULL, FALSE, FALSE, NULL);
+    s->ev_search = CreateEventW(NULL, FALSE, FALSE, NULL);
+    s->ev_queue = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!s->ev_inventory || !s->ev_search || !s->ev_queue) {
+        winget_service_destroy(s);
+        return NULL;
+    }
+
+    s->th_inventory = CreateThread(NULL, 0, inventory_thread_main, s, 0, NULL);
+    s->th_search = CreateThread(NULL, 0, search_thread_main, s, 0, NULL);
+    s->th_queue = CreateThread(NULL, 0, queue_thread_main, s, 0, NULL);
+    if (!s->th_inventory || !s->th_search || !s->th_queue) {
+        winget_service_destroy(s);
+        return NULL;
+    }
+    return s;
+}
+
+void winget_service_destroy(winget_service *svc) {
+    if (!svc) return;
+
+    lock_svc(svc);
+    svc->shutdown = true;
+    svc->cancel_current_job = true;
+    svc->search_cancel = true;
+    if (svc->active_inv_proc) TerminateProcess(svc->active_inv_proc, 1);
+    if (svc->active_search_proc) TerminateProcess(svc->active_search_proc, 1);
+    if (svc->active_job_proc) TerminateProcess(svc->active_job_proc, 1);
+    unlock_svc(svc);
+
+    if (svc->ev_inventory) SetEvent(svc->ev_inventory);
+    if (svc->ev_search) SetEvent(svc->ev_search);
+    if (svc->ev_queue) SetEvent(svc->ev_queue);
+
+    HANDLE threads[3];
+    DWORD count = 0;
+    if (svc->th_inventory) threads[count++] = svc->th_inventory;
+    if (svc->th_search) threads[count++] = svc->th_search;
+    if (svc->th_queue) threads[count++] = svc->th_queue;
+    if (count > 0) {
+        WaitForMultipleObjects(count, threads, TRUE, 2000);
+    }
+
+    if (svc->th_inventory) CloseHandle(svc->th_inventory);
+    if (svc->th_search) CloseHandle(svc->th_search);
+    if (svc->th_queue) CloseHandle(svc->th_queue);
+    if (svc->ev_inventory) CloseHandle(svc->ev_inventory);
+    if (svc->ev_search) CloseHandle(svc->ev_search);
+    if (svc->ev_queue) CloseHandle(svc->ev_queue);
+
+    winget_package_list_free(&svc->installed);
+    winget_package_list_free(&svc->updates);
+    winget_package_list_free(&svc->search_results);
+    DeleteCriticalSection(&svc->mu);
+    free(svc);
+}
+
+void winget_service_request_refresh(winget_service *svc) {
+    if (!svc) return;
+    lock_svc(svc);
+    if (!svc->shutdown) {
+        svc->inventory_requested = true;
+        svc->inventory_busy = true;
+        if (svc->availability == WINGET_AVAIL_UNKNOWN ||
+            svc->availability == WINGET_AVAIL_UNAVAILABLE) {
+            svc->availability = WINGET_AVAIL_CHECKING;
+        }
+    }
+    unlock_svc(svc);
+    SetEvent(svc->ev_inventory);
+}
+
+bool winget_service_request_search(winget_service *svc, const char *query, const char *source) {
+    if (!svc || !query) return false;
+    while (*query == ' ' || *query == '\t') ++query;
+    if (!query[0]) return false;
+
+    lock_svc(svc);
+    if (svc->shutdown) {
+        unlock_svc(svc);
+        return false;
+    }
+    snprintf(svc->pending_search_query, sizeof svc->pending_search_query, "%s", query);
+    snprintf(svc->pending_search_source, sizeof svc->pending_search_source, "%s",
+             (source && source[0]) ? source : "");
+    svc->search_requested = true;
+    svc->search_cancel = true;
+    svc->search_busy = true;
+    svc->search_error[0] = '\0';
+    if (svc->active_search_proc) {
+        TerminateProcess(svc->active_search_proc, 1);
+    }
+    unlock_svc(svc);
+
+    SetEvent(svc->ev_search);
+    return true;
+}
+
+bool winget_service_enqueue(winget_service *svc, winget_job_kind kind,
+                            const char *pkg_id, const char *name,
+                            const char *source, bool silent, uint64_t *job_id_out) {
+    if (!svc || !winget_is_valid_package_id(pkg_id)) return false;
+    if (source && source[0] && !winget_is_valid_source(source)) source = "";
+
+    lock_svc(svc);
+    if (svc->shutdown) {
+        unlock_svc(svc);
+        return false;
+    }
+
+    /* Deduplicate against active/queued jobs for the same package ID. */
+    for (size_t i = 0; i < svc->job_count; ++i) {
+        const winget_job *j = &svc->jobs[i];
+        if ((j->status == WINGET_JOB_QUEUED || j->status == WINGET_JOB_RUNNING) &&
+            winget_str_eq_ci(j->pkg_id, pkg_id)) {
+            unlock_svc(svc);
+            return false;
+        }
+    }
+
+    /* If queue array is full, reclaim the oldest finished job first. */
+    if (svc->job_count >= WINGET_MAX_JOBS) {
+        size_t evict = WINGET_MAX_JOBS;
+        for (size_t i = 0; i < svc->job_count; ++i) {
+            if (svc->jobs[i].status != WINGET_JOB_QUEUED &&
+                svc->jobs[i].status != WINGET_JOB_RUNNING) {
+                evict = i;
+                break;
+            }
+        }
+        if (evict >= WINGET_MAX_JOBS) {
+            unlock_svc(svc);
+            return false;
+        }
+        memmove(&svc->jobs[evict], &svc->jobs[evict + 1],
+                (svc->job_count - evict - 1) * sizeof svc->jobs[0]);
+        svc->job_count--;
+    }
+
+    winget_job *slot = &svc->jobs[svc->job_count++];
+    memset(slot, 0, sizeof *slot);
+    slot->job_id = svc->next_job_id++;
+    slot->kind = kind;
+    slot->status = WINGET_JOB_QUEUED;
+    snprintf(slot->pkg_id, sizeof slot->pkg_id, "%s", pkg_id);
+    snprintf(slot->name, sizeof slot->name, "%s", (name && name[0]) ? name : pkg_id);
+    snprintf(slot->source, sizeof slot->source, "%s", (source && source[0]) ? source : "");
+    slot->silent = silent;
+    svc->queue_generation++;
+    if (job_id_out) *job_id_out = slot->job_id;
+    unlock_svc(svc);
+
+    SetEvent(svc->ev_queue);
+    return true;
+}
+
+bool winget_service_cancel_current(winget_service *svc) {
+    if (!svc) return false;
+    bool cancelled = false;
+    lock_svc(svc);
+    if (svc->queue_running) {
+        svc->cancel_current_job = true;
+        if (svc->active_job_proc) {
+            TerminateProcess(svc->active_job_proc, 1);
+        }
+        cancelled = true;
+    }
+    unlock_svc(svc);
+    return cancelled;
+}
+
+void winget_service_cancel_all(winget_service *svc) {
+    if (!svc) return;
+    lock_svc(svc);
+    svc->cancel_current_job = true;
+    if (svc->active_job_proc) {
+        TerminateProcess(svc->active_job_proc, 1);
+    }
+    for (size_t i = 0; i < svc->job_count; ++i) {
+        if (svc->jobs[i].status == WINGET_JOB_QUEUED) {
+            svc->jobs[i].status = WINGET_JOB_CANCELLED;
+            snprintf(svc->jobs[i].error, sizeof svc->jobs[i].error, "Cancelled.");
+        }
+    }
+    svc->queue_generation++;
+    unlock_svc(svc);
+}
+
+bool winget_service_remove_job(winget_service *svc, uint64_t job_id) {
+    if (!svc || job_id == 0) return false;
+    bool removed = false;
+    lock_svc(svc);
+    for (size_t i = 0; i < svc->job_count; ++i) {
+        if (svc->jobs[i].job_id == job_id && svc->jobs[i].status != WINGET_JOB_RUNNING) {
+            memmove(&svc->jobs[i], &svc->jobs[i + 1],
+                    (svc->job_count - i - 1) * sizeof svc->jobs[0]);
+            svc->job_count--;
+            svc->queue_generation++;
+            removed = true;
+            break;
+        }
+    }
+    unlock_svc(svc);
+    return removed;
+}
+
+bool winget_service_retry_job(winget_service *svc, uint64_t job_id) {
+    if (!svc || job_id == 0) return false;
+    bool retried = false;
+    lock_svc(svc);
+    for (size_t i = 0; i < svc->job_count; ++i) {
+        winget_job *j = &svc->jobs[i];
+        if (j->job_id == job_id &&
+            (j->status == WINGET_JOB_FAILED || j->status == WINGET_JOB_CANCELLED)) {
+            j->status = WINGET_JOB_QUEUED;
+            j->exit_code = 0;
+            j->error[0] = '\0';
+            svc->queue_generation++;
+            retried = true;
+            break;
+        }
+    }
+    unlock_svc(svc);
+    if (retried) SetEvent(svc->ev_queue);
+    return retried;
+}
+
+void winget_service_clear_finished(winget_service *svc) {
+    if (!svc) return;
+    lock_svc(svc);
+    size_t write = 0;
+    for (size_t i = 0; i < svc->job_count; ++i) {
+        if (svc->jobs[i].status == WINGET_JOB_QUEUED ||
+            svc->jobs[i].status == WINGET_JOB_RUNNING) {
+            if (write != i) svc->jobs[write] = svc->jobs[i];
+            ++write;
+        }
+    }
+    if (write != svc->job_count) {
+        svc->job_count = write;
+        svc->queue_generation++;
+    }
+    unlock_svc(svc);
+}
+
+void winget_service_get_status(winget_service *svc, winget_service_status *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!svc) return;
+
+    lock_svc(svc);
+    out->availability = svc->availability;
+    snprintf(out->winget_version, sizeof out->winget_version, "%s", svc->winget_version);
+
+    out->inventory_busy = svc->inventory_busy;
+    out->inventory_loaded = svc->inventory_loaded;
+    snprintf(out->inventory_error, sizeof out->inventory_error, "%s", svc->inventory_error);
+    out->inventory_generation = svc->inventory_generation;
+    out->installed_count = svc->installed.count;
+    out->updates_count = svc->updates.count;
+
+    out->search_busy = svc->search_busy;
+    out->search_completed = svc->search_completed;
+    snprintf(out->search_query, sizeof out->search_query, "%s", svc->active_search_query);
+    snprintf(out->search_error, sizeof out->search_error, "%s", svc->search_error);
+    out->search_generation = svc->search_generation;
+    out->search_count = svc->search_results.count;
+    out->search_truncated = svc->search_results.truncated;
+
+    out->queue_running = svc->queue_running;
+    out->queue_generation = svc->queue_generation;
+    out->job_count = svc->job_count;
+    for (size_t i = 0; i < svc->job_count; ++i) {
+        switch (svc->jobs[i].status) {
+        case WINGET_JOB_QUEUED: out->queued_count++; break;
+        case WINGET_JOB_SUCCEEDED: out->succeeded_count++; break;
+        case WINGET_JOB_FAILED: out->failed_count++; break;
+        default: break;
+        }
+    }
+    out->has_pending_output = svc->output_len > 0;
+    unlock_svc(svc);
+}
+
+bool winget_service_is_busy(winget_service *svc) {
+    if (!svc) return false;
+    lock_svc(svc);
+    bool busy = svc->inventory_busy || svc->search_busy || svc->queue_running ||
+                svc->output_len > 0 || svc->event_count > 0;
+    unlock_svc(svc);
+    return busy;
+}
+
+bool winget_service_copy_installed(winget_service *svc, winget_package_list *dst) {
+    if (!svc || !dst) return false;
+    lock_svc(svc);
+    bool ok = copy_package_list(&svc->installed, dst);
+    unlock_svc(svc);
+    return ok;
+}
+
+bool winget_service_copy_updates(winget_service *svc, winget_package_list *dst) {
+    if (!svc || !dst) return false;
+    lock_svc(svc);
+    bool ok = copy_package_list(&svc->updates, dst);
+    unlock_svc(svc);
+    return ok;
+}
+
+bool winget_service_copy_search(winget_service *svc, winget_package_list *dst, bool *truncated_out) {
+    if (!svc || !dst) return false;
+    lock_svc(svc);
+    bool ok = copy_package_list(&svc->search_results, dst);
+    if (truncated_out) *truncated_out = svc->search_results.truncated;
+    unlock_svc(svc);
+    return ok;
+}
+
+size_t winget_service_copy_jobs(winget_service *svc, winget_job *out, size_t cap) {
+    if (!svc || !out || cap == 0) return 0;
+    lock_svc(svc);
+    size_t n = svc->job_count < cap ? svc->job_count : cap;
+    if (n > 0) memcpy(out, svc->jobs, n * sizeof *out);
+    unlock_svc(svc);
+    return n;
+}
+
+size_t winget_service_drain_output(winget_service *svc, char *out, size_t cap) {
+    if (!svc || !out || cap == 0) return 0;
+    lock_svc(svc);
+    size_t n = svc->output_len < cap ? svc->output_len : cap;
+    if (n > 0) {
+        size_t first = OUTPUT_RING_CAP - svc->output_head;
+        if (first > n) first = n;
+        memcpy(out, svc->output_buf + svc->output_head, first);
+        if (n > first) {
+            memcpy(out + first, svc->output_buf, n - first);
+        }
+        svc->output_head = (svc->output_head + n) % OUTPUT_RING_CAP;
+        svc->output_len -= n;
+    }
+    unlock_svc(svc);
+    return n;
+}
+
+bool winget_service_pop_event(winget_service *svc, winget_job *out) {
+    if (!svc || !out) return false;
+    bool got = false;
+    lock_svc(svc);
+    if (svc->event_count > 0) {
+        *out = svc->events[svc->event_head];
+        svc->event_head = (svc->event_head + 1) % JOB_EVENT_CAP;
+        svc->event_count--;
+        got = true;
+    }
+    unlock_svc(svc);
+    return got;
+}
+
+void winget_format_exit_error(int exit_code, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    unsigned int code = (unsigned int)exit_code;
+    switch (code) {
+    case 0:
+        snprintf(out, cap, "Success.");
+        break;
+    case 0x8A150014u:
+        snprintf(out, cap, "Package not found in configured sources.");
+        break;
+    case 0x8A150011u:
+        snprintf(out, cap, "Multiple packages matched; unable to disambiguate.");
+        break;
+    case 0x8A150010u:
+        snprintf(out, cap, "Installer hash verification failed.");
+        break;
+    case 0x8A150019u:
+        snprintf(out, cap, "Package is already installed.");
+        break;
+    case 0x8A15002Bu:
+    case 0x8A15002Cu:
+        snprintf(out, cap, "No applicable update found.");
+        break;
+    case 0x8A15004Cu:
+    case 740u:
+        snprintf(out, cap, "Administrator privileges required.");
+        break;
+    case 1223u:
+    case 1602u:
+        snprintf(out, cap, "Operation cancelled by user.");
+        break;
+    case 1618u:
+        snprintf(out, cap, "Another Windows installer is currently in progress.");
+        break;
+    default:
+        snprintf(out, cap, "winget exited with code 0x%08X.", code);
+        break;
+    }
+}

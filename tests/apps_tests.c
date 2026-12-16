@@ -1,0 +1,365 @@
+#include "apps_catalog.h"
+#include "app_icons.h"
+#include "apps_page.h"
+#include "winget_parser.h"
+#include "winget_service.h"
+#include <stdio.h>
+#include <string.h>
+
+static int failures = 0;
+
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+        ++failures; \
+    } \
+} while (0)
+
+static void test_parse_winget_list(void) {
+    const char *sample =
+        "   - \r   \\ \r\x1b[0mName                                            Id                                              Version        Available  Source\r\n"
+        "----------------------------------------------------------------------------------------------------------------------------\r\n"
+        "7-Zip 26.04 (x64 edition)                       7zip.7zip                                       26.04.00.0     26.06      winget\r\n"
+        "Intel\xc2\xae Graphics Command Center                  MSIX\\AppUp.IntelGraphicsExperience_1.100_x64    1.100.5688.0                    \r\n"
+        "Windows Uninstaller 1.7                         ARP\\Machine\\X64\\Windows Uninstaller_is1         1.7                             \r\n"
+        "Brave                                           XP8C9QZMS2PC1T                                  159.1.101.66              msstore\r\n";
+
+    winget_package_list list;
+    winget_package_list_init(&list);
+    CHECK(winget_parse_table_output(sample, WINGET_PARSE_LIST, &list));
+    CHECK(list.count == 4);
+    if (list.count == 4) {
+        CHECK(strcmp(list.items[0].name, "7-Zip 26.04 (x64 edition)") == 0);
+        CHECK(strcmp(list.items[0].id, "7zip.7zip") == 0);
+        CHECK(strcmp(list.items[0].version, "26.04.00.0") == 0);
+        CHECK(strcmp(list.items[0].available, "26.06") == 0);
+        CHECK(strcmp(list.items[0].source, "winget") == 0);
+
+        CHECK(strcmp(list.items[1].name, "Intel\xc2\xae Graphics Command Center") == 0);
+        CHECK(strcmp(list.items[1].id, "MSIX\\AppUp.IntelGraphicsExperience_1.100_x64") == 0);
+        CHECK(strcmp(list.items[1].version, "1.100.5688.0") == 0);
+        CHECK(list.items[1].available[0] == '\0');
+        CHECK(list.items[1].source[0] == '\0');
+
+        CHECK(strcmp(list.items[2].name, "Windows Uninstaller 1.7") == 0);
+        CHECK(strcmp(list.items[2].id, "ARP\\Machine\\X64\\Windows Uninstaller_is1") == 0);
+        CHECK(strcmp(list.items[2].version, "1.7") == 0);
+        CHECK(list.items[2].source[0] == '\0');
+
+        CHECK(strcmp(list.items[3].name, "Brave") == 0);
+        CHECK(strcmp(list.items[3].id, "XP8C9QZMS2PC1T") == 0);
+        CHECK(strcmp(list.items[3].version, "159.1.101.66") == 0);
+        CHECK(strcmp(list.items[3].source, "msstore") == 0);
+    }
+    winget_package_list_free(&list);
+}
+
+static void test_parse_winget_upgrade(void) {
+    const char *sample =
+        "Name                         Id                         Version   Available  Source\r\n"
+        "-----------------------------------------------------------------------------------\r\n"
+        "Git                          Git.Git                    2.55.0.5  2.56.1.2   winget\r\n"
+        "Notepad++ (x64)              Notepad++.Notepad++        8.9.8.1   8.9.9.1    winget\r\n"
+        "2 upgrades available.\r\n"
+        "\r\n"
+        "The following packages have an upgrade available, but require explicit targeting for upgrade:\r\n"
+        "Name           Id                   Version Available  Source\r\n"
+        "-------------------------------------------------------------\r\n"
+        "Android Studio Google.AndroidStudio 2026.2  2026.2.3.6 winget\r\n";
+
+    winget_package_list list;
+    winget_package_list_init(&list);
+    CHECK(winget_parse_table_output(sample, WINGET_PARSE_UPGRADE, &list));
+    CHECK(list.count == 3);
+    if (list.count == 3) {
+        CHECK(strcmp(list.items[0].id, "Git.Git") == 0);
+        CHECK(strcmp(list.items[0].available, "2.56.1.2") == 0);
+        CHECK(!list.items[0].explicit_target);
+
+        CHECK(strcmp(list.items[1].id, "Notepad++.Notepad++") == 0);
+        CHECK(!list.items[1].explicit_target);
+
+        CHECK(strcmp(list.items[2].name, "Android Studio") == 0);
+        CHECK(strcmp(list.items[2].id, "Google.AndroidStudio") == 0);
+        CHECK(strcmp(list.items[2].version, "2026.2") == 0);
+        CHECK(strcmp(list.items[2].available, "2026.2.3.6") == 0);
+        CHECK(strcmp(list.items[2].source, "winget") == 0);
+        CHECK(list.items[2].explicit_target);
+    }
+    winget_package_list_free(&list);
+
+    /* Non-English localized headers should still parse cleanly via positional fallback. */
+    const char *localized =
+        "Ad              Kimlik         S\xc3\xbcr\xc3\xbcm     Kullan\xc4\xb1labilir  Kaynak\r\n"
+        "-------------------------------------------------------------------\r\n"
+        "7-Zip           7zip.7zip      26.04     26.06           winget\r\n";
+    winget_package_list_init(&list);
+    CHECK(winget_parse_table_output(localized, WINGET_PARSE_UPGRADE, &list));
+    CHECK(list.count == 1);
+    if (list.count == 1) {
+        CHECK(strcmp(list.items[0].name, "7-Zip") == 0);
+        CHECK(strcmp(list.items[0].id, "7zip.7zip") == 0);
+        CHECK(strcmp(list.items[0].version, "26.04") == 0);
+        CHECK(strcmp(list.items[0].available, "26.06") == 0);
+        CHECK(strcmp(list.items[0].source, "winget") == 0);
+    }
+    winget_package_list_free(&list);
+}
+
+static void test_parse_winget_search(void) {
+    const char *sample =
+        "Name                    Id                   Version Match            Source\r\n"
+        "----------------------------------------------------------------------------\r\n"
+        "Mozilla Firefox (en-US) Mozilla.Firefox      162.0   Moniker: firefox winget\r\n"
+        "7zip. Zip11 App         9MTNM25FSDRS         Unknown                  msstore\r\n"
+        "<additional entries truncated due to result limit>\r\n";
+
+    winget_package_list list;
+    winget_package_list_init(&list);
+    CHECK(winget_parse_table_output(sample, WINGET_PARSE_SEARCH, &list));
+    CHECK(list.count == 2);
+    CHECK(list.truncated);
+    if (list.count == 2) {
+        CHECK(strcmp(list.items[0].name, "Mozilla Firefox (en-US)") == 0);
+        CHECK(strcmp(list.items[0].id, "Mozilla.Firefox") == 0);
+        CHECK(strcmp(list.items[0].version, "162.0") == 0);
+        CHECK(strcmp(list.items[0].match, "Moniker: firefox") == 0);
+        CHECK(strcmp(list.items[0].source, "winget") == 0);
+
+        CHECK(strcmp(list.items[1].id, "9MTNM25FSDRS") == 0);
+        CHECK(strcmp(list.items[1].version, "Unknown") == 0);
+        CHECK(strcmp(list.items[1].source, "msstore") == 0);
+    }
+    winget_package_list_free(&list);
+
+    /* 4-column search without Match column */
+    const char *no_match =
+        "Name          Id             Version Source\r\n"
+        "-------------------------------------------\r\n"
+        "NanaZip       M2Team.NanaZip 7.0.1   winget\r\n";
+    winget_package_list_init(&list);
+    CHECK(winget_parse_table_output(no_match, WINGET_PARSE_SEARCH, &list));
+    CHECK(list.count == 1);
+    CHECK(!list.truncated);
+    if (list.count == 1) {
+        CHECK(strcmp(list.items[0].id, "M2Team.NanaZip") == 0);
+        CHECK(strcmp(list.items[0].source, "winget") == 0);
+    }
+    winget_package_list_free(&list);
+
+    /* Empty search output */
+    winget_package_list_init(&list);
+    CHECK(winget_parse_table_output("No package found matching input criteria.\r\n",
+                                    WINGET_PARSE_SEARCH, &list));
+    CHECK(list.count == 0);
+    winget_package_list_free(&list);
+}
+
+static void test_version_and_cmdlines(void) {
+    char ver[64];
+    CHECK(winget_parse_version_output("\xef\xbb\xbfv1.30.320\r\n", ver, sizeof ver));
+    CHECK(strcmp(ver, "v1.30.320") == 0);
+    CHECK(winget_parse_version_output("  -\r1.9.25180-preview\n", ver, sizeof ver));
+    CHECK(strcmp(ver, "1.9.25180-preview") == 0);
+    CHECK(!winget_parse_version_output("no version here\n", ver, sizeof ver));
+
+    CHECK(winget_is_valid_package_id("7zip.7zip"));
+    CHECK(winget_is_valid_package_id("Notepad++.Notepad++"));
+    CHECK(winget_is_valid_package_id("ARP\\Machine\\X64\\Windows Uninstaller_is1"));
+    CHECK(!winget_is_valid_package_id(NULL));
+    CHECK(!winget_is_valid_package_id(""));
+    CHECK(!winget_is_valid_package_id("--force"));
+    CHECK(!winget_is_valid_package_id("bad\nid"));
+
+    CHECK(winget_is_valid_source("winget"));
+    CHECK(winget_is_valid_source("msstore"));
+    CHECK(!winget_is_valid_source(""));
+    CHECK(!winget_is_valid_source("-bad"));
+    CHECK(!winget_is_valid_source("bad source"));
+
+    char arg[128];
+    CHECK(winget_format_win32_arg("7zip.7zip", arg, sizeof arg));
+    CHECK(strcmp(arg, "7zip.7zip") == 0);
+    CHECK(winget_format_win32_arg("hello world", arg, sizeof arg));
+    CHECK(strcmp(arg, "\"hello world\"") == 0);
+    CHECK(winget_format_win32_arg("a \"b\" c\\", arg, sizeof arg));
+    CHECK(strcmp(arg, "\"a \\\"b\\\" c\\\\\"") == 0);
+
+    char cmd[512];
+    CHECK(winget_build_install_cmdline("7zip.7zip", "winget", true, cmd, sizeof cmd));
+    CHECK(strstr(cmd, "winget.exe install --id 7zip.7zip --exact --source winget --silent") != NULL);
+    CHECK(strstr(cmd, "--accept-package-agreements") != NULL);
+    CHECK(strstr(cmd, "--accept-source-agreements") != NULL);
+
+    CHECK(winget_build_uninstall_cmdline("ARP\\Machine\\X64\\My App", "", false, cmd, sizeof cmd));
+    CHECK(strstr(cmd, "\"ARP\\Machine\\X64\\My App\"") != NULL);
+    CHECK(strstr(cmd, "--source") == NULL);
+    CHECK(strstr(cmd, "--silent") == NULL);
+
+    CHECK(winget_build_search_cmdline("visual studio", "winget", 50, cmd, sizeof cmd));
+    CHECK(strstr(cmd, "--query \"visual studio\"") != NULL);
+    CHECK(strstr(cmd, "--source winget") != NULL);
+    CHECK(strstr(cmd, "--count 50") != NULL);
+    CHECK(!winget_build_search_cmdline("", NULL, 50, cmd, sizeof cmd));
+    CHECK(!winget_build_install_cmdline("--evil", NULL, true, cmd, sizeof cmd));
+}
+
+static void test_catalog_integrity(void) {
+    size_t n = apps_catalog_count();
+    CHECK(n >= 40);
+    CHECK(n <= APPS_CATALOG_MAX);
+    for (size_t i = 0; i < n; ++i) {
+        const apps_catalog_entry *e = apps_catalog_get(i);
+        CHECK(e != NULL);
+        if (!e) continue;
+        CHECK(e->name && e->name[0]);
+        CHECK(winget_is_valid_package_id(e->id));
+        CHECK(e->description && e->description[0]);
+        CHECK(e->domain == NULL || e->domain[0] != '\0');
+        CHECK(e->category >= 0 && e->category < APPS_CAT_COUNT);
+        CHECK(apps_catalog_find_by_id(e->id) == e);
+        for (size_t j = i + 1; j < n; ++j) {
+            const apps_catalog_entry *o = apps_catalog_get(j);
+            CHECK(!winget_str_eq_ci(e->id, o->id));
+        }
+    }
+}
+
+static void test_service_and_page_ui_smoke(void) {
+    winget_service *svc = winget_service_create();
+    CHECK(svc != NULL);
+    CHECK(!winget_service_is_busy(svc));
+    winget_service_status st;
+    winget_service_get_status(svc, &st);
+    CHECK(st.availability == WINGET_AVAIL_UNKNOWN);
+    CHECK(st.job_count == 0);
+    /* Invalid IDs rejected cleanly */
+    CHECK(!winget_service_enqueue(svc, WINGET_JOB_INSTALL, "--bad", "Bad", NULL, true, NULL));
+    winget_service_destroy(svc);
+
+    /* Render Apps page across all 4 tabs, narrow/wide, light/dark, and expanded drawer. */
+    apps_page_state page;
+    apps_page_init(&page, true);
+
+    /* Seed mock packages so grids and badges render non-empty rows too. */
+    winget_package p1 = {
+        .name = "7-Zip 26.04",
+        .id = "7zip.7zip",
+        .version = "26.04",
+        .available = "26.06",
+        .source = "winget",
+    };
+    winget_package p2 = {
+        .name = "Android Studio",
+        .id = "Google.AndroidStudio",
+        .version = "2026.2",
+        .available = "2026.2.3.6",
+        .source = "winget",
+        .explicit_target = true,
+    };
+    CHECK(winget_package_list_push(&page.installed, &p1));
+    CHECK(winget_package_list_push(&page.installed, &p2));
+    CHECK(winget_package_list_push(&page.updates, &p1));
+    CHECK(winget_package_list_push(&page.updates, &p2));
+    CHECK(winget_package_list_push(&page.search_results, &p1));
+    page.status.inventory_loaded = true;
+    page.status.availability = WINGET_AVAIL_READY;
+    page.status.search_completed = true;
+    page.drawer_open = true;
+
+    const char *badge = apps_page_sidebar_badge(&page);
+    CHECK(badge != NULL && strcmp(badge, "2") == 0);
+
+    cui_ctx *ui = cui_create(NULL);
+    CHECK(ui != NULL);
+    cui_set_reduced_motion(ui, true);
+
+    const float widths[2] = { 1024.0f, 520.0f };
+    const cui_theme_mode themes[2] = { CUI_THEME_LIGHT, CUI_THEME_DARK };
+    for (int t = 0; t < 2; ++t) {
+        cui_set_theme(ui, themes[t]);
+        for (int w = 0; w < 2; ++w) {
+            cui_set_viewport(ui, widths[w], 700.0f, 1.0f);
+            for (int tab = 0; tab < APPS_TAB_COUNT; ++tab) {
+                page.active_tab = tab;
+                cui_begin_frame(ui, 1.0f / 60.0f);
+                apps_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+                cui_end_frame(ui);
+            }
+        }
+    }
+
+    cui_destroy(ui);
+    apps_page_shutdown(&page);
+}
+
+static void test_icon_helpers(void) {
+    char norm[160];
+    app_icons_normalize_name("7-Zip 26.04 (x64 edition)", norm, sizeof norm);
+    CHECK(strcmp(norm, "7-zip") == 0);
+    app_icons_normalize_name("Mozilla Firefox (x64 en-US)", norm, sizeof norm);
+    CHECK(strcmp(norm, "mozilla firefox") == 0);
+    app_icons_normalize_name("Intel\xc2\xae Graphics Command Center", norm, sizeof norm);
+    CHECK(strcmp(norm, "intel graphics command center") == 0);
+    app_icons_normalize_name("K-Lite Codec Pack 20.0.5 Full", norm, sizeof norm);
+    CHECK(strcmp(norm, "k-lite codec pack") == 0);
+    app_icons_normalize_name("Notepad++ (x64)", norm, sizeof norm);
+    CHECK(strcmp(norm, "notepad++") == 0);
+    app_icons_normalize_name("PowerToys (Preview) x64", norm, sizeof norm);
+    CHECK(strcmp(norm, "powertoys") == 0);
+    app_icons_normalize_name("WinSCP 6.5.7", norm, sizeof norm);
+    CHECK(strcmp(norm, "winscp") == 0);
+
+    char path[260];
+    int idx = 0;
+    CHECK(app_icons_parse_icon_location("C:\\Program Files\\Mozilla Firefox\\firefox.exe,0",
+                                        path, sizeof path, &idx));
+    CHECK(strcmp(path, "C:\\Program Files\\Mozilla Firefox\\firefox.exe") == 0);
+    CHECK(idx == 0);
+
+    CHECK(app_icons_parse_icon_location("\"C:\\Program Files\\My App\\app.exe\",-101",
+                                        path, sizeof path, &idx));
+    CHECK(strcmp(path, "C:\\Program Files\\My App\\app.exe") == 0);
+    CHECK(idx == -101);
+
+    CHECK(app_icons_parse_icon_location("C:\\Program Files\\Git\\git-for-windows.ico",
+                                        path, sizeof path, &idx));
+    CHECK(strcmp(path, "C:\\Program Files\\Git\\git-for-windows.ico") == 0);
+    CHECK(idx == 0);
+
+    CHECK(!app_icons_parse_icon_location("   ", path, sizeof path, &idx));
+
+    char logo[128];
+    const char *xml1 = "<Package><Applications><Application>"
+                       "<uap:VisualElements Square44x44Logo=\"Assets\\AppList.png\" />"
+                       "</Application></Applications></Package>";
+    CHECK(app_icons_extract_manifest_logo(xml1, logo, sizeof logo));
+    CHECK(strcmp(logo, "Assets\\AppList.png") == 0);
+
+    const char *xml2 = "<Package><Properties><Logo>Images\\StoreLogo.png</Logo></Properties></Package>";
+    CHECK(app_icons_extract_manifest_logo(xml2, logo, sizeof logo));
+    CHECK(strcmp(logo, "Images\\StoreLogo.png") == 0);
+
+    CHECK(!app_icons_extract_manifest_logo("<Package></Package>", logo, sizeof logo));
+
+    app_icon_cache *icons = app_icons_create(true);
+    CHECK(icons != NULL);
+    CHECK(app_icons_get(icons, "7zip.7zip", "7-Zip", "7-zip.org") == 0);
+    app_icons_destroy(icons);
+}
+
+int main(void) {
+    test_parse_winget_list();
+    test_parse_winget_upgrade();
+    test_parse_winget_search();
+    test_version_and_cmdlines();
+    test_catalog_integrity();
+    test_icon_helpers();
+    test_service_and_page_ui_smoke();
+    if (failures > 0) {
+        fprintf(stderr, "%d test(s) failed\n", failures);
+        return 1;
+    }
+    printf("apps_tests: all passed\n");
+    return 0;
+}

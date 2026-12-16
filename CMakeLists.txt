@@ -82,8 +82,17 @@ add_library(app_chrome STATIC
 target_include_directories(app_chrome PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/chrome")
 target_link_libraries(app_chrome PUBLIC app_settings PRIVATE app_common)
 
+add_library(app_apps STATIC
+    src/apps/winget_parser.c
+    src/apps/apps_catalog.c
+    src/apps/app_icons.c
+    src/apps/winget_service.c
+    src/apps/apps_page.c)
+target_include_directories(app_apps PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
+target_link_libraries(app_apps PUBLIC app_chrome PRIVATE app_common windowscodecs winhttp shell32 ole32 uuid)
+
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_apps app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -136,6 +145,10 @@ if(BUILD_TESTING)
     add_executable(actions_tests tests/actions_tests.c)
     target_link_libraries(actions_tests PRIVATE app_chrome app_common)
     add_test(NAME actions_tests COMMAND actions_tests)
+
+    add_executable(apps_tests tests/apps_tests.c)
+    target_link_libraries(apps_tests PRIVATE app_apps app_common)
+    add_test(NAME apps_tests COMMAND apps_tests)
 
     add_test(NAME window_smoke COMMAND ${CMAKE_COMMAND} -E env
         "CUI_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window-smoke.png"

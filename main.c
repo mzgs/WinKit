@@ -2,6 +2,7 @@
 #include <cui/cui.h>
 #include <stdio.h>
 #include "app_chrome.h"
+#include "apps_page.h"
 
 #define SIDEBAR_NARROW_BREAKPOINT 640.0f
 
@@ -57,6 +58,7 @@ typedef struct {
 
 struct app_state {
     app_chrome chrome;
+    apps_page_state apps;
     app_page active_page;
     bool sidebar_collapsed;
     bool drawer_open;
@@ -83,7 +85,11 @@ static void on_save(cui_ctx *ui, void *user) {
 
 static void on_find(cui_ctx *ui, void *user) {
     app_state *app = user;
-    app_chrome_notify(&app->chrome, ui, "Find triggered.", CUI_TONE_INFO);
+    if (app->active_page == APP_PAGE_APPS) {
+        apps_page_focus_search(&app->apps);
+    } else {
+        app_chrome_notify(&app->chrome, ui, "Find triggered.", CUI_TONE_INFO);
+    }
 }
 
 static void on_toggle_sidebar(cui_ctx *ui, void *user) {
@@ -116,6 +122,7 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
             .user = &app->page_navs[i],
         });
     }
+    apps_page_provide_palette_commands(&app->apps, builder);
 }
 
 static const char *sidebar_shortcut_label(const app_state *app, cui_ctx *ui) {
@@ -129,8 +136,10 @@ static void draw_sidebar_items(cui_ctx *ui, app_state *app, const char *group) {
     cui_nav_section(ui, "Tools");
     for (int i = 0; i < APP_PAGE_COUNT; ++i) {
         const app_page_info *page = &k_pages[i];
+        const char *badge = (i == APP_PAGE_APPS) ? apps_page_sidebar_badge(&app->apps) : NULL;
         if (cui_nav_item(ui, page->label,
                          .icon = page->icon,
+                         .badge = badge,
                          .selected = app->active_page == (app_page)i,
                          .group = group)) {
             select_page(app, ui, (app_page)i);
@@ -165,13 +174,18 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
             cui_heading(ui, page->label, 4);
         }
         cui_separator(ui);
-        cui_scroll(ui, .id = "page-body", .width = CUI_FILL, .height = CUI_FILL,
-                   .pad = narrow ? 16.0f : 28.0f, .gap = 16, .fade_edges = true) {
-            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
-                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-                cui_empty_state(ui, page->label,
-                                .icon = page->icon,
-                                .description = page->description);
+        if (app->active_page == APP_PAGE_APPS) {
+            apps_page_draw(&app->apps, ui, &app->chrome, narrow);
+        } else {
+            apps_page_tick_background(&app->apps, ui, &app->chrome);
+            cui_scroll(ui, .id = "page-body", .width = CUI_FILL, .height = CUI_FILL,
+                       .pad = narrow ? 16.0f : 28.0f, .gap = 16, .fade_edges = true) {
+                cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                           .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                    cui_empty_state(ui, page->label,
+                                    .icon = page->icon,
+                                    .description = page->description);
+                }
             }
         }
     }
@@ -243,12 +257,14 @@ int main(int argc, char **argv) {
     int exit_code = 0;
     if (!app_chrome_init(&app.chrome, argc, argv, &exit_code))
         return exit_code;
+    apps_page_init(&app.apps, app.chrome.env_screenshot_mode);
     app_chrome_register_actions(&app.chrome, actions,
                                 sizeof actions / sizeof actions[0], &app);
     app_chrome_set_palette_provider(&app.chrome, provide_palette_commands, &app);
 
     cui_app_desc desc = app_chrome_app_desc(&app.chrome);
     int status = cui_app_run(&desc, frame, &app);
+    apps_page_shutdown(&app.apps);
     app_chrome_shutdown(&app.chrome);
     return status;
 }

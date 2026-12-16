@@ -1,0 +1,698 @@
+#include "winget_parser.h"
+#include <ctype.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void winget_package_list_init(winget_package_list *list) {
+    if (!list) return;
+    memset(list, 0, sizeof *list);
+}
+
+void winget_package_list_clear(winget_package_list *list) {
+    if (!list) return;
+    list->count = 0;
+    list->truncated = false;
+}
+
+void winget_package_list_free(winget_package_list *list) {
+    if (!list) return;
+    free(list->items);
+    memset(list, 0, sizeof *list);
+}
+
+bool winget_package_list_push(winget_package_list *list, const winget_package *pkg) {
+    if (!list || !pkg) return false;
+    if (list->count >= list->capacity) {
+        size_t next_cap = list->capacity ? list->capacity * 2 : 32;
+        if (next_cap < list->capacity) return false;
+        winget_package *grown = realloc(list->items, next_cap * sizeof *grown);
+        if (!grown) return false;
+        list->items = grown;
+        list->capacity = next_cap;
+    }
+    list->items[list->count++] = *pkg;
+    return true;
+}
+
+bool winget_str_eq_ci(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool starts_with_ci(const char *text, const char *prefix) {
+    if (!text || !prefix) return false;
+    while (*prefix) {
+        if (tolower((unsigned char)*text) != tolower((unsigned char)*prefix)) return false;
+        ++text;
+        ++prefix;
+    }
+    return true;
+}
+
+/* Decode one UTF-8 codepoint starting at p (bounded by end). Returns byte count (>= 1). */
+static size_t decode_utf8(const char *p, const char *end, uint32_t *cp_out) {
+    unsigned char b0 = (unsigned char)p[0];
+    if (b0 < 0x80u) {
+        *cp_out = b0;
+        return 1;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && p + 2 <= end &&
+        (((unsigned char)p[1] & 0xC0u) == 0x80u)) {
+        uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)((unsigned char)p[1] & 0x3Fu);
+        if (cp >= 0x80u) {
+            *cp_out = cp;
+            return 2;
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && p + 3 <= end &&
+               (((unsigned char)p[1] & 0xC0u) == 0x80u) &&
+               (((unsigned char)p[2] & 0xC0u) == 0x80u)) {
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                      ((uint32_t)((unsigned char)p[1] & 0x3Fu) << 6) |
+                      (uint32_t)((unsigned char)p[2] & 0x3Fu);
+        if (cp >= 0x800u) {
+            *cp_out = cp;
+            return 3;
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && p + 4 <= end &&
+               (((unsigned char)p[1] & 0xC0u) == 0x80u) &&
+               (((unsigned char)p[2] & 0xC0u) == 0x80u) &&
+               (((unsigned char)p[3] & 0xC0u) == 0x80u)) {
+        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                      ((uint32_t)((unsigned char)p[1] & 0x3Fu) << 12) |
+                      ((uint32_t)((unsigned char)p[2] & 0x3Fu) << 6) |
+                      (uint32_t)((unsigned char)p[3] & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+            *cp_out = cp;
+            return 4;
+        }
+    }
+    *cp_out = 0xFFFDu;
+    return 1;
+}
+
+/* Approximate terminal display cell width (0, 1, or 2) for winget column alignment. */
+static int codepoint_display_width(uint32_t cp) {
+    if (cp == 0 || cp < 0x20u || (cp >= 0x7Fu && cp < 0xA0u)) return 0;
+    if ((cp >= 0x0300u && cp <= 0x036Fu) ||
+        (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
+        (cp >= 0x1DC0u && cp <= 0x1DFFu) ||
+        (cp >= 0x200Bu && cp <= 0x200Fu) ||
+        (cp >= 0x202Au && cp <= 0x202Eu) ||
+        (cp >= 0x2060u && cp <= 0x206Fu) ||
+        (cp >= 0x20D0u && cp <= 0x20FFu) ||
+        (cp >= 0xFE00u && cp <= 0xFE0Fu) ||
+        (cp >= 0xFE20u && cp <= 0xFE2Fu) ||
+        cp == 0xFEFFu) {
+        return 0;
+    }
+    if ((cp >= 0x1100u && cp <= 0x115Fu) ||
+        cp == 0x2329u || cp == 0x232Au ||
+        (cp >= 0x2E80u && cp <= 0x303Eu) ||
+        (cp >= 0x3040u && cp <= 0xA4CFu) ||
+        (cp >= 0xAC00u && cp <= 0xD7A3u) ||
+        (cp >= 0xF900u && cp <= 0xFAFFu) ||
+        (cp >= 0xFE10u && cp <= 0xFE19u) ||
+        (cp >= 0xFE30u && cp <= 0xFE6Fu) ||
+        (cp >= 0xFF00u && cp <= 0xFF60u) ||
+        (cp >= 0xFFE0u && cp <= 0xFFE6u) ||
+        (cp >= 0x1F300u && cp <= 0x1FAFFu) ||
+        (cp >= 0x20000u && cp <= 0x3FFFDu)) {
+        return 2;
+    }
+    return 1;
+}
+
+/* Clean a raw line: resolve '\r' overwrites, strip UTF-8 BOM and ANSI escapes. */
+static size_t sanitize_line(const char *src, size_t len, char *dst, size_t cap) {
+    if (!dst || cap == 0) return 0;
+    dst[0] = '\0';
+    if (!src || len == 0) return 0;
+
+    /* Strip trailing CRs */
+    while (len > 0 && src[len - 1] == '\r') --len;
+
+    /* If progress spinners wrote '\r' earlier on the line, keep text after the last '\r'. */
+    const char *last_cr = NULL;
+    for (size_t i = 0; i < len; ++i) {
+        if (src[i] == '\r') last_cr = src + i;
+    }
+    if (last_cr) {
+        size_t offset = (size_t)(last_cr - src) + 1;
+        src += offset;
+        len -= offset;
+    }
+
+    /* Strip leading UTF-8 BOM if present. */
+    if (len >= 3 && (unsigned char)src[0] == 0xEF &&
+        (unsigned char)src[1] == 0xBB && (unsigned char)src[2] == 0xBF) {
+        src += 3;
+        len -= 3;
+    }
+
+    size_t out = 0;
+    size_t i = 0;
+    while (i < len && out + 1 < cap) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == 0x1Bu) {
+            ++i;
+            if (i < len && src[i] == '[') {
+                /* CSI sequence: ESC [ params final_byte (0x40..0x7E) */
+                ++i;
+                while (i < len && !((unsigned char)src[i] >= 0x40u && (unsigned char)src[i] <= 0x7Eu)) {
+                    ++i;
+                }
+                if (i < len) ++i;
+            } else if (i < len && src[i] == ']') {
+                /* OSC sequence: terminated by BEL or ESC \ */
+                ++i;
+                while (i < len) {
+                    if (src[i] == '\a') {
+                        ++i;
+                        break;
+                    }
+                    if (src[i] == 0x1Bu && i + 1 < len && src[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                    ++i;
+                }
+            } else if (i < len) {
+                ++i;
+            }
+            continue;
+        }
+        if (c == '\t') {
+            dst[out++] = ' ';
+            ++i;
+            continue;
+        }
+        if (c < 0x20u || c == 0x7Fu) {
+            ++i;
+            continue;
+        }
+        dst[out++] = src[i++];
+    }
+    dst[out] = '\0';
+    return out;
+}
+
+static bool is_blank_line(const char *s) {
+    while (*s) {
+        if (*s != ' ' && *s != '\t') return false;
+        ++s;
+    }
+    return true;
+}
+
+static bool is_dash_separator(const char *s) {
+    size_t dashes = 0;
+    while (*s == '-') {
+        ++dashes;
+        ++s;
+    }
+    if (dashes < 20) return false;
+    while (*s) {
+        if (*s != ' ' && *s != '\t') return false;
+        ++s;
+    }
+    return true;
+}
+
+enum { MAX_TABLE_COLS = 6 };
+
+typedef struct {
+    int count;
+    int col_starts[MAX_TABLE_COLS];
+    char headers[MAX_TABLE_COLS][32];
+    int idx_name;
+    int idx_id;
+    int idx_version;
+    int idx_available;
+    int idx_match;
+    int idx_source;
+} table_layout;
+
+static bool parse_header_layout(const char *header, winget_parse_mode mode, table_layout *layout) {
+    memset(layout, 0, sizeof *layout);
+    layout->idx_name = -1;
+    layout->idx_id = -1;
+    layout->idx_version = -1;
+    layout->idx_available = -1;
+    layout->idx_match = -1;
+    layout->idx_source = -1;
+
+    const char *p = header;
+    const char *end = header + strlen(header);
+    int dcol = 0;
+    bool in_word = false;
+    size_t tok_len = 0;
+
+    while (p < end) {
+        uint32_t cp = 0;
+        size_t adv = decode_utf8(p, end, &cp);
+        bool is_space = (cp == ' ' || cp == '\t');
+        if (!is_space && !in_word) {
+            if (layout->count >= MAX_TABLE_COLS) break;
+            layout->col_starts[layout->count] = dcol;
+            layout->headers[layout->count][0] = '\0';
+            tok_len = 0;
+            in_word = true;
+            ++layout->count;
+        } else if (is_space && in_word) {
+            in_word = false;
+        }
+        if (in_word) {
+            int cur = layout->count - 1;
+            if (tok_len + adv < sizeof layout->headers[cur]) {
+                memcpy(layout->headers[cur] + tok_len, p, adv);
+                tok_len += adv;
+                layout->headers[cur][tok_len] = '\0';
+            }
+        }
+        dcol += codepoint_display_width(cp);
+        p += adv;
+    }
+
+    if (layout->count < 3) return false;
+
+    /* First try matching standard English column headers (case-insensitive). */
+    for (int i = 0; i < layout->count; ++i) {
+        const char *h = layout->headers[i];
+        if (winget_str_eq_ci(h, "Name")) layout->idx_name = i;
+        else if (winget_str_eq_ci(h, "Id")) layout->idx_id = i;
+        else if (winget_str_eq_ci(h, "Version")) layout->idx_version = i;
+        else if (winget_str_eq_ci(h, "Available")) layout->idx_available = i;
+        else if (winget_str_eq_ci(h, "Match")) layout->idx_match = i;
+        else if (winget_str_eq_ci(h, "Source")) layout->idx_source = i;
+    }
+
+    /* Locale-independent positional fallback for non-English Windows installations. */
+    if (layout->idx_name < 0 || layout->idx_id < 0 || layout->idx_version < 0) {
+        layout->idx_name = 0;
+        layout->idx_id = 1;
+        layout->idx_version = 2;
+        layout->idx_available = -1;
+        layout->idx_match = -1;
+        layout->idx_source = -1;
+        if (mode == WINGET_PARSE_SEARCH) {
+            if (layout->count >= 5) {
+                layout->idx_match = 3;
+                layout->idx_source = 4;
+            } else if (layout->count == 4) {
+                layout->idx_source = 3;
+            }
+        } else {
+            if (layout->count >= 5) {
+                layout->idx_available = 3;
+                layout->idx_source = 4;
+            } else if (layout->count == 4) {
+                if (mode == WINGET_PARSE_UPGRADE) layout->idx_available = 3;
+                else layout->idx_source = 3;
+            }
+        }
+    }
+
+    return layout->idx_name >= 0 && layout->idx_id >= 0 && layout->idx_version >= 0;
+}
+
+/* Convert a target display column to a byte offset in line, adjusting if width landed mid-word. */
+static size_t display_col_to_byte(const char *line, size_t line_len, int target_col, bool adjust_word) {
+    if (target_col <= 0) return 0;
+    const char *p = line;
+    const char *end = line + line_len;
+    int dcol = 0;
+    while (p < end && dcol < target_col) {
+        uint32_t cp = 0;
+        size_t adv = decode_utf8(p, end, &cp);
+        dcol += codepoint_display_width(cp);
+        p += adv;
+    }
+    size_t pos = (size_t)(p - line);
+    if (!adjust_word || pos == 0 || pos >= line_len) return pos;
+
+    /* If we landed cleanly on whitespace or immediately after whitespace, keep exact position. */
+    if (line[pos] == ' ' || line[pos - 1] == ' ') return pos;
+
+    /* Otherwise a previous field's wide glyph shifted alignment by a few cells; snap to nearest space. */
+    size_t back = pos;
+    size_t back_steps = 0;
+    while (back > 0 && line[back - 1] != ' ' && back_steps < 16) {
+        --back;
+        ++back_steps;
+    }
+    bool have_back = (back > 0 && line[back - 1] == ' ');
+
+    size_t fwd = pos;
+    size_t fwd_steps = 0;
+    while (fwd < line_len && line[fwd] != ' ' && fwd_steps < 16) {
+        ++fwd;
+        ++fwd_steps;
+    }
+    while (fwd < line_len && line[fwd] == ' ') {
+        ++fwd;
+    }
+    bool have_fwd = (fwd < line_len && fwd > pos && line[fwd - 1] == ' ');
+
+    if (have_back && (!have_fwd || back_steps <= fwd_steps)) return back;
+    if (have_fwd) return fwd;
+    return pos;
+}
+
+static void copy_trimmed_slice(const char *line, size_t start, size_t end,
+                               char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (start >= end) return;
+    while (start < end && (line[start] == ' ' || line[start] == '\t')) ++start;
+    while (end > start && (line[end - 1] == ' ' || line[end - 1] == '\t')) --end;
+    size_t len = end - start;
+    if (len >= cap) len = cap - 1;
+    /* Do not split a multi-byte UTF-8 sequence when truncating. */
+    while (len > 0 && (((unsigned char)line[start + len] & 0xC0u) == 0x80u)) {
+        --len;
+    }
+    memcpy(out, line + start, len);
+    out[len] = '\0';
+}
+
+static bool extract_row(const char *line, const table_layout *layout,
+                        bool explicit_target, winget_package *out) {
+    memset(out, 0, sizeof *out);
+    size_t line_len = strlen(line);
+    size_t offsets[MAX_TABLE_COLS + 1];
+    for (int i = 0; i < layout->count; ++i) {
+        offsets[i] = display_col_to_byte(line, line_len, layout->col_starts[i], i > 0);
+        if (i > 0 && offsets[i] < offsets[i - 1]) offsets[i] = offsets[i - 1];
+    }
+    offsets[layout->count] = line_len;
+
+    if (layout->idx_name >= 0) {
+        copy_trimmed_slice(line, offsets[layout->idx_name], offsets[layout->idx_name + 1],
+                           out->name, sizeof out->name);
+    }
+    if (layout->idx_id >= 0) {
+        copy_trimmed_slice(line, offsets[layout->idx_id], offsets[layout->idx_id + 1],
+                           out->id, sizeof out->id);
+    }
+    if (layout->idx_version >= 0) {
+        copy_trimmed_slice(line, offsets[layout->idx_version], offsets[layout->idx_version + 1],
+                           out->version, sizeof out->version);
+    }
+    if (layout->idx_available >= 0) {
+        copy_trimmed_slice(line, offsets[layout->idx_available], offsets[layout->idx_available + 1],
+                           out->available, sizeof out->available);
+    }
+    if (layout->idx_match >= 0) {
+        copy_trimmed_slice(line, offsets[layout->idx_match], offsets[layout->idx_match + 1],
+                           out->match, sizeof out->match);
+    }
+    if (layout->idx_source >= 0) {
+        copy_trimmed_slice(line, offsets[layout->idx_source], offsets[layout->idx_source + 1],
+                           out->source, sizeof out->source);
+    }
+    out->explicit_target = explicit_target;
+
+    if (!out->name[0] || !out->id[0] || !out->version[0]) return false;
+
+    /* Package IDs never contain spaces except ARP\... or MSIX\... system IDs. */
+    if (!starts_with_ci(out->id, "ARP\\") && !starts_with_ci(out->id, "MSIX\\")) {
+        if (strchr(out->id, ' ') != NULL) return false;
+    }
+    /* Source, when present, is a single token. */
+    if (out->source[0] && strchr(out->source, ' ') != NULL) return false;
+
+    return true;
+}
+
+bool winget_parse_table_output(const char *raw_output, winget_parse_mode mode,
+                               winget_package_list *out) {
+    if (!out) return false;
+    winget_package_list_clear(out);
+    if (!raw_output || !raw_output[0]) return true;
+
+    char prev_line[2048] = "";
+    char line[2048];
+    table_layout layout;
+    memset(&layout, 0, sizeof layout);
+    bool in_table = false;
+    int table_count = 0;
+
+    const char *p = raw_output;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
+        sanitize_line(p, raw_len, line, sizeof line);
+        p = nl ? nl + 1 : p + raw_len;
+
+        if (is_dash_separator(line)) {
+            if (prev_line[0] && parse_header_layout(prev_line, mode, &layout)) {
+                in_table = true;
+                ++table_count;
+            } else {
+                in_table = false;
+            }
+            prev_line[0] = '\0';
+            continue;
+        }
+
+        if (in_table) {
+            if (is_blank_line(line)) {
+                in_table = false;
+                prev_line[0] = '\0';
+                continue;
+            }
+            if (line[0] == '<') {
+                if (mode == WINGET_PARSE_SEARCH) out->truncated = true;
+                in_table = false;
+                prev_line[0] = '\0';
+                continue;
+            }
+            winget_package pkg;
+            bool explicit_target = (mode == WINGET_PARSE_UPGRADE && table_count > 1);
+            if (extract_row(line, &layout, explicit_target, &pkg)) {
+                if (!winget_package_list_push(out, &pkg)) return false;
+            } else {
+                /* Footer summary line (e.g. "25 upgrades available.") ends the table. */
+                in_table = false;
+                snprintf(prev_line, sizeof prev_line, "%s", line);
+            }
+            continue;
+        }
+
+        if (!is_blank_line(line)) {
+            snprintf(prev_line, sizeof prev_line, "%s", line);
+        } else {
+            prev_line[0] = '\0';
+        }
+    }
+
+    return true;
+}
+
+bool winget_parse_version_output(const char *raw_output, char *version_out, size_t cap) {
+    if (!version_out || cap == 0) return false;
+    version_out[0] = '\0';
+    if (!raw_output || !raw_output[0]) return false;
+
+    char line[256];
+    const char *p = raw_output;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
+        sanitize_line(p, raw_len, line, sizeof line);
+        p = nl ? nl + 1 : p + raw_len;
+
+        const char *s = line;
+        while (*s == ' ') ++s;
+        if (!*s) continue;
+
+        /* Expected forms like "v1.30.320" or "1.30.320-preview". */
+        const char *start = s;
+        if (*s == 'v' || *s == 'V') ++s;
+        if (!isdigit((unsigned char)*s)) continue;
+
+        const char *end = s;
+        while (*end && *end != ' ' && *end != '\t') ++end;
+        size_t len = (size_t)(end - start);
+        if (len == 0 || len >= cap) return false;
+        memcpy(version_out, start, len);
+        version_out[len] = '\0';
+        return true;
+    }
+    return false;
+}
+
+bool winget_is_valid_package_id(const char *id) {
+    if (!id || !id[0]) return false;
+    if (id[0] == '-') return false;
+    size_t len = 0;
+    for (const char *p = id; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20u || c == 0x7Fu) return false;
+        ++len;
+        if (len >= WINGET_ID_MAX) return false;
+    }
+    return true;
+}
+
+bool winget_is_valid_source(const char *source) {
+    if (!source || !source[0]) return false;
+    if (source[0] == '-') return false;
+    size_t len = 0;
+    for (const char *p = source; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '-' || c == '_' || c == '.')) return false;
+        ++len;
+        if (len >= WINGET_SOURCE_MAX) return false;
+    }
+    return true;
+}
+
+/* Windows CommandLineToArgvW-compatible argument quoting. */
+bool winget_format_win32_arg(const char *arg, char *out, size_t cap) {
+    if (!arg || !out || cap == 0) return false;
+    bool need_quotes = (arg[0] == '\0');
+    for (const char *p = arg; *p; ++p) {
+        if (*p == ' ' || *p == '\t' || *p == '"' || *p == '\n' || *p == '\v') {
+            need_quotes = true;
+            break;
+        }
+    }
+
+    size_t pos = 0;
+    if (!need_quotes) {
+        size_t len = strlen(arg);
+        if (len + 1 > cap) return false;
+        memcpy(out, arg, len + 1);
+        return true;
+    }
+
+    if (pos + 1 >= cap) return false;
+    out[pos++] = '"';
+    const char *p = arg;
+    while (*p) {
+        size_t backslashes = 0;
+        while (*p == '\\') {
+            ++backslashes;
+            ++p;
+        }
+        if (*p == '\0') {
+            if (pos + backslashes * 2 + 2 > cap) return false;
+            for (size_t i = 0; i < backslashes * 2; ++i) out[pos++] = '\\';
+            break;
+        } else if (*p == '"') {
+            if (pos + backslashes * 2 + 2 >= cap) return false;
+            for (size_t i = 0; i < backslashes * 2 + 1; ++i) out[pos++] = '\\';
+            out[pos++] = '"';
+            ++p;
+        } else {
+            if (pos + backslashes + 2 > cap) return false;
+            for (size_t i = 0; i < backslashes; ++i) out[pos++] = '\\';
+            out[pos++] = *p++;
+        }
+    }
+    if (pos + 2 > cap) return false;
+    out[pos++] = '"';
+    out[pos] = '\0';
+    return true;
+}
+
+static bool append_raw(char *out, size_t cap, size_t *pos, const char *text) {
+    size_t len = strlen(text);
+    if (*pos + len + 1 > cap) return false;
+    memcpy(out + *pos, text, len);
+    *pos += len;
+    out[*pos] = '\0';
+    return true;
+}
+
+static bool append_arg(char *out, size_t cap, size_t *pos, const char *arg) {
+    char quoted[512];
+    if (!winget_format_win32_arg(arg, quoted, sizeof quoted)) return false;
+    if (*pos > 0 && !append_raw(out, cap, pos, " ")) return false;
+    return append_raw(out, cap, pos, quoted);
+}
+
+bool winget_build_list_cmdline(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    int n = snprintf(out, cap, "winget.exe list --accept-source-agreements --disable-interactivity");
+    return n > 0 && (size_t)n < cap;
+}
+
+bool winget_build_upgrade_list_cmdline(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    int n = snprintf(out, cap, "winget.exe upgrade --accept-source-agreements --disable-interactivity");
+    return n > 0 && (size_t)n < cap;
+}
+
+bool winget_build_search_cmdline(const char *query, const char *source, int count,
+                                 char *out, size_t cap) {
+    if (!query || !query[0] || !out || cap == 0) return false;
+    for (const char *p = query; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20u || c == 0x7Fu) return false;
+    }
+    if (source && source[0] && !winget_is_valid_source(source)) return false;
+
+    size_t pos = 0;
+    if (!append_raw(out, cap, &pos, "winget.exe search --query")) return false;
+    if (!append_arg(out, cap, &pos, query)) return false;
+    if (source && source[0]) {
+        if (!append_raw(out, cap, &pos, " --source")) return false;
+        if (!append_arg(out, cap, &pos, source)) return false;
+    }
+    if (count > 0) {
+        char count_buf[16];
+        snprintf(count_buf, sizeof count_buf, "%d", count);
+        if (!append_raw(out, cap, &pos, " --count")) return false;
+        if (!append_arg(out, cap, &pos, count_buf)) return false;
+    }
+    return append_raw(out, cap, &pos, " --accept-source-agreements --disable-interactivity");
+}
+
+static bool build_pkg_action_cmdline(const char *verb, const char *id, const char *source,
+                                     bool include_pkg_agreements, bool silent,
+                                     char *out, size_t cap) {
+    if (!winget_is_valid_package_id(id) || !out || cap == 0) return false;
+    if (source && source[0] && !winget_is_valid_source(source)) return false;
+
+    size_t pos = 0;
+    if (!append_raw(out, cap, &pos, "winget.exe ")) return false;
+    if (!append_raw(out, cap, &pos, verb)) return false;
+    if (!append_raw(out, cap, &pos, " --id")) return false;
+    if (!append_arg(out, cap, &pos, id)) return false;
+    if (!append_raw(out, cap, &pos, " --exact")) return false;
+    if (source && source[0]) {
+        if (!append_raw(out, cap, &pos, " --source")) return false;
+        if (!append_arg(out, cap, &pos, source)) return false;
+    }
+    if (silent) {
+        if (!append_raw(out, cap, &pos, " --silent")) return false;
+    }
+    if (include_pkg_agreements) {
+        if (!append_raw(out, cap, &pos, " --accept-package-agreements")) return false;
+    }
+    return append_raw(out, cap, &pos, " --accept-source-agreements --disable-interactivity");
+}
+
+bool winget_build_install_cmdline(const char *id, const char *source, bool silent,
+                                  char *out, size_t cap) {
+    return build_pkg_action_cmdline("install", id, source, true, silent, out, cap);
+}
+
+bool winget_build_upgrade_cmdline(const char *id, const char *source, bool silent,
+                                  char *out, size_t cap) {
+    return build_pkg_action_cmdline("upgrade", id, source, true, silent, out, cap);
+}
+
+bool winget_build_uninstall_cmdline(const char *id, const char *source, bool silent,
+                                    char *out, size_t cap) {
+    return build_pkg_action_cmdline("uninstall", id, source, false, silent, out, cap);
+}
