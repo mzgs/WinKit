@@ -12,7 +12,7 @@ enum {
 /* Platform system theme: 1 dark, 0 light, -1 unknown. */
 int app_system_dark(void);
 
-/* Human-readable OS and architecture summary (e.g. "macOS 15.3.1 (arm64)"). */
+/* Human-readable OS and architecture summary (e.g. "Windows (x64)"). */
 bool app_os_info(char *out, size_t capacity);
 
 /* Native window helpers (backend is cui_app_backend(NULL)). */
@@ -36,11 +36,6 @@ typedef struct {
 } app_window_hooks;
 void app_window_set_hooks(void *native_window, const char *backend, const app_window_hooks *hooks);
 
-#ifdef __APPLE__
-/* Resolve the default per-user macOS settings.json path. */
-bool macos_settings_path(char *path, size_t capacity);
-#endif
-
 /* Callback polled by the updater before swapping installed files on disk. */
 typedef bool (*app_updater_abort_fn)(void *user);
 
@@ -57,15 +52,5 @@ bool app_updater_install_release(const char *repo, const char *tag,
                                  char *relaunch_path, size_t relaunch_cap,
                                  app_updater_abort_fn should_abort, void *abort_user,
                                  char *err, size_t err_cap);
-
-#ifdef __APPLE__
-/* Verify staged_bundle's code signature against installed_bundle's signing identity. */
-bool macos_updater_verify_bundle_signature(const char *installed_bundle,
-                                           const char *staged_bundle,
-                                           bool *out_has_cert_identity,
-                                           app_updater_abort_fn should_abort,
-                                           void *abort_user,
-                                           char *err, size_t err_cap);
-#endif
 
 #endif

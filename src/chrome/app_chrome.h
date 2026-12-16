@@ -40,7 +40,7 @@ typedef void (*app_action_fn)(cui_ctx *ui, void *user);
 typedef struct {
     const char *id;              /* Stable unique ID for lookup & keybinding persistence (e.g. "save"). */
     const char *title;           /* Display label in Command Palette, Keybindings, and menus (required). */
-    const char *icon;            /* Optional CUI_ICON_* for Command Palette and Windows/Linux menus. */
+    const char *icon;            /* Optional CUI_ICON_* for Command Palette and menus. */
     const char *group;           /* Optional Command Palette group (defaults to "Actions"). */
     app_menu_group menu;         /* Optional top-level menu placement (default APP_MENU_NONE). */
     cui_key_combo default_combo; /* Default keyboard shortcut, or {0} for unbound. */
@@ -138,11 +138,6 @@ typedef struct {
     bool env_theme_override;
     bool env_accent_override;
     bool env_screenshot_mode;
-#ifdef __APPLE__
-    int pending_action;
-    cui_key pending_edit_key;
-    cui_key injected_edit_key;
-#endif
 } app_chrome;
 
 /* Parse CLI, load settings, and initialize chrome. Returns false when the app should exit with *exit_code. */

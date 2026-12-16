@@ -17,10 +17,9 @@ typedef enum {
 bool app_log_init(const char *path, size_t max_bytes);
 void app_log_shutdown(void);
 
-/* Install OS crash handlers (SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL on POSIX;
- * unhandled exceptions and SIGABRT on Windows) that append a crash summary and
- * stack trace to the active log file and stderr before letting the OS terminate
- * the process normally. Safe to call multiple times. */
+/* Install Windows crash handlers (unhandled exceptions and SIGABRT) that append
+ * a crash summary and stack trace to the active log file and stderr before
+ * letting Windows terminate the process normally. Safe to call multiple times. */
 void app_log_install_crash_handler(void);
 void app_log_uninstall_crash_handler(void);
 

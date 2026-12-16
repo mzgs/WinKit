@@ -1,22 +1,9 @@
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
-#endif
-
 #include "chrome_internal.h"
+#include <direct.h>
+#include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef _WIN32
-#include <direct.h>
-#include <process.h>
-#define getpid _getpid
-#define test_rmdir _rmdir
-#else
-#include <sys/stat.h>
-#include <unistd.h>
-#define test_rmdir rmdir
-#endif
 
 static int failures = 0;
 
@@ -57,19 +44,12 @@ static void on_custom(cui_ctx *ui, void *user) {
 
 static void temp_settings_path(const char *tag, char *dir_out, size_t dir_cap,
                                char *file_out, size_t file_cap) {
-    const char *dir = getenv("TMPDIR");
-#ifdef _WIN32
-    if (!dir || !dir[0]) dir = getenv("TEMP");
+    const char *dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
     if (!dir || !dir[0]) dir = ".";
-    snprintf(dir_out, dir_cap, "%s\\c_gui_actions_test_%s_%d", dir, tag, (int)getpid());
+    snprintf(dir_out, dir_cap, "%s\\winkit_actions_test_%s_%d", dir, tag, (int)_getpid());
     (void)_mkdir(dir_out);
     snprintf(file_out, file_cap, "%s\\settings.json", dir_out);
-#else
-    if (!dir || !dir[0]) dir = "/tmp";
-    snprintf(dir_out, dir_cap, "%s/c_gui_actions_test_%s_%d", dir, tag, (int)getpid());
-    (void)mkdir(dir_out, 0700);
-    snprintf(file_out, file_cap, "%s/settings.json", dir_out);
-#endif
     remove(file_out);
 }
 
@@ -77,16 +57,11 @@ static void cleanup_test_dir(const char *dir_path, const char *settings_path) {
     remove(settings_path);
     char log_path[1088];
     char log_bak[1088];
-#ifdef _WIN32
     snprintf(log_path, sizeof log_path, "%s\\app.log", dir_path);
     snprintf(log_bak, sizeof log_bak, "%s\\app.log.1", dir_path);
-#else
-    snprintf(log_path, sizeof log_path, "%s/app.log", dir_path);
-    snprintf(log_bak, sizeof log_bak, "%s/app.log.1", dir_path);
-#endif
     remove(log_path);
     remove(log_bak);
-    test_rmdir(dir_path);
+    _rmdir(dir_path);
 }
 
 static bool write_text_file(const char *path, const char *content) {
@@ -137,14 +112,10 @@ static void test_settings_recovery(void) {
     CHECK(!chrome.settings_load_failed);
     CHECK(!app_settings_load(&chrome.settings, path));
     chrome.settings.example_number = 85;
-#ifdef _WIN32
     CHECK(_mkdir(path) == 0);
-#else
-    CHECK(mkdir(path, 0700) == 0);
-#endif
     CHECK(!chrome_save_settings(&chrome, NULL));
     CHECK(chrome.settings_dirty && chrome.settings_save_failed);
-    CHECK(test_rmdir(path) == 0);
+    CHECK(_rmdir(path) == 0);
     app_chrome_shutdown(&chrome);
     CHECK(!chrome.settings_dirty && !chrome.settings_save_failed);
     init_test_chrome(&chrome, path);
@@ -302,19 +273,10 @@ static void test_deferred_keybindings_persistence_and_reset(void) {
 
     chrome.settings.keybindings[find_kb].combo = (cui_key_combo){ CUI_MOD_PRIMARY, CUI_KEY_COMMA };
     CHECK(app_keybinding_conflict(&chrome.settings, find_kb) == APP_CONFLICT_SETTINGS);
-#ifdef __APPLE__
-    chrome.settings.keybindings[find_kb].combo = (cui_key_combo){ CUI_MOD_PRIMARY | CUI_MOD_CTRL, CUI_KEY_F };
-    CHECK(app_keybinding_conflict(&chrome.settings, find_kb) == APP_CONFLICT_SETTINGS);
-    chrome.settings.keybindings[find_kb].combo = (cui_key_combo){ CUI_MOD_PRIMARY, CUI_KEY_Q };
-    CHECK(app_keybinding_conflict(&chrome.settings, find_kb) == APP_CONFLICT_SETTINGS);
-    chrome.settings.keybindings[find_kb].combo = (cui_key_combo){ CUI_MOD_PRIMARY, CUI_KEY_W };
-    CHECK(app_keybinding_conflict(&chrome.settings, find_kb) == APP_CONFLICT_SETTINGS);
-#else
     chrome.settings.keybindings[find_kb].combo = (cui_key_combo){ CUI_MOD_PRIMARY, CUI_KEY_Q };
     CHECK(app_keybinding_conflict(&chrome.settings, find_kb) == APP_CONFLICT_SETTINGS);
     chrome.settings.keybindings[find_kb].combo = (cui_key_combo){ 0, CUI_KEY_F11 };
     CHECK(app_keybinding_conflict(&chrome.settings, find_kb) == APP_CONFLICT_SETTINGS);
-#endif
 
     /* Hidden-from-keybindings actions with fixed combos flag conflicts via chrome_keybinding_conflict */
     CHECK(app_chrome_register_action(&chrome, &(app_action_desc){
@@ -472,11 +434,7 @@ static void test_shortcuts_and_text_focus(void) {
         {
             .id = "clash_fs",
             .title = "Clash Fullscreen",
-#ifdef __APPLE__
-            .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_CTRL, CUI_KEY_F },
-#else
             .default_combo = { 0, CUI_KEY_F11 },
-#endif
             .on_trigger = on_custom,
         },
     };
@@ -509,21 +467,13 @@ static void test_shortcuts_and_text_focus(void) {
     CHECK(st.save_calls == 1);
 
     /* Built-in fullscreen shortcut must not double-fire a clashing action. */
-#ifdef __APPLE__
-    cui_input_key(ui, CUI_KEY_F, true, CUI_MOD_PRIMARY | CUI_MOD_CTRL);
-#else
     cui_input_key(ui, CUI_KEY_F11, true, 0);
-#endif
     cui_begin_frame(ui, 1.0f / 60.0f);
     app_chrome_begin_frame(&chrome, ui);
     cui_input(ui, "test-input", text_buf, sizeof text_buf);
     app_chrome_end_frame(&chrome, ui);
     cui_end_frame(ui);
-#ifdef __APPLE__
-    cui_input_key(ui, CUI_KEY_F, false, 0);
-#else
     cui_input_key(ui, CUI_KEY_F11, false, 0);
-#endif
     CHECK(st.custom_calls == 0);
 
     /* Click to focus the text input. */
@@ -557,16 +507,6 @@ static void test_shortcuts_and_text_focus(void) {
     CHECK(!chrome.palette_open);
 
     /* Reserved chrome shortcuts still work (and don't leak to actions) while a text input is focused. */
-#ifdef __APPLE__
-    cui_input_key(ui, CUI_KEY_F, true, CUI_MOD_PRIMARY | CUI_MOD_CTRL);
-    cui_begin_frame(ui, 1.0f / 60.0f);
-    app_chrome_begin_frame(&chrome, ui);
-    cui_input(ui, "test-input", text_buf, sizeof text_buf);
-    app_chrome_end_frame(&chrome, ui);
-    cui_end_frame(ui);
-    cui_input_key(ui, CUI_KEY_F, false, 0);
-    CHECK(st.custom_calls == 0);
-#else
     cui_input_key(ui, CUI_KEY_COMMA, true, CUI_MOD_PRIMARY);
     cui_begin_frame(ui, 1.0f / 60.0f);
     app_chrome_begin_frame(&chrome, ui);
@@ -576,7 +516,6 @@ static void test_shortcuts_and_text_focus(void) {
     cui_input_key(ui, CUI_KEY_COMMA, false, 0);
     CHECK(chrome.settings_open);
     chrome.settings_open = false;
-#endif
 
     cui_destroy(ui);
     app_chrome_shutdown(&chrome);
@@ -695,23 +634,17 @@ static void test_settings_dir_rejects_file_and_env_path(void) {
 
     char blocker[1088];
     char nested[1152];
-#ifdef _WIN32
     snprintf(blocker, sizeof blocker, "%s\\not_a_dir", dir);
     snprintf(nested, sizeof nested, "%s\\settings.json", blocker);
-#else
-    snprintf(blocker, sizeof blocker, "%s/not_a_dir", dir);
-    snprintf(nested, sizeof nested, "%s/settings.json", blocker);
-#endif
     CHECK(write_text_file(blocker, "file"));
     char out_dir[1088];
     CHECK(!app_settings_dir(out_dir, sizeof out_dir, nested, true));
     remove(blocker);
 
-#ifndef _WIN32
     /* APP_SETTINGS_PATH is used when --settings is not provided on the CLI. */
-    CHECK(setenv("APP_SETTINGS_PATH", path, 1) == 0);
-    CHECK(setenv("CUI_THEME", "invalid", 1) == 0);
-    CHECK(setenv("CUI_ACCENT", "invalid", 1) == 0);
+    CHECK(_putenv_s("APP_SETTINGS_PATH", path) == 0);
+    CHECK(_putenv_s("CUI_THEME", "invalid") == 0);
+    CHECK(_putenv_s("CUI_ACCENT", "invalid") == 0);
     app_chrome chrome;
     char arg0[] = "actions_tests";
     char *argv[] = { arg0 };
@@ -723,17 +656,16 @@ static void test_settings_dir_rejects_file_and_env_path(void) {
     CHECK(!chrome.env_accent_override);
     app_chrome_shutdown(&chrome);
 
-    CHECK(setenv("CUI_THEME", "dark", 1) == 0);
-    CHECK(setenv("CUI_ACCENT", "blue", 1) == 0);
+    CHECK(_putenv_s("CUI_THEME", "dark") == 0);
+    CHECK(_putenv_s("CUI_ACCENT", "blue") == 0);
     CHECK(app_chrome_init(&chrome, 1, argv, &exit_code));
     CHECK(chrome.env_theme_override);
     CHECK(chrome.env_accent_override);
     app_chrome_shutdown(&chrome);
 
-    unsetenv("CUI_THEME");
-    unsetenv("CUI_ACCENT");
-    unsetenv("APP_SETTINGS_PATH");
-#endif
+    (void)_putenv_s("CUI_THEME", "");
+    (void)_putenv_s("CUI_ACCENT", "");
+    (void)_putenv_s("APP_SETTINGS_PATH", "");
 
     cleanup_test_dir(dir, path);
 }

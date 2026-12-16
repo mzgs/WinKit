@@ -1,17 +1,18 @@
 # Working on this app
 
-This is a C99 desktop app using [Better-C-UI](https://github.com/mzgs/Better-C-UI).
+This is a Windows-only C99 desktop app using [Better-C-UI](https://github.com/mzgs/Better-C-UI).
 Keep changes small and use existing CUI components before adding custom drawing
 or dependencies.
 
 ## Layout
 
 - `main.c`: user-facing entry point (`app_state`, `app_chrome_register_actions()`, `frame()`, `main()`).
-- `resources/`: app icons (`app.png`, `app.icns`, `app.ico`, `generate_icons.sh`) and OS metadata templates (`Info.plist.in`, `app.rc.in`, `app.desktop.in`).
-- `src/chrome/`: app chrome (`app_chrome.{h,c}`, `settings_dialog.c`, `command_palette.c`).
-- `src/log/`: thread-safe, size-capped file logging and crash signal handlers (`app_log.{h,c}`).
+- `run.ps1` / `release.ps1`: Windows PowerShell helpers to build/run/test and cut releases.
+- `resources/`: Windows app icon (`app.png`, `app.ico`, `generate_icon.ps1`), resource template (`app.rc.in`), and generated config header template (`app_config.h.in`).
+- `src/chrome/`: app chrome (`app_chrome.{h,c}`, `settings_dialog.c`, `command_palette.c`, `updater.{h,c}`).
+- `src/log/`: thread-safe, size-capped file logging and Windows crash handlers (`app_log.{h,c}`).
 - `src/settings/`: JSON persistence, atomic writes, and keybinding helpers (`settings.{h,c}`).
-- `src/platform/`: OS-specific dark mode, window positioning, and macOS native menu bar (`platform.h`, `platform_*.{c,m}`, `app_menu.h`, `app_menu_macos.m`).
+- `src/platform/`: Windows dark mode (DWM), window positioning, and WinHTTP update checks (`platform.h`, `platform_win32.c`).
 
 ## Library reference
 
@@ -42,20 +43,22 @@ or dependencies.
   end calls must run. Use explicit begin/end APIs when early exits are needed.
 - Keep the frame callback responsive. The app sleeps when idle; leave
   continuous rendering off unless the feature needs it.
-- Retain `cui::cui` linking and `cui_app_target(winkit)` in CMake so platform
+- Retain `cui::cui` linking and `cui_app_target(winkit)` in CMake so Windows
   libraries and GUI executable flags remain correct.
 
 ## Build and verify
 
-```sh
+```powershell
+.\run.ps1 -Test
+```
+
+Or with CMake directly:
+
+```powershell
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-CTest runs `window_smoke` and (on macOS) `run_script_smoke`. The smoke tests need a graphical desktop, save
-`build/window-smoke.png`, and check startup, rendering, and exit.
-For UI changes, also run the app and exercise the changed interactions,
-keyboard navigation, resizing, and light/dark themes. On macOS launch with
-`./run.sh` to build changed files and run; see `README.md` for other platforms.
-Report checks performed and any platform or interaction left untested.
+CTest runs `log_tests`, `updater_tests`, `actions_tests`, `window_smoke`, and `run_script_smoke`. The smoke tests need a graphical Windows desktop, save `build\window-smoke.png` and `build\run-smoke.png`, and check startup, rendering, and exit.
+For UI changes, also run `.\run.ps1` and exercise the changed interactions, keyboard navigation, resizing, and light/dark themes. Report checks performed and any interaction left untested.

@@ -2,9 +2,6 @@
 #include "updater.h"
 #include <stdio.h>
 #include <string.h>
-#ifdef __APPLE__
-#include <unistd.h>
-#endif
 
 static int failures = 0;
 
@@ -16,7 +13,7 @@ static int failures = 0;
 } while (0)
 
 static void test_valid_repo(void) {
-    CHECK(app_updater_valid_repo("mzgs/C-GUI-Template"));
+    CHECK(app_updater_valid_repo("mzgs/WinKit"));
     CHECK(app_updater_valid_repo("owner_1/repo.name-2"));
     CHECK(!app_updater_valid_repo(NULL));
     CHECK(!app_updater_valid_repo(""));
@@ -33,29 +30,29 @@ static void test_extract_release_tag(void) {
     char tag[64];
 
     CHECK(app_updater_extract_release_tag(
-        "https://github.com/mzgs/C-GUI-Template/releases/tag/v0.1.5", tag, sizeof tag));
+        "https://github.com/mzgs/WinKit/releases/tag/v0.1.5", tag, sizeof tag));
     CHECK(strcmp(tag, "v0.1.5") == 0);
 
     CHECK(app_updater_extract_release_tag(
-        "https://github.com/mzgs/C-GUI-Template/releases/tag/v1.2.3-beta.1?foo=bar", tag, sizeof tag));
+        "https://github.com/mzgs/WinKit/releases/tag/v1.2.3-beta.1?foo=bar", tag, sizeof tag));
     CHECK(strcmp(tag, "v1.2.3-beta.1") == 0);
 
     CHECK(app_updater_extract_release_tag(
-        "https://github.com/mzgs/C-GUI-Template/releases/tag/0.2.0#notes", tag, sizeof tag));
+        "https://github.com/mzgs/WinKit/releases/tag/0.2.0#notes", tag, sizeof tag));
     CHECK(strcmp(tag, "0.2.0") == 0);
 
     CHECK(!app_updater_extract_release_tag(
-        "https://github.com/mzgs/C-GUI-Template/releases", tag, sizeof tag));
+        "https://github.com/mzgs/WinKit/releases", tag, sizeof tag));
     CHECK(!app_updater_extract_release_tag(
-        "https://github.com/mzgs/C-GUI-Template/releases/tag/", tag, sizeof tag));
+        "https://github.com/mzgs/WinKit/releases/tag/", tag, sizeof tag));
     CHECK(!app_updater_extract_release_tag(
-        "https://github.com/mzgs/C-GUI-Template/releases/tag/..", tag, sizeof tag));
+        "https://github.com/mzgs/WinKit/releases/tag/..", tag, sizeof tag));
     CHECK(!app_updater_extract_release_tag(
-        "https://github.com/mzgs/C-GUI-Template/releases/tag/v1.0%20bad", tag, sizeof tag));
+        "https://github.com/mzgs/WinKit/releases/tag/v1.0%20bad", tag, sizeof tag));
 
     char tiny[4];
     CHECK(!app_updater_extract_release_tag(
-        "https://github.com/mzgs/C-GUI-Template/releases/tag/v0.1.5", tiny, sizeof tiny));
+        "https://github.com/mzgs/WinKit/releases/tag/v0.1.5", tiny, sizeof tiny));
 }
 
 static void test_compare_versions(void) {
@@ -108,7 +105,7 @@ static void test_check_due(void) {
 }
 
 static void test_lifecycle(void) {
-    app_updater *u = app_updater_create("mzgs/C-GUI-Template", "0.1.0");
+    app_updater *u = app_updater_create("mzgs/WinKit", "0.1.0");
     CHECK(u != NULL);
     CHECK(!app_updater_is_busy(u));
     app_update_snapshot snap;
@@ -117,30 +114,8 @@ static void test_lifecycle(void) {
     app_updater_destroy(u);
 
     CHECK(app_updater_create("invalid-repo", "0.1.0") == NULL);
-    CHECK(app_updater_create("mzgs/C-GUI-Template", "") == NULL);
+    CHECK(app_updater_create("mzgs/WinKit", "") == NULL);
 }
-
-#ifdef __APPLE__
-static void test_macos_bundle_signature(void) {
-    const char *app_a = "/System/Applications/Calculator.app";
-    const char *app_b = "/System/Applications/TextEdit.app";
-    if (access(app_a, F_OK) != 0 || access(app_b, F_OK) != 0) return;
-
-    bool has_cert = false;
-    char err[256] = "";
-    CHECK(macos_updater_verify_bundle_signature(app_a, app_a, &has_cert,
-                                                NULL, NULL, err, sizeof err));
-    CHECK(has_cert);
-    CHECK(err[0] == '\0');
-
-    has_cert = false;
-    err[0] = '\0';
-    CHECK(!macos_updater_verify_bundle_signature(app_a, app_b, &has_cert,
-                                                 NULL, NULL, err, sizeof err));
-    CHECK(has_cert);
-    CHECK(strstr(err, "code signature verification") != NULL);
-}
-#endif
 
 int main(void) {
     test_valid_repo();
@@ -148,9 +123,6 @@ int main(void) {
     test_compare_versions();
     test_check_due();
     test_lifecycle();
-#ifdef __APPLE__
-    test_macos_bundle_signature();
-#endif
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;

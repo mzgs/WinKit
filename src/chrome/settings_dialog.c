@@ -6,7 +6,7 @@
 static void setting_row_begin(cui_ctx *ui, const char *label, bool compact, bool center) {
     cui_box_begin(ui, &(cui_box){
         .dir = compact ? CUI_COLUMN : CUI_ROW,
-        .gap = compact ? 6 : 16,
+        .gap = compact ? 6.0f : 16.0f,
         .align = center ? (compact ? CUI_ALIGN_STRETCH : CUI_ALIGN_CENTER) : CUI_ALIGN_DEFAULT,
     });
     cui_text(ui, label, .font = CUI_FONT_MEDIUM, .width = compact ? CUI_FILL : CUI_PX(168));

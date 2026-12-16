@@ -1,17 +1,8 @@
 #include "app_log.h"
+#include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef _WIN32
-#include <process.h>
-#define getpid _getpid
-#else
-#include <fcntl.h>
-#include <signal.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 static int failures = 0;
 
@@ -32,15 +23,10 @@ static bool read_all(const char *path, char *buf, size_t cap) {
 }
 
 static void temp_log_paths(const char *tag, char *log_path, size_t cap, char *backup_path, size_t bcap) {
-    const char *dir = getenv("TMPDIR");
-#ifdef _WIN32
-    if (!dir || !dir[0]) dir = getenv("TEMP");
+    const char *dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
     if (!dir || !dir[0]) dir = ".";
-    snprintf(log_path, cap, "%s\\c_gui_log_test_%s_%d.log", dir, tag, (int)getpid());
-#else
-    if (!dir || !dir[0]) dir = "/tmp";
-    snprintf(log_path, cap, "%s/c_gui_log_test_%s_%d.log", dir, tag, (int)getpid());
-#endif
+    snprintf(log_path, cap, "%s\\winkit_log_test_%s_%d.log", dir, tag, (int)_getpid());
     snprintf(backup_path, bcap, "%s.1", log_path);
     remove(log_path);
     remove(backup_path);
@@ -101,80 +87,10 @@ static void test_rotation(void) {
 }
 
 static void test_crash_handler(void) {
-#ifdef _WIN32
     app_log_install_crash_handler();
     app_log_install_crash_handler();
     app_log_uninstall_crash_handler();
     app_log_uninstall_crash_handler();
-#else
-    char path[1024], backup[1024];
-    temp_log_paths("crash", path, sizeof path, backup, sizeof backup);
-
-    fflush(stdout);
-    fflush(stderr);
-    pid_t pid = fork();
-    CHECK(pid >= 0);
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        if (!app_log_init(path, 65536)) _exit(99);
-        app_log_install_crash_handler();
-        app_log_install_crash_handler(); /* idempotent */
-        abort();
-        _exit(98);
-    }
-    if (pid > 0) {
-        int status = 0;
-        CHECK(waitpid(pid, &status, 0) == pid);
-        CHECK(WIFSIGNALED(status));
-        CHECK(WTERMSIG(status) == SIGABRT);
-
-        char content[8192];
-        CHECK(read_all(path, content, sizeof content));
-        CHECK(strstr(content, " UTC [FATAL] Crash in ") != NULL);
-        CHECK(strstr(content, "signal SIGABRT") != NULL);
-#if defined(__APPLE__) || (defined(__linux__) && defined(__GLIBC__))
-        CHECK(strstr(content, "Backtrace (") != NULL);
-#endif
-    }
-    remove(path);
-    remove(backup);
-
-    /* Uninstalled handler should not log [FATAL] and should still terminate with SIGABRT. */
-    temp_log_paths("crash_uninstalled", path, sizeof path, backup, sizeof backup);
-    fflush(stdout);
-    fflush(stderr);
-    pid = fork();
-    CHECK(pid >= 0);
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        if (!app_log_init(path, 65536)) _exit(99);
-        app_log_install_crash_handler();
-        app_log_uninstall_crash_handler();
-        app_log_uninstall_crash_handler(); /* idempotent */
-        abort();
-        _exit(98);
-    }
-    if (pid > 0) {
-        int status = 0;
-        CHECK(waitpid(pid, &status, 0) == pid);
-        CHECK(WIFSIGNALED(status));
-        CHECK(WTERMSIG(status) == SIGABRT);
-
-        char content[1024] = "";
-        CHECK(read_all(path, content, sizeof content));
-        CHECK(strstr(content, "[FATAL]") == NULL);
-    }
-    remove(path);
-    remove(backup);
-#endif
 }
 
 int main(void) {

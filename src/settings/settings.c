@@ -1,7 +1,3 @@
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
-#endif
-
 #include "settings.h"
 #include "app_config.h"
 #include "app_log.h"
@@ -15,7 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
 #if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
@@ -23,18 +18,12 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <wchar.h>
+
 typedef wchar_t path_char;
 /* shortcut: GetTempFileNameW uses MAX_PATH, switch to long-path-aware file creation if needed. */
 enum { SETTINGS_PATH_CAP = MAX_PATH };
-#else
-#include <sys/stat.h>
-#include <unistd.h>
-typedef char path_char;
-enum { SETTINGS_PATH_CAP = PATH_MAX };
-#endif
 
 static bool settings_path(path_char *path, const char *override) {
-#ifdef _WIN32
     if (override) {
         if (!override[0]) return false;
         if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, override, -1, path, SETTINGS_PATH_CAP))
@@ -54,29 +43,8 @@ static bool settings_path(path_char *path, const char *override) {
     int len = swprintf(path, SETTINGS_PATH_CAP, L"%ls\\%ls\\settings.json", base, name);
     CoTaskMemFree(base);
     return len >= 0 && len < SETTINGS_PATH_CAP;
-#else
-    if (override) {
-        if (!override[0]) return false;
-        int len = snprintf(path, SETTINGS_PATH_CAP, "%s", override);
-        return len >= 0 && len < SETTINGS_PATH_CAP;
-    }
-#ifdef __APPLE__
-    return macos_settings_path(path, SETTINGS_PATH_CAP);
-#else
-    const char *base = getenv("XDG_CONFIG_HOME");
-    const char *suffix = "";
-    if (!base || base[0] != '/') {
-        base = getenv("HOME");
-        suffix = "/.config";
-    }
-    if (!base || base[0] != '/') return false;
-    int len = snprintf(path, SETTINGS_PATH_CAP, "%s%s/%s/settings.json", base, suffix, APP_NAME);
-    return len >= 0 && len < SETTINGS_PATH_CAP;
-#endif
-#endif
 }
 
-#ifdef _WIN32
 static bool is_directory(const wchar_t *path) {
     DWORD attrs = GetFileAttributesW(path);
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -98,29 +66,8 @@ static bool create_directories(wchar_t *path) {
     if (CreateDirectoryW(path, NULL)) return true;
     return GetLastError() == ERROR_ALREADY_EXISTS && is_directory(path);
 }
-#else
-static bool is_directory(const char *path) {
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-static bool create_directories(char *path) {
-    if (mkdir(path, 0700) == 0) return true;
-    if (errno == EEXIST) return is_directory(path);
-    if (errno != ENOENT) return false;
-    char *slash = strrchr(path, '/');
-    if (!slash || slash == path) return false;
-    *slash = '\0';
-    bool parent = create_directories(path);
-    *slash = '/';
-    if (!parent) return false;
-    if (mkdir(path, 0700) == 0) return true;
-    return errno == EEXIST && is_directory(path);
-}
-#endif
 
 static bool parent_directory(const path_char *path, path_char *dir, bool create) {
-#ifdef _WIN32
     wcscpy(dir, path);
     wchar_t *slash = wcsrchr(dir, L'\\');
     if (!slash) {
@@ -130,17 +77,6 @@ static bool parent_directory(const path_char *path, path_char *dir, bool create)
     if (slash == dir || (slash == dir + 2 && dir[1] == L':')) slash[1] = L'\0';
     else *slash = L'\0';
     return !create || create_directories(dir);
-#else
-    strcpy(dir, path);
-    char *slash = strrchr(dir, '/');
-    if (!slash) {
-        strcpy(dir, ".");
-        return true;
-    }
-    if (slash == dir) slash[1] = '\0';
-    else *slash = '\0';
-    return !create || (strcmp(dir, "/") == 0) || create_directories(dir);
-#endif
 }
 
 bool app_settings_dir(char *out, size_t capacity, const char *override, bool create) {
@@ -149,13 +85,8 @@ bool app_settings_dir(char *out, size_t capacity, const char *override, bool cre
     path_char path[SETTINGS_PATH_CAP];
     path_char dir[SETTINGS_PATH_CAP];
     if (!settings_path(path, override) || !parent_directory(path, dir, create)) return false;
-#ifdef _WIN32
     int len = WideCharToMultiByte(CP_UTF8, 0, dir, -1, out, (int)capacity, NULL, NULL);
     return len > 0 && (size_t)len <= capacity;
-#else
-    int len = snprintf(out, capacity, "%s", dir);
-    return len >= 0 && (size_t)len < capacity;
-#endif
 }
 
 int app_settings_find_keybinding(const app_settings *settings, const char *id) {
@@ -228,19 +159,10 @@ bool app_keybinding_pressed(cui_ctx *ui, const app_settings *settings, int index
 static bool is_reserved_combo(cui_key_combo combo) {
     if (combo.key == CUI_KEY_COMMA && combo.mods == CUI_MOD_PRIMARY)
         return true;
-#ifdef __APPLE__
-    if (combo.key == CUI_KEY_F && combo.mods == (CUI_MOD_PRIMARY | CUI_MOD_CTRL))
-        return true;
-    if (combo.mods == CUI_MOD_PRIMARY &&
-        (combo.key == CUI_KEY_Q || combo.key == CUI_KEY_W ||
-         combo.key == CUI_KEY_M || combo.key == CUI_KEY_H))
-        return true;
-#else
     if (combo.key == CUI_KEY_Q && combo.mods == CUI_MOD_PRIMARY)
         return true;
     if (combo.key == CUI_KEY_F11 && combo.mods == 0)
         return true;
-#endif
     return false;
 }
 
@@ -261,26 +183,12 @@ static bool write_settings(const path_char *path, yyjson_mut_doc *doc) {
     path_char temp[SETTINGS_PATH_CAP];
     path_char dir[SETTINGS_PATH_CAP];
     if (!parent_directory(path, dir, true)) return false;
-#ifdef _WIN32
     if (!GetTempFileNameW(dir, L"cfg", 0, temp)) return false;
     FILE *file = _wfopen(temp, L"wb");
-#else
-    int len = snprintf(temp, sizeof temp, "%s.XXXXXX", path);
-    if (len < 0 || (size_t)len >= sizeof temp) return false;
-    int fd = mkstemp(temp);
-    if (fd < 0) return false;
-    FILE *file = fdopen(fd, "wb");
-    if (!file) close(fd);
-#endif
     bool written = file && yyjson_mut_write_fp(file, doc, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL, NULL);
     if (file && fclose(file) != 0) written = false;
-#ifdef _WIN32
     if (written && MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING)) return true;
     DeleteFileW(temp);
-#else
-    if (written && rename(temp, path) == 0) return true;
-    unlink(temp);
-#endif
     return false;
 }
 
@@ -410,11 +318,7 @@ static bool load_settings(app_settings *settings, const char *override, bool sta
     if (!settings) return false;
     path_char path[SETTINGS_PATH_CAP];
     if (!settings_path(path, override)) return false;
-#ifdef _WIN32
     FILE *file = _wfopen(path, L"rb");
-#else
-    FILE *file = fopen(path, "rb");
-#endif
     if (!file) {
         if (errno == ENOENT) return startup;
         app_log_warn("Could not read settings.json (errno=%d)", errno);

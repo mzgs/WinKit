@@ -1,7 +1,3 @@
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_XOPEN_SOURCE)
-#define _XOPEN_SOURCE 700
-#endif
-
 #include "app_log.h"
 #include "app_config.h"
 #include <signal.h>
@@ -12,24 +8,12 @@
 #include <string.h>
 #include <time.h>
 
-#ifdef _WIN32
 #if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
 #endif
 #include <windows.h>
 #include <wchar.h>
-#else
-#include <errno.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#if defined(__APPLE__) || (defined(__linux__) && defined(__GLIBC__))
-#define APP_LOG_HAVE_EXECINFO 1
-#include <execinfo.h>
-#endif
-#endif
 
 #ifndef APP_NAME
 #define APP_NAME "App"
@@ -43,7 +27,6 @@ enum {
     APP_LOG_PATH_CAP = 4096,
 };
 
-#ifdef _WIN32
 static INIT_ONCE g_lock_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_lock;
 
@@ -63,17 +46,6 @@ static void log_lock(void) {
 static void log_unlock(void) {
     LeaveCriticalSection(&g_lock);
 }
-#else
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void log_lock(void) {
-    pthread_mutex_lock(&g_lock);
-}
-
-static void log_unlock(void) {
-    pthread_mutex_unlock(&g_lock);
-}
-#endif
 
 static FILE *g_file = NULL;
 static char g_path[APP_LOG_PATH_CAP] = "";
@@ -82,12 +54,8 @@ static size_t g_rotate_threshold = APP_LOG_DEFAULT_MAX_BYTES;
 static size_t g_bytes_written = 0;
 static app_log_level g_level = APP_LOG_INFO;
 static bool g_mirror_all_stderr = false;
-#ifdef _WIN32
 static wchar_t g_crash_wpath[APP_LOG_PATH_CAP];
 static volatile LONG g_crash_has_path = 0;
-#else
-static volatile sig_atomic_t g_crash_fd = -1;
-#endif
 
 static size_t rotate_backoff_step(void) {
     return g_max_bytes > 65536 ? 65536 : g_max_bytes;
@@ -103,7 +71,6 @@ static const char *level_tag(app_log_level level) {
     }
 }
 
-#ifdef _WIN32
 static bool utf8_to_wide(const char *src, wchar_t *dst, size_t cap) {
     if (!src || !src[0] || !dst || cap == 0) return false;
     return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, dst, (int)cap) > 0;
@@ -151,50 +118,6 @@ static bool rotate_log_file_locked(void) {
     }
     return g_file != NULL;
 }
-#else
-static FILE *open_log_file(const char *path, size_t *out_size) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (fd < 0) return NULL;
-    FILE *f = fdopen(fd, "ab");
-    if (!f) {
-        close(fd);
-        return NULL;
-    }
-    if (out_size) {
-        *out_size = 0;
-        struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_size > 0) {
-            *out_size = (size_t)st.st_size;
-        }
-    }
-    return f;
-}
-
-static bool rotate_log_file_locked(void) {
-    if (g_file) {
-        g_crash_fd = -1;
-        fclose(g_file);
-        g_file = NULL;
-    }
-    bool moved = false;
-    char backup[APP_LOG_PATH_CAP];
-    int n = snprintf(backup, sizeof backup, "%s.1", g_path);
-    if (n > 0 && (size_t)n < sizeof backup) {
-        moved = (rename(g_path, backup) == 0);
-    }
-    g_bytes_written = 0;
-    g_file = open_log_file(g_path, &g_bytes_written);
-    g_crash_fd = g_file ? (sig_atomic_t)fileno(g_file) : -1;
-    if (moved) {
-        g_rotate_threshold = g_max_bytes;
-    } else {
-        size_t step = rotate_backoff_step();
-        g_rotate_threshold = (g_bytes_written <= SIZE_MAX - step)
-            ? g_bytes_written + step : SIZE_MAX;
-    }
-    return g_file != NULL;
-}
-#endif
 
 bool app_log_init(const char *path, size_t max_bytes) {
     if (!path || !path[0]) return false;
@@ -202,11 +125,7 @@ bool app_log_init(const char *path, size_t max_bytes) {
     if (len + 3 >= sizeof g_path) return false;
 
     log_lock();
-#ifdef _WIN32
     InterlockedExchange(&g_crash_has_path, 0);
-#else
-    g_crash_fd = -1;
-#endif
     if (g_file) {
         fclose(g_file);
         g_file = NULL;
@@ -222,13 +141,9 @@ bool app_log_init(const char *path, size_t max_bytes) {
     }
     bool ok = (g_file != NULL);
     if (ok) {
-#ifdef _WIN32
         if (utf8_to_wide(g_path, g_crash_wpath, APP_LOG_PATH_CAP)) {
             InterlockedExchange(&g_crash_has_path, 1);
         }
-#else
-        g_crash_fd = (sig_atomic_t)fileno(g_file);
-#endif
     } else {
         g_path[0] = '\0';
     }
@@ -238,11 +153,7 @@ bool app_log_init(const char *path, size_t max_bytes) {
 
 void app_log_shutdown(void) {
     log_lock();
-#ifdef _WIN32
     InterlockedExchange(&g_crash_has_path, 0);
-#else
-    g_crash_fd = -1;
-#endif
     if (g_file) {
         fflush(g_file);
         fclose(g_file);
@@ -291,17 +202,10 @@ bool app_log_copy_path(char *out, size_t capacity) {
 static void format_timestamp(char *buf, size_t cap) {
     time_t now = time(NULL);
     struct tm tm_buf;
-#ifdef _WIN32
     if (localtime_s(&tm_buf, &now) != 0) {
         snprintf(buf, cap, "0000-00-00 00:00:00");
         return;
     }
-#else
-    if (!localtime_r(&now, &tm_buf)) {
-        snprintf(buf, cap, "0000-00-00 00:00:00");
-        return;
-    }
-#endif
     if (strftime(buf, cap, "%Y-%m-%d %H:%M:%S", &tm_buf) == 0) {
         snprintf(buf, cap, "0000-00-00 00:00:00");
     }
@@ -444,8 +348,6 @@ static void crash_append_utc_timestamp(char *buf, size_t cap, size_t *pos) {
     crash_append_str(buf, cap, pos, " UTC");
 }
 
-#ifdef _WIN32
-
 static volatile LONG g_in_crash = 0;
 static char g_win32_crash_buf[3072];
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prev_exception_filter = NULL;
@@ -580,189 +482,3 @@ void app_log_uninstall_crash_handler(void) {
     }
     log_unlock();
 }
-
-#else
-
-static const int k_crash_signals[] = {
-    SIGSEGV,
-    SIGABRT,
-    SIGFPE,
-    SIGILL,
-#ifdef SIGBUS
-    SIGBUS,
-#endif
-};
-
-enum { APP_LOG_CRASH_SIG_COUNT = (int)(sizeof k_crash_signals / sizeof k_crash_signals[0]) };
-
-static struct sigaction g_prev_sigactions[APP_LOG_CRASH_SIG_COUNT];
-static unsigned char g_alt_stack[128 * 1024];
-static stack_t g_prev_alt_stack;
-static bool g_alt_stack_installed = false;
-static bool g_crash_handler_installed = false;
-static volatile sig_atomic_t g_in_crash = 0;
-
-static const char *posix_signal_name(int sig) {
-    switch (sig) {
-    case SIGSEGV: return "SIGSEGV";
-    case SIGABRT: return "SIGABRT";
-    case SIGFPE:  return "SIGFPE";
-    case SIGILL:  return "SIGILL";
-#ifdef SIGBUS
-    case SIGBUS:  return "SIGBUS";
-#endif
-    default:      return "SIGNAL";
-    }
-}
-
-static bool signal_has_fault_addr(int sig) {
-    switch (sig) {
-    case SIGSEGV:
-    case SIGFPE:
-    case SIGILL:
-#ifdef SIGBUS
-    case SIGBUS:
-#endif
-        return true;
-    default:
-        return false;
-    }
-}
-
-static void write_all_fd(int fd, const char *buf, size_t len) {
-    if (fd < 0) return;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
-        if (n > 0) {
-            off += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
-}
-
-static void crash_reraise_default(int sig) {
-    if (sig > 0) {
-        struct sigaction dfl;
-        memset(&dfl, 0, sizeof dfl);
-        dfl.sa_handler = SIG_DFL;
-        sigemptyset(&dfl.sa_mask);
-        (void)sigaction(sig, &dfl, NULL);
-
-        sigset_t unblock;
-        sigemptyset(&unblock);
-        sigaddset(&unblock, sig);
-        (void)pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
-
-        (void)raise(sig);
-    }
-    _exit(128 + (sig & 0x7f));
-}
-
-static void crash_signal_handler(int sig, siginfo_t *info, void *ucontext) {
-    (void)ucontext;
-#if defined(__GNUC__) || defined(__clang__)
-    if (__atomic_exchange_n(&g_in_crash, 1, __ATOMIC_ACQ_REL) != 0) {
-        crash_reraise_default(sig);
-    }
-#else
-    if (g_in_crash) {
-        crash_reraise_default(sig);
-    }
-    g_in_crash = 1;
-#endif
-
-    char buf[512];
-    size_t pos = 0;
-    crash_append_utc_timestamp(buf, sizeof buf, &pos);
-    crash_append_str(buf, sizeof buf, &pos, " [FATAL] Crash in " APP_NAME " " APP_VERSION ": signal ");
-    crash_append_str(buf, sizeof buf, &pos, posix_signal_name(sig));
-    crash_append_str(buf, sizeof buf, &pos, " (");
-    crash_append_int(buf, sizeof buf, &pos, sig);
-    crash_append_char(buf, sizeof buf, &pos, ')');
-    if (info && signal_has_fault_addr(sig)) {
-        crash_append_str(buf, sizeof buf, &pos, " at ");
-        crash_append_hex(buf, sizeof buf, &pos, (uintptr_t)info->si_addr, 1);
-    }
-    crash_append_char(buf, sizeof buf, &pos, '\n');
-
-    int fd = (int)g_crash_fd;
-    if (fd >= 0) write_all_fd(fd, buf, pos);
-    if (fd != STDERR_FILENO) write_all_fd(STDERR_FILENO, buf, pos);
-
-#ifdef APP_LOG_HAVE_EXECINFO
-    void *frames[64];
-    int nframes = backtrace(frames, 64);
-    if (nframes > 0) {
-        char hdr[64];
-        size_t hpos = 0;
-        crash_append_str(hdr, sizeof hdr, &hpos, "Backtrace (");
-        crash_append_int(hdr, sizeof hdr, &hpos, nframes);
-        crash_append_str(hdr, sizeof hdr, &hpos, " frames):\n");
-        if (fd >= 0) {
-            write_all_fd(fd, hdr, hpos);
-            backtrace_symbols_fd(frames, nframes, fd);
-        }
-        if (fd != STDERR_FILENO) {
-            write_all_fd(STDERR_FILENO, hdr, hpos);
-            backtrace_symbols_fd(frames, nframes, STDERR_FILENO);
-        }
-    }
-#endif
-
-    crash_reraise_default(sig);
-}
-
-void app_log_install_crash_handler(void) {
-    log_lock();
-    if (!g_crash_handler_installed) {
-        g_in_crash = 0;
-#ifdef APP_LOG_HAVE_EXECINFO
-        /* Warm up libgcc/unwinder outside signal context so backtrace() won't dlopen on crash. */
-        void *warmup[1];
-        (void)backtrace(warmup, 1);
-#endif
-        stack_t ss;
-        memset(&ss, 0, sizeof ss);
-        ss.ss_sp = g_alt_stack;
-        ss.ss_size = sizeof g_alt_stack;
-        ss.ss_flags = 0;
-        g_alt_stack_installed = (sigaltstack(&ss, &g_prev_alt_stack) == 0);
-
-        struct sigaction sa;
-        memset(&sa, 0, sizeof sa);
-        sa.sa_sigaction = crash_signal_handler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_SIGINFO | SA_RESETHAND | (g_alt_stack_installed ? SA_ONSTACK : 0);
-        for (int i = 0; i < APP_LOG_CRASH_SIG_COUNT; ++i) {
-            (void)sigaction(k_crash_signals[i], &sa, &g_prev_sigactions[i]);
-        }
-        g_crash_handler_installed = true;
-    }
-    log_unlock();
-}
-
-void app_log_uninstall_crash_handler(void) {
-    log_lock();
-    if (g_crash_handler_installed) {
-        for (int i = 0; i < APP_LOG_CRASH_SIG_COUNT; ++i) {
-            (void)sigaction(k_crash_signals[i], &g_prev_sigactions[i], NULL);
-        }
-        if (g_alt_stack_installed) {
-            if (sigaltstack(&g_prev_alt_stack, NULL) != 0) {
-                stack_t disable;
-                memset(&disable, 0, sizeof disable);
-                disable.ss_flags = SS_DISABLE;
-                (void)sigaltstack(&disable, NULL);
-            }
-            g_alt_stack_installed = false;
-        }
-        g_crash_handler_installed = false;
-    }
-    log_unlock();
-}
-
-#endif

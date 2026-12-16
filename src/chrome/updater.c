@@ -1,7 +1,3 @@
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
-#endif
-
 #include "updater.h"
 #include "app_config.h"
 #include "app_log.h"
@@ -12,29 +8,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
 #if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
 #endif
 #include <windows.h>
+
 typedef CRITICAL_SECTION updater_mutex;
 static void mutex_init(updater_mutex *m) { InitializeCriticalSection(m); }
 static void mutex_destroy(updater_mutex *m) { DeleteCriticalSection(m); }
 static void mutex_lock(updater_mutex *m) { EnterCriticalSection(m); }
 static void mutex_unlock(updater_mutex *m) { LeaveCriticalSection(m); }
-#else
-#include <errno.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <sys/wait.h>
-#include <unistd.h>
-typedef pthread_mutex_t updater_mutex;
-static void mutex_init(updater_mutex *m) { pthread_mutex_init(m, NULL); }
-static void mutex_destroy(updater_mutex *m) { pthread_mutex_destroy(m); }
-static void mutex_lock(updater_mutex *m) { pthread_mutex_lock(m); }
-static void mutex_unlock(updater_mutex *m) { pthread_mutex_unlock(m); }
-#endif
 
 #ifndef APP_GITHUB_REPO
 #define APP_GITHUB_REPO ""
@@ -46,11 +30,7 @@ struct app_updater {
     bool destroyed;
     bool has_worker;
     bool worker_is_install;
-#ifdef _WIN32
     HANDLE worker;
-#else
-    pthread_t worker;
-#endif
     char repo[128];
     char current_version[64];
     app_update_snapshot snap;
@@ -281,7 +261,6 @@ static bool updater_should_abort(void *user) {
 }
 
 static void updater_join_worker(app_updater *u, bool wait_full) {
-#ifdef _WIN32
     HANDLE handle = NULL;
     mutex_lock(&u->mu);
     if (u->has_worker) {
@@ -294,21 +273,6 @@ static void updater_join_worker(app_updater *u, bool wait_full) {
         WaitForSingleObject(handle, wait_full ? INFINITE : 250);
         CloseHandle(handle);
     }
-#else
-    (void)wait_full;
-    pthread_t tid;
-    bool join = false;
-    mutex_lock(&u->mu);
-    if (u->has_worker) {
-        tid = u->worker;
-        u->has_worker = false;
-        join = true;
-    }
-    mutex_unlock(&u->mu);
-    if (join) {
-        (void)pthread_join(tid, NULL);
-    }
-#endif
 }
 
 void app_updater_destroy(app_updater *updater) {
@@ -418,7 +382,6 @@ static void run_worker(app_updater *u) {
     updater_release(u);
 }
 
-#ifdef _WIN32
 static DWORD WINAPI worker_thread_entry(LPVOID param) {
     run_worker((app_updater *)param);
     return 0;
@@ -431,20 +394,6 @@ static bool spawn_worker_locked(app_updater *u) {
     u->has_worker = true;
     return true;
 }
-#else
-static void *worker_thread_entry(void *param) {
-    run_worker((app_updater *)param);
-    return NULL;
-}
-
-static bool spawn_worker_locked(app_updater *u) {
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, worker_thread_entry, u) != 0) return false;
-    u->worker = tid;
-    u->has_worker = true;
-    return true;
-}
-#endif
 
 static bool updater_start_worker(app_updater *updater, bool install) {
     if (!updater) return false;
@@ -516,60 +465,8 @@ bool app_updater_is_busy(app_updater *updater) {
 }
 
 bool app_updater_relaunch(const char *relaunch_path, const char *settings_path, bool software_renderer) {
-#ifdef _WIN32
     (void)relaunch_path;
     (void)settings_path;
     (void)software_renderer;
     return false;
-#else
-    if (!relaunch_path || !relaunch_path[0]) return false;
-    char pid_str[32];
-    snprintf(pid_str, sizeof pid_str, "%ld", (long)getpid());
-    long limit = sysconf(_SC_OPEN_MAX);
-    int max_fd = limit < STDERR_FILENO + 1 ? 256 : (limit > 4096 ? 4096 : (int)limit);
-
-    pid_t pid = fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-        (void)setsid();
-        pid_t grand = fork();
-        if (grand < 0) _exit(1);
-        if (grand > 0) _exit(0);
-
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            (void)dup2(devnull, STDIN_FILENO);
-            (void)dup2(devnull, STDOUT_FILENO);
-            (void)dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-        for (int fd = STDERR_FILENO + 1; fd < max_fd; ++fd) {
-            close(fd);
-        }
-        static const char script[] =
-            "pid=\"$1\"; target=\"$2\"; settings=\"$3\"; shift 3; i=0; "
-#ifdef __APPLE__
-            /* Launch Services can start the new app in a different directory. */
-            "case \"$settings\" in ''|/*) ;; *) settings=\"$PWD/$settings\" ;; esac; "
-#endif
-            "if [ -n \"$settings\" ]; then set -- \"$@\" --settings \"$settings\"; fi; "
-            "while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do "
-            "sleep 0.05; i=$((i + 1)); "
-            "done; "
-#ifdef __APPLE__
-            "exec /usr/bin/open -n \"$target\" --args \"$@\"";
-#else
-            "exec \"$target\" \"$@\"";
-#endif
-        execl("/bin/sh", "sh", "-c", script, "relaunch", pid_str, relaunch_path,
-              settings_path ? settings_path : "", software_renderer ? "--software" : (char *)NULL,
-              (char *)NULL);
-        _exit(127);
-    }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return false;
-    }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-#endif
 }

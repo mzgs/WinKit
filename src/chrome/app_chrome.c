@@ -7,10 +7,6 @@
 #include <string.h>
 #include <time.h>
 
-#ifdef __APPLE__
-#include "app_menu.h"
-#endif
-
 const char *const chrome_theme_icons[APP_THEME_COUNT] = {
     CUI_ICON_MONITOR, CUI_ICON_SUN, CUI_ICON_MOON
 };
@@ -146,7 +142,6 @@ void chrome_format_debug_info(const app_chrome *chrome, cui_ctx *ui, char *out, 
 
     snprintf(out, cap,
              "App: %s %s\n"
-             "Bundle ID: %s\n"
              "OS: %s\n"
              "Backend: %s (%s)\n"
              "Theme: %s (%s) · Scale: %d%%\n"
@@ -154,7 +149,6 @@ void chrome_format_debug_info(const app_chrome *chrome, cui_ctx *ui, char *out, 
              "Settings dir: %s\n"
              "Log file: %s",
              APP_NAME, APP_VERSION,
-             APP_BUNDLE_ID[0] ? APP_BUNDLE_ID : "none",
              os_info,
              backend ? backend : "unknown", renderer,
              resolved_theme, mode_name, scale_pct,
@@ -499,9 +493,6 @@ void app_chrome_shutdown(app_chrome *chrome) {
         app_updater_destroy(chrome->updater);
         chrome->updater = NULL;
     }
-#ifdef __APPLE__
-    app_menu_shutdown();
-#endif
     app_platform_shutdown();
     app_log_info("Shutting down %s", APP_NAME);
     app_log_uninstall_crash_handler();
@@ -630,28 +621,6 @@ static void chrome_poll_updater(app_chrome *chrome, cui_ctx *ui) {
     chrome->last_update_state = (int)snap.state;
 }
 
-#ifdef __APPLE__
-static void on_menu_action(int action_index, void *user) {
-    app_chrome *chrome = user;
-    chrome->pending_action = action_index;
-}
-
-static void on_menu_edit_key(cui_key key, void *user) {
-    app_chrome *chrome = user;
-    chrome->pending_edit_key = key;
-}
-
-static void on_menu_toggle_fullscreen(void *user) {
-    (void)user;
-    chrome_toggle_fullscreen();
-}
-
-static void on_menu_will_terminate(void *user) {
-    app_chrome *chrome = user;
-    capture_live_window_bounds(chrome);
-    save_if_dirty(chrome);
-}
-#else
 static bool has_menu_actions(const app_chrome *chrome, app_menu_group group) {
     for (int i = 0; i < chrome->action_count; ++i) {
         if (chrome->actions[i].menu == group) return true;
@@ -676,7 +645,6 @@ static void draw_menu_group_actions(app_chrome *chrome, cui_ctx *ui, app_menu_gr
         cui_pop_id(ui);
     }
 }
-#endif
 
 static void on_window_moved(void *user) {
     (void)user;
@@ -788,51 +756,6 @@ void app_chrome_begin_frame(app_chrome *chrome, cui_ctx *ui) {
     chrome_apply_appearance(chrome, ui);
     sync_window_state(chrome, ui);
 
-#ifdef __APPLE__
-    chrome->injected_edit_key = CUI_KEY_NONE;
-    if (chrome->pending_edit_key != CUI_KEY_NONE) {
-        chrome->injected_edit_key = chrome->pending_edit_key;
-        chrome->pending_edit_key = CUI_KEY_NONE;
-        cui_input_key(ui, chrome->injected_edit_key, true, CUI_MOD_PRIMARY);
-    }
-
-    app_menu_install(&(app_menu_hooks){
-        .settings_open = &chrome->settings_open,
-        .settings_section = &chrome->settings_section,
-        .about_section = SETTINGS_SECTION_ABOUT,
-        .palette_open = &chrome->palette_open,
-        .user = chrome,
-        .on_action = on_menu_action,
-        .on_edit_key = on_menu_edit_key,
-        .on_toggle_fullscreen = on_menu_toggle_fullscreen,
-        .on_will_terminate = on_menu_will_terminate,
-    });
-    app_menu_action menu_actions[APP_MAX_ACTIONS];
-    int menu_action_count = 0;
-    for (int i = 0; i < chrome->action_count; ++i) {
-        const app_registered_action *action = &chrome->actions[i];
-        if (action->menu == APP_MENU_NONE) continue;
-        menu_actions[menu_action_count++] = (app_menu_action){
-            .action_index = i,
-            .title = action->title,
-            .menu = action->menu,
-            .combo = chrome_action_combo(chrome, action),
-            .enabled = action->enabled,
-            .checked = action->checked,
-        };
-    }
-    app_menu_sync(&(app_menu_state){
-        .palette_combo = chrome_palette_combo(chrome),
-        .fullscreen = cui_app_ui(NULL) ? cui_app_is_fullscreen(NULL) : chrome->settings.window.fullscreen,
-        .actions = menu_actions,
-        .action_count = menu_action_count,
-    });
-    if (chrome->pending_action >= 0) {
-        int queued = chrome->pending_action;
-        chrome->pending_action = -1;
-        chrome_trigger_action_index(chrome, ui, queued);
-    }
-#else
     cui_menu_bar(ui, "app-menu") {
         cui_menu_bar_menu(ui, "File") {
             if (has_menu_actions(chrome, APP_MENU_FILE)) {
@@ -871,18 +794,9 @@ void app_chrome_begin_frame(app_chrome *chrome, cui_ctx *ui) {
             }
         }
     }
-#endif
 }
 
 static void handle_chrome_shortcuts(app_chrome *chrome, cui_ctx *ui) {
-#ifdef __APPLE__
-    if (chrome->injected_edit_key != CUI_KEY_NONE) return;
-    if (!chrome->settings_open &&
-        cui_shortcut(ui, CUI_MOD_PRIMARY | CUI_MOD_CTRL, CUI_KEY_F)) {
-        chrome_toggle_fullscreen();
-        return;
-    }
-#else
     if (!chrome->settings_open) {
         if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_COMMA)) {
             chrome->palette_open = false;
@@ -898,7 +812,6 @@ static void handle_chrome_shortcuts(app_chrome *chrome, cui_ctx *ui) {
             return;
         }
     }
-#endif
     if (chrome->settings_open || chrome->palette_open || cui_wants_keyboard(ui)) return;
     if (app_keybinding_pressed(ui, &chrome->settings, chrome->command_palette_kb)) {
         chrome->palette_open = true;
@@ -928,23 +841,12 @@ void app_chrome_end_frame(app_chrome *chrome, cui_ctx *ui) {
     }
     chrome_draw_settings_dialog(chrome, ui);
     chrome_poll_updater(chrome, ui);
-#ifdef __APPLE__
-    if (chrome->injected_edit_key != CUI_KEY_NONE) {
-        cui_input_key(ui, chrome->injected_edit_key, false, 0);
-        cui_input_key(ui, CUI_KEY_NONE, false, 0);
-        chrome->injected_edit_key = CUI_KEY_NONE;
-    }
-#endif
 }
 
 static bool parse_cli(int argc, char **argv, app_cli_opts *opts, int *exit_code) {
     memset(opts, 0, sizeof *opts);
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
-        if (strncmp(arg, "-psn_", 5) == 0) {
-            /* macOS LaunchServices passes -psn_* when launching a bundle. */
-            continue;
-        }
         if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             fprintf(stdout,
                     "Usage: %s [options]\n\n"
@@ -1023,18 +925,11 @@ bool app_chrome_init(app_chrome *chrome, int argc, char **argv, int *exit_code) 
             }
         }
     }
-#ifdef __APPLE__
-    chrome->pending_action = -1;
-#endif
     char log_dir[4096];
     if (app_settings_dir(log_dir, sizeof log_dir, chrome->cli.settings_path, true)) {
         char log_path[4096];
         size_t dlen = strlen(log_dir);
-#ifdef _WIN32
         const char *sep = (dlen > 0 && (log_dir[dlen - 1] == '/' || log_dir[dlen - 1] == '\\')) ? "" : "\\";
-#else
-        const char *sep = (dlen > 0 && log_dir[dlen - 1] == '/') ? "" : "/";
-#endif
         int n = snprintf(log_path, sizeof log_path, "%s%sapp.log", log_dir, sep);
         if (n > 0 && (size_t)n < sizeof log_path) {
             app_log_init(log_path, 0);
