@@ -2,16 +2,16 @@ cmake_minimum_required(VERSION 3.14)
 if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
     set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS deployment version" FORCE)
 endif()
-project(c_gui_template VERSION 0.1.10 LANGUAGES C)
+project(winkit VERSION 0.1.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-set(APP_NAME "C GUI Template" CACHE STRING "App name used for the window and settings folder")
-set(APP_DESCRIPTION "A C99 desktop app built with Better-C-UI." CACHE STRING "Short app description for OS metadata and About")
-set(APP_AUTHOR "Example" CACHE STRING "Publisher / author name for OS executable metadata")
+set(APP_NAME "WinKit" CACHE STRING "App name used for the window and settings folder")
+set(APP_DESCRIPTION "A C99 Windows desktop app built with Better-C-UI." CACHE STRING "Short app description for OS metadata and About")
+set(APP_AUTHOR "mzgs" CACHE STRING "Publisher / author name for OS executable metadata")
 set(APP_COPYRIGHT "" CACHE STRING "Optional copyright notice for macOS Info.plist and Windows version info")
-set(APP_BUNDLE_ID "com.example.c-gui-template" CACHE STRING "Reverse-DNS app identifier (macOS CFBundleIdentifier, Linux desktop/icon ID)")
-set(APP_GITHUB_REPO "mzgs/C-GUI-Template" CACHE STRING "GitHub owner/repo for update checks (empty to disable)")
+set(APP_BUNDLE_ID "com.mzgs.winkit" CACHE STRING "Reverse-DNS app identifier (macOS CFBundleIdentifier, Linux desktop/icon ID)")
+set(APP_GITHUB_REPO "mzgs/WinKit" CACHE STRING "GitHub owner/repo for update checks (empty to disable)")
 
 function(app_escape_xml out_var value)
     string(REPLACE "&" "&amp;" value "${value}")
@@ -118,10 +118,10 @@ if(APPLE)
     target_link_libraries(app_chrome PRIVATE "-framework Cocoa")
 endif()
 
-add_executable(empty_gui MACOSX_BUNDLE main.c)
-target_link_libraries(empty_gui PRIVATE app_chrome app_common)
-cui_app_target(empty_gui)
-install(TARGETS empty_gui
+add_executable(winkit MACOSX_BUNDLE main.c)
+target_link_libraries(winkit PRIVATE app_chrome app_common)
+cui_app_target(winkit)
+install(TARGETS winkit
     BUNDLE DESTINATION . COMPONENT app
     RUNTIME DESTINATION . COMPONENT app)
 if(APPLE)
@@ -136,9 +136,9 @@ if(APPLE)
     set(APP_MACOS_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.icns")
     set_source_files_properties("${APP_MACOS_ICON}" PROPERTIES
         MACOSX_PACKAGE_LOCATION "Resources")
-    target_sources(empty_gui PRIVATE "${APP_MACOS_ICON}")
+    target_sources(winkit PRIVATE "${APP_MACOS_ICON}")
 
-    set_target_properties(empty_gui PROPERTIES
+    set_target_properties(winkit PROPERTIES
         OUTPUT_NAME "${APP_NAME}"
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/resources/Info.plist.in"
         MACOSX_BUNDLE_BUNDLE_NAME "${APP_NAME}"
@@ -146,7 +146,7 @@ if(APPLE)
         MACOSX_BUNDLE_GUI_IDENTIFIER "${APP_BUNDLE_ID}"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}")
-    add_custom_target(run COMMAND $<TARGET_FILE:empty_gui> DEPENDS empty_gui
+    add_custom_target(run COMMAND $<TARGET_FILE:winkit> DEPENDS winkit
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" USES_TERMINAL VERBATIM)
 elseif(WIN32)
     set(APP_VER_MAJOR "${PROJECT_VERSION_MAJOR}")
@@ -165,9 +165,9 @@ elseif(WIN32)
     if("${APP_VER_TWEAK}" STREQUAL "")
         set(APP_VER_TWEAK 0)
     endif()
-    get_target_property(APP_WIN32_OUTPUT_NAME empty_gui OUTPUT_NAME)
+    get_target_property(APP_WIN32_OUTPUT_NAME winkit OUTPUT_NAME)
     if(NOT APP_WIN32_OUTPUT_NAME)
-        set(APP_WIN32_OUTPUT_NAME "empty_gui")
+        set(APP_WIN32_OUTPUT_NAME "winkit")
     endif()
     app_escape_rc(APP_RC_NAME "${APP_NAME}")
     app_escape_rc(APP_RC_DESCRIPTION "${APP_DESCRIPTION}")
@@ -179,11 +179,11 @@ elseif(WIN32)
     configure_file(resources/app.rc.in "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)
     set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/app.rc" PROPERTIES
         OBJECT_DEPENDS "${APP_WIN32_ICON}")
-    target_sources(empty_gui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
+    target_sources(winkit PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
 else()
-    get_target_property(APP_LINUX_OUTPUT_NAME empty_gui OUTPUT_NAME)
+    get_target_property(APP_LINUX_OUTPUT_NAME winkit OUTPUT_NAME)
     if(NOT APP_LINUX_OUTPUT_NAME)
-        set(APP_LINUX_OUTPUT_NAME "empty_gui")
+        set(APP_LINUX_OUTPUT_NAME "winkit")
     endif()
     app_escape_desktop(APP_DESKTOP_NAME "${APP_NAME}")
     app_escape_desktop(APP_DESKTOP_DESCRIPTION "${APP_DESCRIPTION}")
@@ -217,7 +217,7 @@ if(BUILD_TESTING)
     add_test(NAME window_smoke COMMAND ${CMAKE_COMMAND} -E env
         "CUI_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window-smoke.png"
         CUI_SCREENSHOT_FRAMES=1
-        $<TARGET_FILE:empty_gui>
+        $<TARGET_FILE:winkit>
         --settings "${CMAKE_CURRENT_BINARY_DIR}/smoke-test/window-settings.json")
     set_tests_properties(window_smoke PROPERTIES
         TIMEOUT 15 PASS_REGULAR_EXPRESSION "cui: saved")
