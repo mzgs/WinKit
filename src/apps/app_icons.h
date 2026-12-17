@@ -35,6 +35,12 @@ cui_texture app_icons_get_discover(app_icon_cache *cache, const char *pkg_id,
                                    const char *name, const char *version,
                                    const char *source);
 
+/* Same as app_icons_get_discover, with an optional official homepage URL hint used when
+ * a package version is not known or its WinGet manifest does not specify a URL. */
+cui_texture app_icons_get_discover_url(app_icon_cache *cache, const char *pkg_id,
+                                       const char *name, const char *version,
+                                       const char *source, const char *homepage_url);
+
 /* Pure testable helpers. */
 void app_icons_normalize_name(const char *raw, char *out, size_t cap);
 bool app_icons_parse_icon_location(const char *raw, char *path_out, size_t path_cap, int *index_out);

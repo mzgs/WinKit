@@ -1,4 +1,5 @@
 #include "apps_page.h"
+#include "apps_popular.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -192,6 +193,7 @@ static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *c
 
     if (page->status.search_generation != page->synced_search_gen) {
         page->synced_search_gen = page->status.search_generation;
+        page->discover_hide_results = false;
         winget_service_copy_search(page->service, &page->search_results, &page->search_truncated);
     }
 
@@ -254,6 +256,7 @@ void apps_page_init(apps_page_state *page, bool screenshot_mode) {
     memset(page, 0, sizeof *page);
     page->screenshot_mode = screenshot_mode;
     page->discover_sort.column = -1;
+    page->popular_category = -1;
     page->silent_mode = true;
     page->auto_open_log = true;
 
@@ -369,31 +372,39 @@ static void draw_search_input(apps_page_state *page, cui_ctx *ui, const char *id
     if (flags_out) *flags_out = flags;
 }
 
-static void draw_icon_texture(cui_ctx *ui, cui_texture tex, float size) {
-    float radius = 5.0f;
+static void draw_icon_texture(cui_ctx *ui, cui_texture tex, const char *fallback_icon, float size) {
+    float radius = size >= 26.0f ? 6.0f : 5.0f;
     if (tex) {
         cui_image(ui, tex, .width = CUI_PX(size), .height = CUI_PX(size), .radius = radius);
     } else {
         cui_box(ui, .width = CUI_PX(size), .height = CUI_PX(size),
                 .radius = radius, .bg = CUI_COLOR_SURFACE_MUTED,
                 .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-            cui_icon(ui, CUI_ICON_PACKAGE, size * 0.56f, CUI_COLOR_TEXT_MUTED);
+            cui_icon(ui, fallback_icon ? fallback_icon : CUI_ICON_PACKAGE,
+                     size * 0.56f, CUI_COLOR_TEXT_MUTED);
         }
     }
 }
 
-static void draw_app_icon(apps_page_state *page, cui_ctx *ui,
-                          const char *pkg_id, const char *name,
-                          float size) {
-    draw_icon_texture(ui, app_icons_get(page->icons, pkg_id, name), size);
-}
-
 static void draw_discover_icon(apps_page_state *page, cui_ctx *ui,
                                const winget_package *pkg, float size) {
+    const apps_popular_entry *pop = apps_popular_find_by_id(pkg->id);
     draw_icon_texture(ui,
-                      app_icons_get_discover(page->icons, pkg->id, pkg->name,
-                                             pkg->version, pkg->source),
-                      size);
+                      app_icons_get_discover_url(page->icons, pkg->id, pkg->name,
+                                                 pkg->version, pkg->source,
+                                                 pop ? pop->homepage_url : NULL),
+                      NULL, size);
+}
+
+static void draw_popular_icon(apps_page_state *page, cui_ctx *ui,
+                              const apps_popular_entry *entry,
+                              const winget_package *inst,
+                              const char *fallback_icon, float size) {
+    draw_icon_texture(ui,
+                      app_icons_get_discover_url(page->icons, entry->id, entry->name,
+                                                 inst ? inst->version : NULL,
+                                                 entry->source, entry->homepage_url),
+                      fallback_icon, size);
 }
 
 /* ---------------- Tab 1: Installed Apps ---------------- */
@@ -803,8 +814,124 @@ static const char *discover_source_arg(int idx) {
 
 static void trigger_discover_search(apps_page_state *page) {
     if (!page->service || !page->discover_query[0]) return;
+    page->discover_hide_results = false;
     winget_service_request_search(page->service, page->discover_query,
                                   discover_source_arg(page->discover_source));
+}
+
+static void draw_popular_app_card(apps_page_state *page, cui_ctx *ui,
+                                  const apps_popular_entry *entry, bool actions_enabled) {
+    if (!entry) return;
+    const apps_popular_category_info *cinfo = apps_popular_category_meta(entry->category);
+    const char *cat_label = cinfo ? cinfo->label : "App";
+    const char *cat_icon = cinfo ? cinfo->icon : CUI_ICON_PACKAGE;
+
+    const winget_package *inst = find_pkg_by_id(&page->installed, entry->id);
+    const winget_package *upd = find_pkg_by_id(&page->updates, entry->id);
+    const winget_job *active_job = find_active_job_for_id(page, entry->id);
+    bool has_upd = (upd != NULL) || (inst && inst->available[0] != '\0');
+
+    cui_push_id(ui, entry->id);
+    cui_card(ui, .pad = 12, .gap = 8) {
+        cui_row(ui, .width = CUI_FILL, .gap = 10, .align = CUI_ALIGN_CENTER) {
+            draw_popular_icon(page, ui, entry, inst, cat_icon, 28.0f);
+            cui_column(ui, .width = CUI_FILL, .gap = 1) {
+                cui_text(ui, entry->name, .font = CUI_FONT_MEDIUM, .size = 13,
+                         .nowrap = true, .width = CUI_FILL);
+                cui_text(ui, cat_label, .size = 11,
+                         .color = CUI_COLOR_TEXT_MUTED, .nowrap = true, .width = CUI_FILL);
+            }
+        }
+
+        cui_text(ui, entry->description, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
+        cui_spacer(ui);
+
+        cui_row(ui, .width = CUI_FILL, .min_height = 28, .gap = 6, .align = CUI_ALIGN_CENTER) {
+            cui_text(ui, entry->id, .font = CUI_FONT_MONO, .size = 11,
+                     .color = CUI_COLOR_TEXT_MUTED, .nowrap = true, .width = CUI_FILL);
+            if (active_job) {
+                if (active_job->status == WINGET_JOB_RUNNING) cui_spinner(ui, 13);
+                cui_badge(ui, active_job_badge_label(active_job),
+                          .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+            } else if (has_upd) {
+                if (cui_button(ui, "Update", .icon = CUI_ICON_ARROW_UP,
+                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                               .disabled = !actions_enabled)) {
+                    enqueue_job(page, WINGET_JOB_UPGRADE, entry->id, entry->name, entry->source);
+                }
+            } else if (inst) {
+                cui_badge(ui, "Installed", .tone = CUI_TONE_SUCCESS, .dot = true, .size = CUI_SIZE_SM);
+            } else {
+                if (cui_button(ui, "Install", .icon = CUI_ICON_DOWNLOAD,
+                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                               .disabled = !actions_enabled)) {
+                    enqueue_job(page, WINGET_JOB_INSTALL, entry->id, entry->name, entry->source);
+                }
+            }
+        }
+    }
+    cui_pop_id(ui);
+}
+
+static void draw_popular_apps_section(apps_page_state *page, cui_ctx *ui, bool actions_enabled) {
+    size_t total = apps_popular_count();
+    size_t visible = 0;
+    size_t installed_count = 0;
+    for (size_t i = 0; i < total; ++i) {
+        const apps_popular_entry *entry = apps_popular_get(i);
+        if (!entry) continue;
+        bool matches_cat = (page->popular_category < 0 || (int)entry->category == page->popular_category);
+        if (!matches_cat) continue;
+        visible++;
+        if (find_pkg_by_id(&page->installed, entry->id)) installed_count++;
+    }
+
+    cui_column(ui, .width = CUI_FILL, .pad_top = 14, .pad_bottom = 6, .gap = 10) {
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+            cui_icon(ui, CUI_ICON_STAR, 15, CUI_COLOR_ACCENT);
+            cui_text(ui, "Popular Apps", .font = CUI_FONT_MEDIUM, .size = 14);
+            char count_badge[24];
+            if (page->popular_category < 0) {
+                snprintf(count_badge, sizeof count_badge, "%zu", total);
+            } else {
+                snprintf(count_badge, sizeof count_badge, "%zu / %zu", visible, total);
+            }
+            cui_badge(ui, count_badge, .size = CUI_SIZE_SM);
+            cui_spacer(ui);
+            if (page->status.inventory_loaded && installed_count > 0) {
+                char inst_lbl[32];
+                snprintf(inst_lbl, sizeof inst_lbl, "%zu installed", installed_count);
+                cui_muted(ui, inst_lbl);
+            }
+        }
+
+        cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true) {
+            bool all_on = (page->popular_category < 0);
+            if (cui_chip(ui, "All", &all_on)) {
+                page->popular_category = -1;
+            }
+            for (int c = 0; c < APPS_POPULAR_CAT_COUNT; ++c) {
+                const apps_popular_category_info *info = apps_popular_category_meta((apps_popular_category)c);
+                if (!info) continue;
+                bool on = (page->popular_category == c);
+                if (cui_chip(ui, info->label, &on, .icon = info->icon)) {
+                    page->popular_category = on ? c : -1;
+                }
+            }
+        }
+
+        cui_box(ui, .dir = CUI_GRID, .columns = 4, .min_column_width = 250.0f,
+                .gap = 10, .width = CUI_FILL) {
+            for (size_t i = 0; i < total; ++i) {
+                const apps_popular_entry *entry = apps_popular_get(i);
+                if (!entry) continue;
+                if (page->popular_category >= 0 && (int)entry->category != page->popular_category) {
+                    continue;
+                }
+                draw_popular_app_card(page, ui, entry, actions_enabled);
+            }
+        }
+    }
 }
 
 static void draw_discover_tab(apps_page_state *page, cui_ctx *ui, bool narrow) {
@@ -816,6 +943,10 @@ static void draw_discover_tab(apps_page_state *page, cui_ctx *ui, bool narrow) {
             draw_search_input(page, ui, "apps-discover-search",
                               page->discover_query, sizeof page->discover_query,
                               "Search winget packages (press Enter)…", &input_flags);
+        }
+
+        if ((input_flags & CUI_CHANGED) && !page->discover_query[0]) {
+            page->discover_hide_results = true;
         }
 
         static const char *const src_opts[] = { "All", "winget", "msstore" };
@@ -837,7 +968,7 @@ static void draw_discover_tab(apps_page_state *page, cui_ctx *ui, bool narrow) {
         }
     }
 
-    if (page->status.search_error[0]) {
+    if (page->status.search_error[0] && !page->discover_hide_results) {
         cui_alert(ui, "Search failed",
                   .description = page->status.search_error,
                   .tone = CUI_TONE_DANGER);
@@ -855,35 +986,46 @@ static void draw_discover_tab(apps_page_state *page, cui_ctx *ui, bool narrow) {
         return;
     }
 
-    if (!page->status.search_completed) {
-        static const char *const suggestions[] = {
-            "browser", "terminal", "editor", "media", "archive", "pdf", "git", "notes"
-        };
-        cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 14,
-                   .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-            cui_empty_state(ui, "Search Windows Package Manager",
-                            .icon = CUI_ICON_COMPASS,
-                            .description = "Find any application from winget or Microsoft Store by name, tag, or package ID.");
-            cui_row(ui, .gap = 6, .wrap = true, .justify = CUI_JUSTIFY_CENTER) {
-                for (size_t i = 0; i < sizeof suggestions / sizeof suggestions[0]; ++i) {
-                    if (cui_button(ui, suggestions[i], .variant = CUI_BUTTON_OUTLINE,
-                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_SEARCH,
-                                   .disabled = !actions_enabled)) {
-                        snprintf(page->discover_query, sizeof page->discover_query, "%s", suggestions[i]);
-                        trigger_discover_search(page);
-                    }
-                }
-            }
+    bool show_search_results = page->status.search_completed && !page->discover_hide_results;
+    if (!show_search_results) {
+        cui_scroll(ui, .id = "apps-discover-scroll", .width = CUI_FILL, .height = CUI_FILL,
+                   .gap = 12, .fade_edges = true) {
+            draw_popular_apps_section(page, ui, actions_enabled);
         }
         return;
+    }
+
+    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+        char summary[192];
+        const char *q = page->status.search_query[0] ? page->status.search_query : page->discover_query;
+        if (q && q[0]) {
+            snprintf(summary, sizeof summary, "%zu result%s for \"%s\"",
+                     page->search_results.count,
+                     page->search_results.count == 1 ? "" : "s", q);
+        } else {
+            snprintf(summary, sizeof summary, "%zu search result%s",
+                     page->search_results.count,
+                     page->search_results.count == 1 ? "" : "s");
+        }
+        cui_text(ui, summary, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
+        cui_spacer(ui);
+        if (cui_button(ui, "Popular Apps", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                       .icon = CUI_ICON_ARROW_LEFT)) {
+            page->discover_hide_results = true;
+            page->discover_query[0] = '\0';
+        }
     }
 
     if (page->search_results.count == 0) {
         cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
                    .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-            cui_empty_state(ui, "No packages found",
-                            .icon = CUI_ICON_SEARCH,
-                            .description = "Try a shorter keyword, publisher name, or exact winget package ID.");
+            if (cui_empty_state(ui, "No packages found",
+                                .icon = CUI_ICON_SEARCH,
+                                .description = "Try a shorter keyword, publisher name, or exact winget package ID.",
+                                .action = "Browse Popular Apps")) {
+                page->discover_hide_results = true;
+                page->discover_query[0] = '\0';
+            }
         }
         return;
     }

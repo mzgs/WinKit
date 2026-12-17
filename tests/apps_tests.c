@@ -1,5 +1,6 @@
 #include "app_icons.h"
 #include "apps_page.h"
+#include "apps_popular.h"
 #include "winget_parser.h"
 #include "winget_service.h"
 #include <stdio.h>
@@ -218,6 +219,7 @@ static void test_service_and_page_ui_smoke(void) {
     /* Render Apps page across all 3 tabs, narrow/wide, light/dark, and expanded drawer. */
     apps_page_state page;
     apps_page_init(&page, true);
+    CHECK(page.popular_category == -1);
 
     /* Seed mock packages so grids and badges render non-empty rows too. */
     winget_package p1 = {
@@ -241,15 +243,21 @@ static void test_service_and_page_ui_smoke(void) {
         .version = "Unknown",
         .source = "msstore",
     };
+    winget_package p4 = {
+        .name = "Mozilla Firefox",
+        .id = "Mozilla.Firefox",
+        .version = "162.0",
+        .source = "winget",
+    };
     CHECK(winget_package_list_push(&page.installed, &p1));
     CHECK(winget_package_list_push(&page.installed, &p2));
+    CHECK(winget_package_list_push(&page.installed, &p4));
     CHECK(winget_package_list_push(&page.updates, &p1));
     CHECK(winget_package_list_push(&page.updates, &p2));
     CHECK(winget_package_list_push(&page.search_results, &p1));
     CHECK(winget_package_list_push(&page.search_results, &p3));
     page.status.inventory_loaded = true;
     page.status.availability = WINGET_AVAIL_READY;
-    page.status.search_completed = true;
     page.drawer_open = true;
 
     const char *badge = apps_page_sidebar_badge(&page);
@@ -265,6 +273,23 @@ static void test_service_and_page_ui_smoke(void) {
         cui_set_theme(ui, themes[t]);
         for (int w = 0; w < 2; ++w) {
             cui_set_viewport(ui, widths[w], 700.0f, 1.0f);
+
+            /* Exercise Discover landing page (with 50 popular apps) both unfiltered & category-filtered */
+            page.status.search_completed = false;
+            page.active_tab = APPS_TAB_DISCOVER;
+            page.popular_category = -1;
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            apps_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+
+            page.popular_category = APPS_POPULAR_CAT_BROWSERS;
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            apps_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+
+            /* Exercise all 3 tabs including Discover search results view */
+            page.popular_category = -1;
+            page.status.search_completed = true;
             for (int tab = 0; tab < APPS_TAB_COUNT; ++tab) {
                 page.active_tab = tab;
                 cui_begin_frame(ui, 1.0f / 60.0f);
@@ -276,6 +301,51 @@ static void test_service_and_page_ui_smoke(void) {
 
     cui_destroy(ui);
     apps_page_shutdown(&page);
+}
+
+static void test_popular_catalog(void) {
+    size_t count = apps_popular_count();
+    CHECK(count == 50);
+    CHECK(apps_popular_get(count) == NULL);
+    CHECK(apps_popular_category_meta(APPS_POPULAR_CAT_COUNT) == NULL);
+
+    size_t cat_counts[APPS_POPULAR_CAT_COUNT] = { 0 };
+    for (size_t i = 0; i < count; ++i) {
+        const apps_popular_entry *e = apps_popular_get(i);
+        CHECK(e != NULL);
+        if (!e) continue;
+        CHECK(e->name && e->name[0]);
+        CHECK(e->id && winget_is_valid_package_id(e->id));
+        CHECK(e->description && e->description[0]);
+        CHECK(e->source && winget_is_valid_source(e->source));
+        CHECK(e->homepage_url && e->homepage_url[0]);
+        CHECK(e->category >= 0 && e->category < APPS_POPULAR_CAT_COUNT);
+        if (e->category >= 0 && e->category < APPS_POPULAR_CAT_COUNT) {
+            cat_counts[e->category]++;
+        }
+
+        char host[128] = "";
+        char owner[64] = "";
+        CHECK(app_icons_extract_url_target(e->homepage_url, host, sizeof host, owner, sizeof owner));
+        CHECK(host[0] != '\0');
+
+        for (size_t j = 0; j < i; ++j) {
+            const apps_popular_entry *prev = apps_popular_get(j);
+            CHECK(!winget_str_eq_ci(e->id, prev->id));
+        }
+    }
+
+    for (int c = 0; c < APPS_POPULAR_CAT_COUNT; ++c) {
+        const apps_popular_category_info *info = apps_popular_category_meta((apps_popular_category)c);
+        CHECK(info != NULL && info->label && info->label[0] && info->icon && info->icon[0]);
+        CHECK(cat_counts[c] > 0);
+    }
+
+    const apps_popular_entry *found = apps_popular_find_by_id("7ZIP.7ZIP");
+    CHECK(found != NULL && strcmp(found->id, "7zip.7zip") == 0);
+    CHECK(apps_popular_find_by_id("DoesNot.Exist") == NULL);
+    CHECK(apps_popular_find_by_id("") == NULL);
+    CHECK(apps_popular_find_by_id(NULL) == NULL);
 }
 
 static void test_icon_helpers(void) {
@@ -411,6 +481,7 @@ static void test_icon_helpers(void) {
     CHECK(!app_icons_is_busy(icons));
     CHECK(app_icons_get(icons, "7zip.7zip", "7-Zip") == 0);
     CHECK(app_icons_get_discover(icons, "Mozilla.Firefox", "Mozilla Firefox", "162.0.1", "winget") == 0);
+    CHECK(app_icons_get_discover_url(icons, "7zip.7zip", "7-Zip", NULL, "winget", "https://www.7-zip.org/") == 0);
     CHECK(!app_icons_is_busy(icons));
     app_icons_destroy(icons);
 }
@@ -421,6 +492,7 @@ int main(void) {
     test_parse_winget_search();
     test_version_and_cmdlines();
     test_icon_helpers();
+    test_popular_catalog();
     test_service_and_page_ui_smoke();
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed\n", failures);

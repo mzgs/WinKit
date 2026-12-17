@@ -116,6 +116,7 @@ target_link_libraries(app_chrome PUBLIC app_settings PRIVATE app_common)
 
 add_library(app_apps STATIC
     src/apps/winget_parser.c
+    src/apps/apps_popular.c
     src/apps/app_icons.c
     src/apps/winget_service.c
     src/apps/apps_page.c)

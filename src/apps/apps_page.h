@@ -35,6 +35,8 @@ typedef struct {
     char discover_query[WINGET_SEARCH_QUERY_MAX];
     int discover_source; /* 0 = All, 1 = winget, 2 = msstore */
     cui_table_sort discover_sort;
+    int popular_category; /* -1 = All, 0..APPS_POPULAR_CAT_COUNT - 1 */
+    bool discover_hide_results;
 
     bool focus_search_pending;
 

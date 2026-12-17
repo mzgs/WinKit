@@ -46,6 +46,7 @@ typedef struct {
     char name[WINGET_NAME_MAX];
     char version[WINGET_VERSION_MAX];
     char source[WINGET_SOURCE_MAX];
+    char homepage_url[256];
     icon_slot_state state;
     bool allow_remote;
     bool from_local;
@@ -1826,12 +1827,21 @@ static bool fetch_winget_manifest_urls(app_icon_cache *c, int worker_idx, HINTER
 
 static bool resolve_winget_icon(app_icon_cache *c, int worker_idx, HINTERNET session,
                                 IWICImagingFactory *factory, const char *pkg_id,
-                                const char *version, const wchar_t *disk_path,
+                                const char *version, const char *homepage_url,
+                                const wchar_t *disk_path,
                                 uint8_t out_rgba[ICON_RGBA_BYTES]) {
     char pkg_url[512] = "";
     char pub_url[512] = "";
-    if (!fetch_winget_manifest_urls(c, worker_idx, session, pkg_id, version,
-                                    pkg_url, sizeof pkg_url, pub_url, sizeof pub_url)) {
+    bool have_manifest = false;
+    if (version && version[0]) {
+        have_manifest = fetch_winget_manifest_urls(c, worker_idx, session, pkg_id, version,
+                                                   pkg_url, sizeof pkg_url,
+                                                   pub_url, sizeof pub_url);
+    }
+    if ((!have_manifest || !pkg_url[0]) && homepage_url && homepage_url[0]) {
+        snprintf(pkg_url, sizeof pkg_url, "%s", homepage_url);
+    }
+    if (!pkg_url[0] && !pub_url[0]) {
         return false;
     }
 
@@ -1886,6 +1896,7 @@ static bool resolve_winget_icon(app_icon_cache *c, int worker_idx, HINTERNET ses
 static bool resolve_remote_icon(app_icon_cache *c, int worker_idx, HINTERNET session,
                                 IWICImagingFactory *factory, const char *pkg_id,
                                 const char *version, const char *source,
+                                const char *homepage_url,
                                 uint8_t out_rgba[ICON_RGBA_BYTES]) {
     if (!c || !factory || !pkg_id || !pkg_id[0]) return false;
 
@@ -1901,7 +1912,8 @@ static bool resolve_remote_icon(app_icon_cache *c, int worker_idx, HINTERNET ses
     if (app_icons_is_msstore_id(pkg_id, source)) {
         return resolve_msstore_icon(c, worker_idx, session, factory, pkg_id, save_path, out_rgba);
     }
-    return resolve_winget_icon(c, worker_idx, session, factory, pkg_id, version, save_path, out_rgba);
+    return resolve_winget_icon(c, worker_idx, session, factory, pkg_id, version,
+                               homepage_url, save_path, out_rgba);
 }
 
 /* ---------------- Worker Threads ---------------- */
@@ -1928,6 +1940,7 @@ static DWORD WINAPI remote_worker_main(LPVOID param) {
             char pkg_id[WINGET_ID_MAX] = "";
             char version[WINGET_VERSION_MAX] = "";
             char source[WINGET_SOURCE_MAX] = "";
+            char homepage_url[256] = "";
 
             lock_cache(c);
             if (c->shutdown) {
@@ -1947,6 +1960,7 @@ static DWORD WINAPI remote_worker_main(LPVOID param) {
                 snprintf(pkg_id, sizeof pkg_id, "%s", slot->pkg_id);
                 snprintf(version, sizeof version, "%s", slot->version);
                 snprintf(source, sizeof source, "%s", slot->source);
+                snprintf(homepage_url, sizeof homepage_url, "%s", slot->homepage_url);
                 c->remote_active++;
             } else {
                 ResetEvent(c->ev_remote);
@@ -1961,7 +1975,7 @@ static DWORD WINAPI remote_worker_main(LPVOID param) {
                 rgba = malloc(ICON_RGBA_BYTES);
                 if (rgba) {
                     got_remote = resolve_remote_icon(c, worker_idx, session, factory,
-                                                     pkg_id, version, source, rgba);
+                                                     pkg_id, version, source, homepage_url, rgba);
                     if (!got_remote) {
                         free(rgba);
                         rgba = NULL;
@@ -2273,7 +2287,8 @@ void app_icons_poll(app_icon_cache *cache, cui_ctx *ui) {
 
 static cui_texture icons_get_internal(app_icon_cache *cache, const char *pkg_id,
                                       const char *name, const char *version,
-                                      const char *source, bool allow_remote) {
+                                      const char *source, const char *homepage_url,
+                                      bool allow_remote) {
     if (!cache || cache->screenshot_mode || !pkg_id || !pkg_id[0]) return 0;
 
     cui_texture tex = 0;
@@ -2283,13 +2298,19 @@ static cui_texture icons_get_internal(app_icon_cache *cache, const char *pkg_id,
         icon_slot *slot = &cache->slots[i];
         if (winget_str_eq_ci(slot->pkg_id, pkg_id)) {
             tex = slot->tex;
+            bool added_hint = false;
             if (version && version[0] && !slot->version[0]) {
                 snprintf(slot->version, sizeof slot->version, "%s", version);
+                added_hint = true;
             }
             if (source && source[0] && !slot->source[0]) {
                 snprintf(slot->source, sizeof slot->source, "%s", source);
             }
-            if (allow_remote && !slot->allow_remote) {
+            if (homepage_url && homepage_url[0] && !slot->homepage_url[0]) {
+                snprintf(slot->homepage_url, sizeof slot->homepage_url, "%s", homepage_url);
+                added_hint = true;
+            }
+            if (allow_remote && (!slot->allow_remote || added_hint)) {
                 slot->allow_remote = true;
                 if (slot->state == ICON_STATE_NONE) {
                     slot->priority = ++cache->priority_clock;
@@ -2324,6 +2345,9 @@ static cui_texture icons_get_internal(app_icon_cache *cache, const char *pkg_id,
         if (source && source[0]) {
             snprintf(slot->source, sizeof slot->source, "%s", source);
         }
+        if (homepage_url && homepage_url[0]) {
+            snprintf(slot->homepage_url, sizeof slot->homepage_url, "%s", homepage_url);
+        }
         slot->allow_remote = allow_remote;
         slot->state = ICON_STATE_PENDING_LOCAL;
         slot->priority = ++cache->priority_clock;
@@ -2335,11 +2359,17 @@ static cui_texture icons_get_internal(app_icon_cache *cache, const char *pkg_id,
 
 cui_texture app_icons_get(app_icon_cache *cache, const char *pkg_id,
                           const char *name) {
-    return icons_get_internal(cache, pkg_id, name, NULL, NULL, false);
+    return icons_get_internal(cache, pkg_id, name, NULL, NULL, NULL, false);
 }
 
 cui_texture app_icons_get_discover(app_icon_cache *cache, const char *pkg_id,
                                    const char *name, const char *version,
                                    const char *source) {
-    return icons_get_internal(cache, pkg_id, name, version, source, true);
+    return icons_get_internal(cache, pkg_id, name, version, source, NULL, true);
+}
+
+cui_texture app_icons_get_discover_url(app_icon_cache *cache, const char *pkg_id,
+                                       const char *name, const char *version,
+                                       const char *source, const char *homepage_url) {
+    return icons_get_internal(cache, pkg_id, name, version, source, homepage_url, true);
 }
