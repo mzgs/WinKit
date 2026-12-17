@@ -1,7 +1,6 @@
 # WinKit
 
-A Windows C99 desktop app built with [Better-C-UI](https://github.com/mzgs/Better-C-UI).
-Add your state, registered actions, and UI calls inside `main.c` (`app_state`, `app_chrome_register_actions()`, and `frame()`). App chrome and scaffolding live under `src/`.
+A fast, native Windows C99 desktop toolkit built with [Better-C-UI](https://github.com/mzgs/Better-C-UI) for managing apps, Windows tweaks, disk cleanup, hardware drivers, preinstalled bloatware, and live system info.
 
 ## Quick start (Windows)
 
@@ -14,43 +13,49 @@ Add your state, registered actions, and UI calls inside `main.c` (`app_state`, `
 Useful options:
 
 ```powershell
-.\run.ps1 -Config Debug        # Build and run Debug configuration
-.\run.ps1 -BuildOnly           # Build without launching
-.\run.ps1 -Test                # Build all targets and run CTest
-.\run.ps1 --software           # Forward CLI flags to winkit.exe
+.\run.ps1 -Config Debug           # Build and run Debug configuration
+.\run.ps1 -BuildOnly              # Build without launching
+.\run.ps1 -Test                   # Build all targets and run CTest
+.\run.ps1 --page cleaner          # Open directly on a specific tool page
+.\run.ps1 --software              # Forward CLI flags to winkit.exe
 ```
+
+## Tools
+
+- **Apps** (`src/apps/`): Curated Windows app catalog with cached icons, installed app inventory, available updates, WinGet/Store discovery search, batch install/upgrade/uninstall queue, and live terminal output drawer.
+- **Tweak** (`src/tweak/`): 70+ categorized Privacy, AI, UI & Explorer, Performance, Gaming, and Network/Update tweaks (informed by `hellzerg/optimizer` and `Raphire/Win11Debloat`) with live Windows Registry, SCM service, NTFS, scheduled-task, and power-plan detection — including Copilot, Recall, Edge/Paint/Notepad AI, and telemetry scheduled tasks, presets (*Recommended*, *Privacy*, *Gaming*, *Minimal*, *Windows Defaults*), staged apply/discard review, one-click **Reinforce** policy re-application, automatic pre-change backup snapshot (`tweak-backup.json`), optional System Restore Point, Explorer restart helper, and JSON profile export/import (`Ctrl+S`).
+- **Cleaner** (`src/cleaner/`): Async disk space analysis and safe cleanup across User/Windows Temp, Recycle Bin, Windows Update & Delivery Optimization caches, DirectX/GPU shader caches, crash dumps, logs, browser caches, app caches, DISM component cleanup, and DNS cache — with path safety guards, reparse-point skipping, dry-run preview, 24h recent-file protection, and target folder inspection.
+- **Drivers** (`src/drivers/`): PnP hardware & Driver Store inventory, Windows Update Agent (WUA) WHQL driver update scan and install, driver backup/restore/cleanup via `pnputil`, device inspector sheet with Hardware IDs & vendor download links, and restore-point integration.
+- **Remove Bloat** (`src/bloat/`): Preinstalled Appx & WinGet bloat scanner with 120+ Win11Debloat-informed rules across Microsoft promos, 3rd-party games, and OEM utilities (Acer, ASUS, Dell, HP, Lenovo, LG, MSI, Samsung), protected core runtimes & Windows Terminal, one-click *Default Bloat*, *OEM Bloat*, and *Xbox Apps* presets, hybrid Appx + WinGet removal (OneDrive, Copilot, Edge) with all-user deprovisioning, Windows Optional Capabilities removal, and reversible native Startup App toggles (`StartupApproved`).
+- **System Info** (`src/sysinfo/`): Detailed OS, CPU, RAM DIMM, motherboard/BIOS, GPU, display, storage, network, and battery specs with live utilization telemetry, PawnIO hardware temperature sensors, global search (`Ctrl+F`), clipboard summary copy, and `.txt`/`.md`/`.json` report export (`Ctrl+S`).
 
 ## Project layout
 
 ```text
-main.c                 App entry point (state, action handler, frame UI)
+main.c                 App entry point, responsive sidebar, action routing, frame loop
 run.ps1                Configure, build, test, and run helper for Windows
 release.ps1            Version bump, tag, and push helper for Windows Release CI
 resources/             Windows icon (app.png, app.ico, generate_icon.ps1) & version metadata (app.rc.in)
 src/
+  apps/                WinGet parser, curated catalog, icon cache, async queue, Apps page
+  tweak/               Registry/power tweak catalog, live evaluator, backup/profile service, Tweak page
+  cleaner/             Cleanup targets & path guards, async scan/clean service, Cleaner page
+  drivers/             PnP/WUA/Driver Store model, service, and Drivers page
+  bloat/               Appx/Capabilities/Startup model, curated bloat catalog, service, Remove Bloat page
+  sysinfo/             Hardware/OS snapshot, PawnIO & thermal sensors, live telemetry, System Info page
   chrome/              Lifecycle, CLI parsing, Settings dialog, Command Palette, update checker
   log/                 Thread-safe, size-capped file logger & Windows crash handlers (`app_log_*`)
   settings/            JSON persistence, atomic writes, keybinding dispatch & conflicts
-  platform/            Windows dark mode (DWM), window positioning, WinHTTP update checks
+  platform/            Windows dark mode (DWM), window positioning, UAC elevation, WinHTTP update checks
+tests/                 Unit tests (`log`, `updater`, `actions`, `apps`, `tweak`, `cleaner`, `drivers`, `bloat`, `sysinfo`)
 ```
 
-## Built-in features
+## App chrome & settings
 
-- **Clean app entry point**: `main.c` stays minimal—wrap your UI between `app_chrome_begin_frame()` and `app_chrome_end_frame()` and register app actions with `app_chrome_register_actions()`.
-- **App icon & Windows metadata**: Ships with `resources/app.ico` and `VS_VERSION_INFO` executable metadata wired in `CMakeLists.txt`. Replace `resources/app.png` (1024×1024 PNG) and run `.\resources\generate_icon.ps1` to regenerate `resources/app.ico`.
-- **Menu bar & shortcuts**: Top menu bar with **File**, **Edit**, **View**, and **Help** (plus **Ctrl+,** for Settings, **Ctrl+Q** to quit, and **F11** for Fullscreen) that stays dynamically synced with registered actions, keybindings, enabled state, and checkmarks.
-- **Appearance preferences**: Persisted theme mode (**System**, **Light**, **Dark** — syncing with Windows dark title bar via DWM), accent color, text scale (`85%`–`135%`), and **Reduce motion**.
-- **Window state persistence**: Restores the last non-fullscreen window position (validated against active monitors so windows never open off-screen), size, and fullscreen state across launches.
-- **Extensible actions & keybindings**: Register actions once via `app_chrome_register_action()` / `app_chrome_register_actions()` to wire them into global shortcuts, **Settings → Keybindings** (filterable, rebindable, persisted to `settings.json`, with duplicate/reserved conflict warnings), menus, and the Command Palette without editing `src/`. Toggle runtime availability or menu checkmarks with `app_chrome_set_action_enabled()` and `app_chrome_set_action_checked()`.
-- **Extensible Command Palette**: Press **Ctrl+K** (rebindable in Keybindings) to search registered app actions, dynamic commands injected via `app_chrome_set_palette_provider()` / `app_palette_add()`, navigation, theme switching, fullscreen, and diagnostics.
-- **Toast notifications & Settings file tools**: Import, export, reset (with confirmation), or reveal the settings folder directly from Settings. Unknown fields in imported `settings.json` files are safely ignored across versions.
-- **File logging, Crash reporting & Diagnostics**: Thread-safe, size-capped logging (`app_log_info`/`warn`/`error`/`debug`) writes to `app.log` beside `settings.json` (1 MiB cap, rotating to `app.log.1`). Fatal crash handlers (unhandled Windows exceptions + `SIGABRT`) append a crash summary and stack trace to `app.log` and `stderr` before letting Windows terminate the process normally. **Settings → About** includes a one-click **Copy** button for debug info and an **Open Log** shortcut (also in the Command Palette).
-- **In-app update check**: Optionally checks GitHub Releases via WinHTTP silently at most once a day on startup (configurable via **Check for updates on startup** in **Settings → About**, or disabled when `APP_GITHUB_REPO` is empty). When a newer release is found, a toast with an **Update** action and a **New** badge on **About** open the GitHub release page.
-- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--settings <path>`, and `--software` (force software renderer).
-
-Settings, appearance, window state, and keybinding changes autosave to:
-
-- `%LOCALAPPDATA%\WinKit\settings.json`
+- **Menu bar & shortcuts**: **File**, **Edit**, **View**, and **Help** menus, **Ctrl+K** Command Palette (searchable across navigation and every tool's commands), **Ctrl+F** search focus on every page, **Ctrl+S** export on **System Info** and **Tweak**, **Ctrl+B** sidebar toggle, **Ctrl+,** Settings, **Ctrl+Q** quit, and **F11** fullscreen.
+- **General & Appearance settings**: Default startup page, automatic System Restore Point preference, silent WinGet default, auto-open output log, theme (**System** / **Light** / **Dark** with DWM dark titlebar), accent color, text scale (`85%`–`135%`), reduce motion, and rebindable keybindings.
+- **Persistence & Diagnostics**: Settings autosave atomically to `%LOCALAPPDATA%\WinKit\settings.json`; logs write to `app.log` (1 MiB rotating) alongside `settings.json` with Windows crash handlers; pre-change tweak backups save to `tweak-backup.json`.
+- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--page <apps|tweak|cleaner|drivers|bloat|system-info>`, `--settings <path>`, and `--software` (force software renderer).
 
 ## Build and test
 
@@ -68,7 +73,7 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The first configure downloads pinned versions of Better-C-UI and yyjson and needs internet access. Its examples, tests, and optional add-ons are excluded by default.
+The first configure downloads pinned versions of Better-C-UI, yyjson, and signed PawnIO modules and needs internet access.
 
 With Visual Studio, the built binary is `build\Release\winkit.exe` (MinGW/Ninja: `build\winkit.exe`).
 The smoke tests (`window_smoke` and `run_script_smoke`) require a graphical Windows desktop session and save `build\window-smoke.png` and `build\run-smoke.png`.

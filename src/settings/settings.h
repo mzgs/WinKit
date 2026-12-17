@@ -9,8 +9,6 @@
 #define APP_KEYBINDING_COMMAND_PALETTE "command_palette"
 
 enum {
-    EXAMPLE_NUMBER_MIN = 0,
-    EXAMPLE_NUMBER_MAX = 100,
     WINDOW_WIDTH_MIN = 360,
     WINDOW_WIDTH_MAX = 8192,
     WINDOW_HEIGHT_MIN = 280,
@@ -45,9 +43,13 @@ typedef struct {
 } app_deferred_keybinding;
 
 typedef struct {
-    /* Template example fields — replace with your own app settings. */
-    char example_string[128];
-    double example_number;
+    /* General WinKit preferences. */
+    struct {
+        char default_page[32];
+        bool create_restore_point;
+        bool silent_winget;
+        bool auto_open_log;
+    } general;
 
     /* Persisted appearance preferences. */
     struct {

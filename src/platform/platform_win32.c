@@ -6,8 +6,10 @@
 #include "app_config.h"
 #include "platform.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <shellapi.h>
 #include <winhttp.h>
 
 int app_system_dark(void) {
@@ -36,6 +38,72 @@ bool app_os_info(char *out, size_t capacity) {
 #endif
     int n = snprintf(out, capacity, "Windows (%s)", arch);
     return n > 0 && (size_t)n < capacity;
+}
+
+bool app_is_process_elevated(void) {
+    HANDLE token = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    TOKEN_ELEVATION elev;
+    DWORD ret_len = 0;
+    BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof elev, &ret_len);
+    CloseHandle(token);
+    return ok && elev.TokenIsElevated != 0;
+}
+
+bool app_relaunch_as_admin(const char *page_slug, const char *settings_path,
+                           bool software_renderer, bool *user_cancelled_out) {
+    if (user_cancelled_out) *user_cancelled_out = false;
+
+    wchar_t exe_path[MAX_PATH] = { 0 };
+    DWORD exe_len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    if (exe_len == 0 || exe_len >= MAX_PATH) return false;
+
+    char params_utf8[1024];
+    int pos = 0;
+    params_utf8[0] = '\0';
+    if (page_slug && page_slug[0]) {
+        pos += snprintf(params_utf8 + pos, sizeof params_utf8 - (size_t)pos,
+                        "--page %s", page_slug);
+    }
+    if (software_renderer && pos >= 0 && (size_t)pos < sizeof params_utf8) {
+        pos += snprintf(params_utf8 + pos, sizeof params_utf8 - (size_t)pos,
+                        "%s--software", pos > 0 ? " " : "");
+    }
+    if (settings_path && settings_path[0] && pos >= 0 && (size_t)pos < sizeof params_utf8) {
+        snprintf(params_utf8 + pos, sizeof params_utf8 - (size_t)pos,
+                 "%s--settings \"%s\"", pos > 0 ? " " : "", settings_path);
+    }
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, params_utf8, -1, NULL, 0);
+    if (wlen <= 0) return false;
+    wchar_t *wparams = malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wparams) return false;
+    if (MultiByteToWideChar(CP_UTF8, 0, params_utf8, -1, wparams, wlen) <= 0) {
+        free(wparams);
+        return false;
+    }
+
+    SHELLEXECUTEINFOW sei;
+    memset(&sei, 0, sizeof sei);
+    sei.cbSize = sizeof sei;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe_path;
+    sei.lpParameters = wparams;
+    sei.nShow = SW_SHOWNORMAL;
+
+    BOOL ok = ShellExecuteExW(&sei);
+    DWORD err = ok ? 0 : GetLastError();
+    free(wparams);
+
+    if (!ok) {
+        if (err == ERROR_CANCELLED && user_cancelled_out) {
+            *user_cancelled_out = true;
+        }
+        return false;
+    }
+    return true;
 }
 
 typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);

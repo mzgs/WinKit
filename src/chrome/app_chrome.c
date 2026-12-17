@@ -20,8 +20,12 @@ const char *const chrome_section_icons[SETTINGS_SECTION_COUNT] = {
 };
 
 static const app_settings k_default_settings = {
-    .example_string = "Example",
-    .example_number = 42,
+    .general = {
+        .default_page = "apps",
+        .create_restore_point = true,
+        .silent_winget = true,
+        .auto_open_log = true,
+    },
     .appearance = {
         .theme_mode = APP_THEME_SYSTEM,
         .accent = CUI_ACCENT_NEUTRAL,

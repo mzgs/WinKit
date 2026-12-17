@@ -16,6 +16,7 @@
 
 #include "drivers_service.h"
 #include "app_log.h"
+#include "platform.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -213,56 +214,12 @@ static void format_hresult(HRESULT hr, char *out, size_t cap) {
 /* ---------------- Privilege & elevation helpers ---------------- */
 
 bool drivers_is_process_elevated(void) {
-    HANDLE token = NULL;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
-        return false;
-    }
-    TOKEN_ELEVATION elev;
-    DWORD ret_len = 0;
-    BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof elev, &ret_len);
-    CloseHandle(token);
-    return ok && elev.TokenIsElevated != 0;
+    return app_is_process_elevated();
 }
 
 bool drivers_relaunch_as_admin(const char *settings_path, bool software_renderer,
                                bool *user_cancelled_out) {
-    if (user_cancelled_out) *user_cancelled_out = false;
-
-    wchar_t exe_path[MAX_PATH] = { 0 };
-    DWORD exe_len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
-    if (exe_len == 0 || exe_len >= MAX_PATH) return false;
-
-    char params_utf8[1024];
-    int pos = snprintf(params_utf8, sizeof params_utf8, "--page drivers");
-    if (software_renderer && pos > 0 && (size_t)pos < sizeof params_utf8) {
-        pos += snprintf(params_utf8 + pos, sizeof params_utf8 - (size_t)pos, " --software");
-    }
-    if (settings_path && settings_path[0] && pos > 0 && (size_t)pos < sizeof params_utf8) {
-        snprintf(params_utf8 + pos, sizeof params_utf8 - (size_t)pos, " --settings \"%s\"", settings_path);
-    }
-
-    wchar_t *wparams = utf8_to_wide_alloc(params_utf8);
-    if (!wparams) return false;
-
-    SHELLEXECUTEINFOW sei;
-    memset(&sei, 0, sizeof sei);
-    sei.cbSize = sizeof sei;
-    sei.lpVerb = L"runas";
-    sei.lpFile = exe_path;
-    sei.lpParameters = wparams;
-    sei.nShow = SW_SHOWNORMAL;
-
-    BOOL ok = ShellExecuteExW(&sei);
-    DWORD err = ok ? 0 : GetLastError();
-    free(wparams);
-
-    if (!ok) {
-        if (err == ERROR_CANCELLED && user_cancelled_out) {
-            *user_cancelled_out = true;
-        }
-        return false;
-    }
-    return true;
+    return app_relaunch_as_admin("drivers", settings_path, software_renderer, user_cancelled_out);
 }
 
 /* ---------------- Process execution helper ---------------- */

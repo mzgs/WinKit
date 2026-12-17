@@ -3,7 +3,10 @@
 #include <stdio.h>
 #include "app_chrome.h"
 #include "apps_page.h"
+#include "tweak_page.h"
+#include "cleaner_page.h"
 #include "drivers_page.h"
+#include "bloat_page.h"
 #include "sysinfo_page.h"
 #include <ctype.h>
 
@@ -68,7 +71,10 @@ typedef struct {
 struct app_state {
     app_chrome chrome;
     apps_page_state apps;
+    tweak_page_state tweak;
+    cleaner_page_state cleaner;
     drivers_page_state drivers;
+    bloat_page_state bloat;
     sysinfo_page_state sysinfo;
     app_page active_page;
     bool sidebar_collapsed;
@@ -104,6 +110,10 @@ static bool is_narrow_viewport(cui_ctx *ui) {
     return ui && cui_viewport_size(ui).x < SIDEBAR_NARROW_BREAKPOINT;
 }
 
+static bool page_supports_save(app_page page) {
+    return page == APP_PAGE_SYSTEM_INFO || page == APP_PAGE_TWEAK;
+}
+
 static void select_page(app_state *app, cui_ctx *ui, app_page page) {
     if (page < 0 || page >= APP_PAGE_COUNT) return;
     if (app->active_page != page) {
@@ -117,21 +127,35 @@ static void on_save(cui_ctx *ui, void *user) {
     app_state *app = user;
     if (app->active_page == APP_PAGE_SYSTEM_INFO) {
         sysinfo_page_trigger_export(&app->sysinfo, ui, &app->chrome);
-    } else {
-        app_chrome_notify(&app->chrome, ui, "Save triggered.", CUI_TONE_SUCCESS);
+    } else if (app->active_page == APP_PAGE_TWEAK) {
+        tweak_page_trigger_export(&app->tweak, ui, &app->chrome);
     }
 }
 
 static void on_find(cui_ctx *ui, void *user) {
+    (void)ui;
     app_state *app = user;
-    if (app->active_page == APP_PAGE_APPS) {
+    switch (app->active_page) {
+    case APP_PAGE_APPS:
         apps_page_focus_search(&app->apps);
-    } else if (app->active_page == APP_PAGE_DRIVERS) {
+        break;
+    case APP_PAGE_TWEAK:
+        tweak_page_focus_search(&app->tweak);
+        break;
+    case APP_PAGE_CLEANER:
+        cleaner_page_focus_search(&app->cleaner);
+        break;
+    case APP_PAGE_DRIVERS:
         drivers_page_focus_search(&app->drivers);
-    } else if (app->active_page == APP_PAGE_SYSTEM_INFO) {
+        break;
+    case APP_PAGE_REMOVE_BLOAT:
+        bloat_page_focus_search(&app->bloat);
+        break;
+    case APP_PAGE_SYSTEM_INFO:
         sysinfo_page_focus_search(&app->sysinfo);
-    } else {
-        app_chrome_notify(&app->chrome, ui, "Find triggered.", CUI_TONE_INFO);
+        break;
+    default:
+        break;
     }
 }
 
@@ -166,7 +190,10 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
         });
     }
     apps_page_provide_palette_commands(&app->apps, builder);
+    tweak_page_provide_palette_commands(&app->tweak, builder);
+    cleaner_page_provide_palette_commands(&app->cleaner, builder);
     drivers_page_provide_palette_commands(&app->drivers, builder);
+    bloat_page_provide_palette_commands(&app->bloat, builder);
     sysinfo_page_provide_palette_commands(&app->sysinfo, builder);
 }
 
@@ -183,7 +210,10 @@ static void draw_sidebar_items(cui_ctx *ui, app_state *app, const char *group) {
         const app_page_info *page = &k_pages[i];
         const char *badge = NULL;
         if (i == APP_PAGE_APPS) badge = apps_page_sidebar_badge(&app->apps);
+        else if (i == APP_PAGE_TWEAK) badge = tweak_page_sidebar_badge(&app->tweak);
+        else if (i == APP_PAGE_CLEANER) badge = cleaner_page_sidebar_badge(&app->cleaner);
         else if (i == APP_PAGE_DRIVERS) badge = drivers_page_sidebar_badge(&app->drivers);
+        else if (i == APP_PAGE_REMOVE_BLOAT) badge = bloat_page_sidebar_badge(&app->bloat);
         if (cui_nav_item(ui, page->label,
                          .icon = page->icon,
                          .badge = badge,
@@ -204,6 +234,21 @@ static void draw_sidebar(cui_ctx *ui, app_state *app) {
     }
 }
 
+static void tick_inactive_pages(app_state *app, cui_ctx *ui) {
+    if (app->active_page != APP_PAGE_APPS)
+        apps_page_tick_background(&app->apps, ui, &app->chrome);
+    if (app->active_page != APP_PAGE_TWEAK)
+        tweak_page_tick_background(&app->tweak, ui, &app->chrome);
+    if (app->active_page != APP_PAGE_CLEANER)
+        cleaner_page_tick_background(&app->cleaner, ui, &app->chrome);
+    if (app->active_page != APP_PAGE_DRIVERS)
+        drivers_page_tick_background(&app->drivers, ui, &app->chrome);
+    if (app->active_page != APP_PAGE_REMOVE_BLOAT)
+        bloat_page_tick_background(&app->bloat, ui, &app->chrome);
+    if (app->active_page != APP_PAGE_SYSTEM_INFO)
+        sysinfo_page_tick_background(&app->sysinfo, ui, &app->chrome);
+}
+
 static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
     if (app->active_page < 0 || app->active_page >= APP_PAGE_COUNT)
         app->active_page = APP_PAGE_APPS;
@@ -221,31 +266,30 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
             cui_heading(ui, page->label, 4);
         }
         cui_separator(ui);
-        if (app->active_page == APP_PAGE_APPS) {
-            drivers_page_tick_background(&app->drivers, ui, &app->chrome);
-            sysinfo_page_tick_background(&app->sysinfo, ui, &app->chrome);
+        tick_inactive_pages(app, ui);
+
+        switch (app->active_page) {
+        case APP_PAGE_APPS:
             apps_page_draw(&app->apps, ui, &app->chrome, narrow);
-        } else if (app->active_page == APP_PAGE_DRIVERS) {
-            apps_page_tick_background(&app->apps, ui, &app->chrome);
-            sysinfo_page_tick_background(&app->sysinfo, ui, &app->chrome);
+            break;
+        case APP_PAGE_TWEAK:
+            tweak_page_draw(&app->tweak, ui, &app->chrome, narrow);
+            break;
+        case APP_PAGE_CLEANER:
+            cleaner_page_draw(&app->cleaner, ui, &app->chrome, narrow);
+            break;
+        case APP_PAGE_DRIVERS:
             drivers_page_draw(&app->drivers, ui, &app->chrome, narrow);
-        } else if (app->active_page == APP_PAGE_SYSTEM_INFO) {
-            apps_page_tick_background(&app->apps, ui, &app->chrome);
-            drivers_page_tick_background(&app->drivers, ui, &app->chrome);
+            break;
+        case APP_PAGE_REMOVE_BLOAT:
+            bloat_page_draw(&app->bloat, ui, &app->chrome, narrow);
+            break;
+        case APP_PAGE_SYSTEM_INFO:
             sysinfo_page_draw(&app->sysinfo, ui, &app->chrome, narrow);
-        } else {
-            apps_page_tick_background(&app->apps, ui, &app->chrome);
-            drivers_page_tick_background(&app->drivers, ui, &app->chrome);
-            sysinfo_page_tick_background(&app->sysinfo, ui, &app->chrome);
-            cui_scroll(ui, .id = "page-body", .width = CUI_FILL, .height = CUI_FILL,
-                       .pad = narrow ? 16.0f : 28.0f, .gap = 16, .fade_edges = true) {
-                cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
-                           .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-                    cui_empty_state(ui, page->label,
-                                    .icon = page->icon,
-                                    .description = page->description);
-                }
-            }
+            break;
+        default:
+            apps_page_draw(&app->apps, ui, &app->chrome, narrow);
+            break;
         }
     }
 }
@@ -256,6 +300,7 @@ static void frame(cui_ctx *ui, void *user) {
     if (!narrow) app->drawer_open = false;
     app_chrome_set_action_checked(&app->chrome, "toggle_sidebar",
                                   narrow ? app->drawer_open : !app->sidebar_collapsed);
+    app_chrome_set_action_enabled(&app->chrome, "save", page_supports_save(app->active_page));
 
     app_chrome_begin_frame(&app->chrome, ui);
 
@@ -284,7 +329,7 @@ int main(int argc, char **argv) {
     static const app_action_desc actions[] = {
         {
             .id = "save",
-            .title = "Save",
+            .title = "Export…",
             .icon = CUI_ICON_SAVE,
             .menu = APP_MENU_FILE,
             .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_S },
@@ -316,18 +361,49 @@ int main(int argc, char **argv) {
     int exit_code = 0;
     if (!app_chrome_init(&app.chrome, argc, argv, &exit_code))
         return exit_code;
-    app.active_page = resolve_initial_page(app.chrome.cli.initial_page);
+
+    const app_settings *st = app_chrome_settings(&app.chrome);
+    const char *start_page = (app.chrome.cli.initial_page && app.chrome.cli.initial_page[0])
+        ? app.chrome.cli.initial_page
+        : st->general.default_page;
+    app.active_page = resolve_initial_page(start_page);
+
+    char settings_dir[4096] = { 0 };
+    app_settings_dir(settings_dir, sizeof settings_dir, app.chrome.cli.settings_path, true);
+
     apps_page_init(&app.apps, app.chrome.env_screenshot_mode);
+    app.apps.silent_mode = st->general.silent_winget;
+    app.apps.auto_open_log = st->general.auto_open_log;
+
+    tweak_page_init(&app.tweak, app.chrome.env_screenshot_mode, settings_dir);
+    app.tweak.create_restore_point = st->general.create_restore_point;
+
+    cleaner_page_init(&app.cleaner, app.chrome.env_screenshot_mode);
+    app.cleaner.auto_open_log = st->general.auto_open_log;
+
     drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);
+    app.drivers.create_restore_point = st->general.create_restore_point;
+    app.drivers.auto_open_log = st->general.auto_open_log;
+
+    bloat_page_init(&app.bloat, app.chrome.env_screenshot_mode);
+    app.bloat.create_restore_point = st->general.create_restore_point;
+    app.bloat.auto_open_log = st->general.auto_open_log;
+
     sysinfo_page_init(&app.sysinfo, app.chrome.env_screenshot_mode);
+
     app_chrome_register_actions(&app.chrome, actions,
                                 sizeof actions / sizeof actions[0], &app);
+    app_chrome_set_action_enabled(&app.chrome, "save", page_supports_save(app.active_page));
     app_chrome_set_palette_provider(&app.chrome, provide_palette_commands, &app);
 
     cui_app_desc desc = app_chrome_app_desc(&app.chrome);
     int status = cui_app_run(&desc, frame, &app);
+
     sysinfo_page_shutdown(&app.sysinfo);
+    bloat_page_shutdown(&app.bloat);
     drivers_page_shutdown(&app.drivers);
+    cleaner_page_shutdown(&app.cleaner);
+    tweak_page_shutdown(&app.tweak);
     apps_page_shutdown(&app.apps);
     app_chrome_shutdown(&app.chrome);
     return status;

@@ -2,6 +2,7 @@
 #include "platform.h"
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 static void setting_row_begin(cui_ctx *ui, const char *label, bool compact, bool center) {
     cui_box_begin(ui, &(cui_box){
@@ -13,26 +14,50 @@ static void setting_row_begin(cui_ctx *ui, const char *label, bool compact, bool
 }
 
 static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) {
+    static const char *const page_labels[] = {
+        "Apps", "Tweak", "Cleaner", "Drivers", "Remove Bloat", "System Info"
+    };
+    static const char *const page_slugs[] = {
+        "apps", "tweak", "cleaner", "drivers", "bloat", "system-info"
+    };
+    const int page_count = (int)(sizeof page_slugs / sizeof page_slugs[0]);
     bool changed = false;
 
-    setting_row_begin(ui, "Example string", compact, false);
-    int flags = cui_input(ui, "example-string", chrome->settings.example_string,
-                          sizeof chrome->settings.example_string, .width = CUI_FILL);
-    if (flags & CUI_CHANGED) chrome->settings_dirty = true;
-    if (chrome->settings_dirty && (flags & (CUI_SUBMITTED | CUI_BLURRED))) changed = true;
-    cui_box_end(ui);
-
-    setting_row_begin(ui, "Example number (0–100)", compact, false);
-    double previous = chrome->settings.example_number;
-    if (cui_number(ui, "example-number", &chrome->settings.example_number,
-                   EXAMPLE_NUMBER_MIN, EXAMPLE_NUMBER_MAX, .width = CUI_FILL)) {
-        if (isfinite(chrome->settings.example_number)) {
+    int page_idx = 0;
+    for (int i = 0; i < page_count; ++i) {
+        if (strcmp(chrome->settings.general.default_page, page_slugs[i]) == 0) {
+            page_idx = i;
+            break;
+        }
+    }
+    setting_row_begin(ui, "Default startup page", compact, true);
+    if (cui_select(ui, "default-page", page_labels, page_count, &page_idx, .width = CUI_FILL)) {
+        if (page_idx >= 0 && page_idx < page_count) {
+            snprintf(chrome->settings.general.default_page,
+                     sizeof chrome->settings.general.default_page,
+                     "%s", page_slugs[page_idx]);
             changed = true;
-        } else {
-            chrome->settings.example_number = previous;
         }
     }
     cui_box_end(ui);
+
+    if (cui_switch(ui, "Create Restore Point before changes",
+                   &chrome->settings.general.create_restore_point,
+                   .description = "Automatically create a Windows System Restore Point before driver installs, bloat removal, or system tweaks")) {
+        changed = true;
+    }
+
+    if (cui_switch(ui, "Silent WinGet operations",
+                   &chrome->settings.general.silent_winget,
+                   .description = "Run app installs, upgrades, and uninstalls silently by default")) {
+        changed = true;
+    }
+
+    if (cui_switch(ui, "Auto-open output log",
+                   &chrome->settings.general.auto_open_log,
+                   .description = "Expand the live task output drawer automatically when actions start")) {
+        changed = true;
+    }
 
     cui_separator(ui);
 

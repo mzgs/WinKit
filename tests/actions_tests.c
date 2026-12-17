@@ -92,7 +92,7 @@ static void test_settings_recovery(void) {
     char dir[1024], path[1088], saved[1024] = "";
     temp_settings_path("recovery", dir, sizeof dir, path, sizeof path);
     app_chrome chrome;
-    const char *damaged = "{\"example_number\":72,";
+    const char *damaged = "{\"general\":{\"default_page\":\"cleaner\",";
     CHECK(write_text_file(path, damaged));
     init_test_chrome(&chrome, path);
     CHECK(chrome.settings_load_failed);
@@ -111,7 +111,8 @@ static void test_settings_recovery(void) {
     init_test_chrome(&chrome, path);
     CHECK(!chrome.settings_load_failed);
     CHECK(!app_settings_load(&chrome.settings, path));
-    chrome.settings.example_number = 85;
+    snprintf(chrome.settings.general.default_page, sizeof chrome.settings.general.default_page, "cleaner");
+    chrome.settings.general.create_restore_point = false;
     CHECK(_mkdir(path) == 0);
     CHECK(!chrome_save_settings(&chrome, NULL));
     CHECK(chrome.settings_dirty && chrome.settings_save_failed);
@@ -119,7 +120,8 @@ static void test_settings_recovery(void) {
     app_chrome_shutdown(&chrome);
     CHECK(!chrome.settings_dirty && !chrome.settings_save_failed);
     init_test_chrome(&chrome, path);
-    CHECK(chrome.settings.example_number == 85);
+    CHECK(strcmp(chrome.settings.general.default_page, "cleaner") == 0);
+    CHECK(!chrome.settings.general.create_restore_point);
     app_chrome_shutdown(&chrome);
     cleanup_test_dir(dir, path);
 }

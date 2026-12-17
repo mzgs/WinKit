@@ -96,7 +96,7 @@ endif()
 
 add_library(app_platform STATIC src/platform/platform_win32.c)
 target_include_directories(app_platform PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/platform")
-target_link_libraries(app_platform PRIVATE app_common advapi32 user32 winhttp)
+target_link_libraries(app_platform PRIVATE app_common advapi32 user32 shell32 winhttp)
 
 add_library(app_log STATIC src/log/app_log.c)
 target_include_directories(app_log PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/log")
@@ -139,8 +139,29 @@ add_library(app_sysinfo STATIC
 target_include_directories(app_sysinfo PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/sysinfo")
 target_link_libraries(app_sysinfo PUBLIC app_chrome PRIVATE app_common yyjson setupapi advapi32 powrprof iphlpapi ws2_32 netapi32 user32 ole32 oleaut32 wbemuuid shell32)
 
+add_library(app_cleaner STATIC
+    src/cleaner/cleaner_model.c
+    src/cleaner/cleaner_service.c
+    src/cleaner/cleaner_page.c)
+target_include_directories(app_cleaner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/cleaner")
+target_link_libraries(app_cleaner PUBLIC app_chrome PRIVATE app_common shell32)
+
+add_library(app_bloat STATIC
+    src/bloat/bloat_model.c
+    src/bloat/bloat_service.c
+    src/bloat/bloat_page.c)
+target_include_directories(app_bloat PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/bloat")
+target_link_libraries(app_bloat PUBLIC app_chrome PRIVATE app_common yyjson advapi32)
+
+add_library(app_tweak STATIC
+    src/tweak/tweak_model.c
+    src/tweak/tweak_service.c
+    src/tweak/tweak_page.c)
+target_include_directories(app_tweak PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/tweak")
+target_link_libraries(app_tweak PUBLIC app_chrome PRIVATE app_common yyjson advapi32 shell32 user32)
+
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_apps app_drivers app_sysinfo app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_apps app_tweak app_cleaner app_drivers app_bloat app_sysinfo app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -205,6 +226,18 @@ if(BUILD_TESTING)
     add_executable(sysinfo_tests tests/sysinfo_tests.c)
     target_link_libraries(sysinfo_tests PRIVATE app_sysinfo app_common)
     add_test(NAME sysinfo_tests COMMAND sysinfo_tests)
+
+    add_executable(cleaner_tests tests/cleaner_tests.c)
+    target_link_libraries(cleaner_tests PRIVATE app_cleaner app_common)
+    add_test(NAME cleaner_tests COMMAND cleaner_tests)
+
+    add_executable(bloat_tests tests/bloat_tests.c)
+    target_link_libraries(bloat_tests PRIVATE app_bloat app_common)
+    add_test(NAME bloat_tests COMMAND bloat_tests)
+
+    add_executable(tweak_tests tests/tweak_tests.c)
+    target_link_libraries(tweak_tests PRIVATE app_tweak app_common)
+    add_test(NAME tweak_tests COMMAND tweak_tests)
 
     add_test(NAME window_smoke COMMAND ${CMAKE_COMMAND} -E env
         "CUI_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window-smoke.png"

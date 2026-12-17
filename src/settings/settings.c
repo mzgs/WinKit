@@ -336,16 +336,29 @@ static bool load_settings(app_settings *settings, const char *override, bool sta
     app_settings loaded = *settings;
     bool applied = false;
 
-    size_t len = 0;
-    const char *text = json_cstr(yyjson_obj_get(root, "example_string"), &len);
-    if (text && len < sizeof loaded.example_string) {
-        memcpy(loaded.example_string, text, len + 1);
-        applied = true;
-    }
-    double number = json_number(yyjson_obj_get(root, "example_number"));
-    if (number >= EXAMPLE_NUMBER_MIN && number <= EXAMPLE_NUMBER_MAX) {
-        loaded.example_number = number;
-        applied = true;
+    yyjson_val *general = yyjson_obj_get(root, "general");
+    if (yyjson_is_obj(general)) {
+        size_t len = 0;
+        const char *page_str = json_cstr(yyjson_obj_get(general, "default_page"), &len);
+        if (page_str && len > 0 && len < sizeof loaded.general.default_page) {
+            memcpy(loaded.general.default_page, page_str, len + 1);
+            applied = true;
+        }
+        yyjson_val *rp = yyjson_obj_get(general, "create_restore_point");
+        if (yyjson_is_bool(rp)) {
+            loaded.general.create_restore_point = yyjson_get_bool(rp);
+            applied = true;
+        }
+        yyjson_val *sw = yyjson_obj_get(general, "silent_winget");
+        if (yyjson_is_bool(sw)) {
+            loaded.general.silent_winget = yyjson_get_bool(sw);
+            applied = true;
+        }
+        yyjson_val *aol = yyjson_obj_get(general, "auto_open_log");
+        if (yyjson_is_bool(aol)) {
+            loaded.general.auto_open_log = yyjson_get_bool(aol);
+            applied = true;
+        }
     }
 
     yyjson_val *appearance = yyjson_obj_get(root, "appearance");
@@ -479,9 +492,19 @@ bool app_settings_save(const app_settings *settings, const char *override) {
     if (!doc) return false;
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
-    bool ok = root &&
-        yyjson_mut_obj_add_str(doc, root, "example_string", settings->example_string) &&
-        yyjson_mut_obj_add_real(doc, root, "example_number", settings->example_number);
+    bool ok = root != NULL;
+
+    yyjson_mut_val *general = ok ? yyjson_mut_obj(doc) : NULL;
+    ok = ok && general &&
+        yyjson_mut_obj_add_str(doc, general, "default_page",
+                               settings->general.default_page[0] ? settings->general.default_page : "apps") &&
+        yyjson_mut_obj_add_bool(doc, general, "create_restore_point",
+                                settings->general.create_restore_point) &&
+        yyjson_mut_obj_add_bool(doc, general, "silent_winget",
+                                settings->general.silent_winget) &&
+        yyjson_mut_obj_add_bool(doc, general, "auto_open_log",
+                                settings->general.auto_open_log) &&
+        yyjson_mut_obj_add_val(doc, root, "general", general);
 
     const char *theme_name = (settings->appearance.theme_mode >= 0 &&
                               settings->appearance.theme_mode < APP_THEME_COUNT)

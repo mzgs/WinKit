@@ -6,18 +6,24 @@ or dependencies.
 
 ## Layout
 
-- `main.c`: user-facing entry point (`app_state`, `app_chrome_register_actions()`, `frame()`, `main()`).
+- `main.c`: user-facing entry point (`app_state`, `app_chrome_register_actions()`, responsive sidebar, `frame()`, `main()`).
 - `run.ps1` / `release.ps1`: Windows PowerShell helpers to build/run/test and cut releases.
 - `resources/`: Windows app icon (`app.png`, `app.ico`, `generate_icon.ps1`), resource template (`app.rc.in`), and generated config header template (`app_config.h.in`).
+- `src/apps/`: curated app catalog, cached app icons, WinGet parser & async queue (`apps_catalog.*`, `app_icons.*`, `winget_parser.*`, `winget_service.*`, `apps_page.*`).
+- `src/tweak/`: Windows Registry/power tweak catalog, live state scanner, automatic backup snapshot, JSON profile export/import, and Tweak page (`tweak_model.*`, `tweak_service.*`, `tweak_page.*`).
+- `src/cleaner/`: Windows cleanup targets & path guards, safe async scan/dry-run/clean service, and Cleaner page (`cleaner_model.*`, `cleaner_service.*`, `cleaner_page.*`).
+- `src/drivers/`: PnP device & Driver Store inventory, WUA updates, backup/restore service, and Drivers page (`drivers_model.*`, `drivers_service.*`, `drivers_page.*`).
+- `src/bloat/`: Appx/Provisioned/Capabilities/Startup model, curated safety-tier catalog, async removal service, and Remove Bloat page (`bloat_model.*`, `bloat_service.*`, `bloat_page.*`).
+- `src/sysinfo/`: hardware/OS snapshot, PawnIO & thermal sensor readers, live telemetry, report export, and System Info page (`sysinfo_model.*`, `sysinfo_pawnio.*`, `sysinfo_thermal.*`, `sysinfo_service.*`, `sysinfo_page.*`).
 - `src/chrome/`: app chrome (`app_chrome.{h,c}`, `settings_dialog.c`, `command_palette.c`, `updater.{h,c}`).
 - `src/log/`: thread-safe, size-capped file logging and Windows crash handlers (`app_log.{h,c}`).
 - `src/settings/`: JSON persistence, atomic writes, and keybinding helpers (`settings.{h,c}`).
-- `src/platform/`: Windows dark mode (DWM), window positioning, and WinHTTP update checks (`platform.h`, `platform_win32.c`).
+- `src/platform/`: Windows dark mode (DWM), window positioning, UAC elevation (`app_is_process_elevated`, `app_relaunch_as_admin`), and WinHTTP update checks (`platform.h`, `platform_win32.c`).
 
 ## Library reference
 
-- `CMakeLists.txt` pins the library revision through FetchContent. Preserve the
-  pin unless updating the library is part of the task.
+- `CMakeLists.txt` pins `Better-C-UI`, `yyjson`, and `PawnIO.Modules` through FetchContent. Preserve the
+  pins unless updating a dependency is part of the task.
 - Configure the project first to populate `build/_deps/cui-src/`.
 - Before using an unfamiliar API, read the pinned checkout's
   `docs/getting-started.md`, relevant `docs/components.md` or
@@ -60,5 +66,5 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-CTest runs `log_tests`, `updater_tests`, `actions_tests`, `window_smoke`, and `run_script_smoke`. The smoke tests need a graphical Windows desktop, save `build\window-smoke.png` and `build\run-smoke.png`, and check startup, rendering, and exit.
+CTest runs `log_tests`, `updater_tests`, `actions_tests`, `apps_tests`, `drivers_tests`, `sysinfo_tests`, `cleaner_tests`, `bloat_tests`, `tweak_tests`, `window_smoke`, and `run_script_smoke`. The smoke tests need a graphical Windows desktop, save `build\window-smoke.png` and `build\run-smoke.png`, and check startup, rendering, and exit.
 For UI changes, also run `.\run.ps1` and exercise the changed interactions, keyboard navigation, resizing, and light/dark themes. Report checks performed and any interaction left untested.

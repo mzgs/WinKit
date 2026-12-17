@@ -1,0 +1,1168 @@
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+
+#include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <yyjson.h>
+#include "tweak_service.h"
+#include "app_log.h"
+#include "platform.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    TWK_OUTPUT_RING_CAP = 128 * 1024,
+    TWK_EVENT_CAP = 16,
+};
+
+struct tweak_service {
+    CRITICAL_SECTION mu;
+    bool shutdown;
+    bool is_admin;
+    char backup_path[1024];
+
+    HANDLE ev_work;
+    HANDLE th_worker;
+
+    bool scan_requested;
+    bool apply_requested;
+    bool restore_backup_requested;
+    bool reinforce_requested;
+    bool apply_create_rp;
+    bool apply_mask[TWEAK_MAX_ITEMS];
+    bool apply_desired[TWEAK_MAX_ITEMS];
+
+    bool scan_busy;
+    bool scan_loaded;
+    bool apply_busy;
+    bool has_backup;
+    bool explorer_restart_recommended;
+    bool reboot_recommended;
+    uint64_t generation;
+
+    tweak_state states[TWEAK_MAX_ITEMS];
+    size_t total_count;
+
+    tweak_event events[TWK_EVENT_CAP];
+    size_t event_head;
+    size_t event_count;
+
+    char output_buf[TWK_OUTPUT_RING_CAP];
+    size_t output_head;
+    size_t output_len;
+};
+
+static void lock_svc(tweak_service *s) { EnterCriticalSection(&s->mu); }
+static void unlock_svc(tweak_service *s) { LeaveCriticalSection(&s->mu); }
+
+static void output_push_locked(tweak_service *s, const char *data, size_t len) {
+    if (!data || len == 0) return;
+    if (len >= TWK_OUTPUT_RING_CAP) {
+        data += (len - TWK_OUTPUT_RING_CAP);
+        len = TWK_OUTPUT_RING_CAP;
+        s->output_head = 0;
+        s->output_len = 0;
+    }
+    if (s->output_len + len > TWK_OUTPUT_RING_CAP) {
+        size_t drop = (s->output_len + len) - TWK_OUTPUT_RING_CAP;
+        s->output_head = (s->output_head + drop) % TWK_OUTPUT_RING_CAP;
+        s->output_len -= drop;
+    }
+    size_t write_pos = (s->output_head + s->output_len) % TWK_OUTPUT_RING_CAP;
+    size_t first = TWK_OUTPUT_RING_CAP - write_pos;
+    if (first > len) first = len;
+    memcpy(s->output_buf + write_pos, data, first);
+    if (len > first) memcpy(s->output_buf, data + first, len - first);
+    s->output_len += len;
+}
+
+static void output_printf(tweak_service *s, const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    size_t len = (size_t)n;
+    if (len >= sizeof buf) len = sizeof buf - 1;
+    lock_svc(s);
+    output_push_locked(s, buf, len);
+    unlock_svc(s);
+}
+
+static void event_push_locked(tweak_service *s, const tweak_event *ev) {
+    if (s->event_count >= TWK_EVENT_CAP) {
+        s->event_head = (s->event_head + 1) % TWK_EVENT_CAP;
+        s->event_count--;
+    }
+    size_t idx = (s->event_head + s->event_count) % TWK_EVENT_CAP;
+    s->events[idx] = *ev;
+    s->event_count++;
+}
+
+static wchar_t *utf8_to_wide_alloc(const char *s) {
+    if (!s) return NULL;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t *w = malloc((size_t)wlen * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, wlen) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static void wide_to_utf8(const wchar_t *w, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!w || !w[0]) return;
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+    if (n <= 0) out[0] = '\0';
+    else out[cap - 1] = '\0';
+}
+
+/* ---------------- UTF-8 File I/O ---------------- */
+
+bool tweak_write_utf8_file(const char *path, const char *content) {
+    if (!path || !path[0] || !content) return false;
+    wchar_t *wpath = utf8_to_wide_alloc(path);
+    if (!wpath) return false;
+    FILE *f = _wfopen(wpath, L"wb");
+    free(wpath);
+    if (!f) return false;
+    size_t len = strlen(content);
+    bool ok = fwrite(content, 1, len, f) == len;
+    if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
+char *tweak_read_utf8_file(const char *path) {
+    if (!path || !path[0]) return NULL;
+    wchar_t *wpath = utf8_to_wide_alloc(path);
+    if (!wpath) return NULL;
+    FILE *f = _wfopen(wpath, L"rb");
+    free(wpath);
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0 || sz > 4 * 1024 * 1024) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+/* ---------------- Hidden Process Helper ---------------- */
+
+static bool run_hidden_capture(const char *cmd_utf8, char *out, size_t out_cap, DWORD *exit_code_out) {
+    if (out && out_cap > 0) out[0] = '\0';
+    if (exit_code_out) *exit_code_out = 1;
+
+    wchar_t *wcmd = utf8_to_wide_alloc(cmd_utf8);
+    if (!wcmd) return false;
+
+    SECURITY_ATTRIBUTES sa = { .nLength = sizeof sa, .bInheritHandle = TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        free(wcmd);
+        return false;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE,
+                             CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    free(wcmd);
+    CloseHandle(wr);
+    if (!ok) {
+        CloseHandle(rd);
+        return false;
+    }
+
+    size_t used = 0;
+    char tmp[1024];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(rd, tmp, sizeof tmp, &got, NULL) || got == 0) break;
+        if (out && out_cap > 1 && used < out_cap - 1) {
+            size_t copy = got;
+            if (used + copy > out_cap - 1) copy = (out_cap - 1) - used;
+            memcpy(out + used, tmp, copy);
+            used += copy;
+            out[used] = '\0';
+        }
+    }
+
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    if (exit_code_out) *exit_code_out = code;
+
+    CloseHandle(rd);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+/* ---------------- Registry & Power Evaluation / Mutation ---------------- */
+
+static HKEY hive_to_hkey(tweak_reg_hive hive) {
+    return hive == TWEAK_HIVE_HKLM ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+}
+
+static bool eval_service_start_op(const tweak_op *op) {
+    char subkey[256];
+    snprintf(subkey, sizeof subkey, "SYSTEM\\CurrentControlSet\\Services\\%s", op->subkey);
+    wchar_t *wsub = utf8_to_wide_alloc(subkey);
+    if (!wsub) return false;
+
+    HKEY h = NULL;
+    LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, wsub, 0, KEY_READ | KEY_WOW64_64KEY, &h);
+    free(wsub);
+    if (r == ERROR_FILE_NOT_FOUND) {
+        /* If the service is not installed on this Windows build, a disable rule is already satisfied. */
+        return op->apply_dword >= 3;
+    }
+    if (r != ERROR_SUCCESS) return false;
+
+    DWORD v = 0, type = 0, sz = sizeof v;
+    bool matched = false;
+    if (RegQueryValueExW(h, L"Start", NULL, &type, (LPBYTE)&v, &sz) == ERROR_SUCCESS &&
+        type == REG_DWORD) {
+        if (v == op->apply_dword || (op->apply_dword >= 3 && v >= op->apply_dword)) {
+            matched = true;
+        }
+    }
+    RegCloseKey(h);
+    return matched;
+}
+
+static tweak_state eval_telemetry_tasks_live(void) {
+    const char *cmd =
+        "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+        "$tasks = @("
+        "@('\\Microsoft\\Windows\\Application Experience\\','Microsoft Compatibility Appraiser'),"
+        "@('\\Microsoft\\Windows\\Application Experience\\','Microsoft Compatibility Appraiser Exp'),"
+        "@('\\Microsoft\\Windows\\Application Experience\\','ProgramDataUpdater'),"
+        "@('\\Microsoft\\Windows\\Application Experience\\','StartupAppTask'),"
+        "@('\\Microsoft\\Windows\\Customer Experience Improvement Program\\','Consolidator'),"
+        "@('\\Microsoft\\Windows\\Customer Experience Improvement Program\\','UsbCeip'),"
+        "@('\\Microsoft\\Windows\\DiskDiagnostic\\','Microsoft-Windows-DiskDiagnosticDataCollector'),"
+        "@('\\Microsoft\\Windows\\Autochk\\','Proxy'));"
+        "$found=0;$dis=0;"
+        "foreach($t in $tasks){$o=Get-ScheduledTask -TaskPath $t[0] -TaskName $t[1] -ErrorAction SilentlyContinue;"
+        "if($o){$found++; if($o.State -eq 'Disabled'){$dis++}}}"
+        "Write-Output ('{0}/{1}' -f $dis,$found)\"";
+    char out[256] = { 0 };
+    if (!run_hidden_capture(cmd, out, sizeof out, NULL)) return TWEAK_STATE_UNKNOWN;
+    unsigned dis = 0, found = 0;
+    if (sscanf(out, "%u/%u", &dis, &found) == 2 && found > 0) {
+        return tweak_eval_state(dis, found);
+    }
+    return TWEAK_STATE_UNKNOWN;
+}
+
+static bool apply_telemetry_tasks_op(tweak_service *s, bool disable_tasks, char *err_out, size_t err_cap) {
+    const char *verb = disable_tasks ? "Disable-ScheduledTask" : "Enable-ScheduledTask";
+    char cmd[1800];
+    snprintf(cmd, sizeof cmd,
+             "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+             "$tasks = @("
+             "@('\\Microsoft\\Windows\\Application Experience\\','Microsoft Compatibility Appraiser'),"
+             "@('\\Microsoft\\Windows\\Application Experience\\','Microsoft Compatibility Appraiser Exp'),"
+             "@('\\Microsoft\\Windows\\Application Experience\\','ProgramDataUpdater'),"
+             "@('\\Microsoft\\Windows\\Application Experience\\','StartupAppTask'),"
+             "@('\\Microsoft\\Windows\\Customer Experience Improvement Program\\','Consolidator'),"
+             "@('\\Microsoft\\Windows\\Customer Experience Improvement Program\\','UsbCeip'),"
+             "@('\\Microsoft\\Windows\\DiskDiagnostic\\','Microsoft-Windows-DiskDiagnosticDataCollector'),"
+             "@('\\Microsoft\\Windows\\Autochk\\','Proxy'));"
+             "foreach($t in $tasks){"
+             "$o=Get-ScheduledTask -TaskPath $t[0] -TaskName $t[1] -ErrorAction SilentlyContinue;"
+             "if($o){%s -TaskPath $t[0] -TaskName $t[1] -ErrorAction SilentlyContinue | Out-Null;"
+             "Write-Output ('Updated: ' + $t[0] + $t[1])}}\"",
+             verb);
+    char out[2048] = { 0 };
+    DWORD code = 0;
+    bool ok = run_hidden_capture(cmd, out, sizeof out, &code);
+    if (out[0]) output_printf(s, "%s", out);
+    if (!ok) {
+        snprintf(err_out, err_cap, "Scheduled task update exited with code %lu.", (unsigned long)code);
+    }
+    return ok;
+}
+
+static bool apply_service_start_op(tweak_service *s, const tweak_op *op, bool apply,
+                                   char *err_out, size_t err_cap) {
+    char subkey[256];
+    snprintf(subkey, sizeof subkey, "SYSTEM\\CurrentControlSet\\Services\\%s", op->subkey);
+    wchar_t *wsub = utf8_to_wide_alloc(subkey);
+    wchar_t *wsvc = utf8_to_wide_alloc(op->subkey);
+    if (!wsub || !wsvc) {
+        free(wsub);
+        free(wsvc);
+        return false;
+    }
+
+    /* Never invent a stub SCM service key if the service isn't installed on this Windows build. */
+    HKEY hchk = NULL;
+    LONG chk = RegOpenKeyExW(HKEY_LOCAL_MACHINE, wsub, 0, KEY_READ | KEY_WOW64_64KEY, &hchk);
+    if (chk == ERROR_FILE_NOT_FOUND) {
+        free(wsub);
+        free(wsvc);
+        output_printf(s, "  \x1b[2m[INFO] Service \"%s\" is not installed on this PC — skipped.\x1b[0m\n",
+                      op->subkey);
+        return true;
+    }
+    if (chk == ERROR_SUCCESS) RegCloseKey(hchk);
+
+    DWORD target_start = apply ? (DWORD)op->apply_dword : (DWORD)op->revert_dword;
+    bool config_ok = false;
+
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (scm) {
+        DWORD access = SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS |
+                       (target_start >= 3 ? SERVICE_STOP : SERVICE_START);
+        SC_HANDLE svc = OpenServiceW(scm, wsvc, access);
+        if (!svc) svc = OpenServiceW(scm, wsvc, SERVICE_CHANGE_CONFIG);
+        if (svc) {
+            if (ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, target_start, SERVICE_NO_CHANGE,
+                                     NULL, NULL, NULL, NULL, NULL, NULL, NULL)) {
+                config_ok = true;
+            }
+            if (apply && target_start >= 3) {
+                SERVICE_STATUS ss;
+                memset(&ss, 0, sizeof ss);
+                (void)ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+            } else if (!apply && target_start == 2) {
+                (void)StartServiceW(svc, 0, NULL);
+            }
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+    }
+
+    if (!config_ok) {
+        HKEY h = NULL;
+        LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, wsub, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &h);
+        if (r == ERROR_SUCCESS) {
+            r = RegSetValueExW(h, L"Start", 0, REG_DWORD, (const BYTE *)&target_start, sizeof target_start);
+            RegCloseKey(h);
+            config_ok = (r == ERROR_SUCCESS);
+        }
+        if (!config_ok) {
+            snprintf(err_out, err_cap, "Could not update service \"%s\" start type (error %ld).",
+                     op->subkey, r);
+        }
+    }
+
+    free(wsub);
+    free(wsvc);
+    return config_ok;
+}
+
+static bool eval_single_op(const tweak_op *op) {
+    if (!op) return false;
+
+    if (op->kind == TWEAK_OP_SERVICE_START) {
+        return eval_service_start_op(op);
+    }
+
+    if (op->kind == TWEAK_OP_POWER_HIGH_PERF) {
+        char out[512] = { 0 };
+        if (!run_hidden_capture("powercfg.exe /getactivescheme", out, sizeof out, NULL)) return false;
+        return tweak_str_contains_ci(out, "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
+    }
+
+    HKEY root = hive_to_hkey(op->hive);
+    wchar_t *wsub = utf8_to_wide_alloc(op->subkey);
+    if (!wsub) return false;
+
+    HKEY h = NULL;
+    LONG r = RegOpenKeyExW(root, wsub, 0, KEY_READ | KEY_WOW64_64KEY, &h);
+    free(wsub);
+    if (r != ERROR_SUCCESS) return false;
+
+    bool matched = false;
+    if (op->kind == TWEAK_OP_REG_KEY_DEFAULT_EMPTY) {
+        wchar_t val[64] = { 0 };
+        DWORD type = 0;
+        DWORD sz = sizeof val;
+        if (RegQueryValueExW(h, L"", NULL, &type, (LPBYTE)val, &sz) == ERROR_SUCCESS &&
+            type == REG_SZ && val[0] == L'\0') {
+            matched = true;
+        }
+    } else if (op->kind == TWEAK_OP_FSUTIL_LAST_ACCESS) {
+        wchar_t *wval = utf8_to_wide_alloc(op->value_name);
+        if (wval) {
+            DWORD v = 0, type = 0, sz = sizeof v;
+            if (RegQueryValueExW(h, wval, NULL, &type, (LPBYTE)&v, &sz) == ERROR_SUCCESS &&
+                type == REG_DWORD && (v & 1u) != 0) {
+                matched = true;
+            }
+            free(wval);
+        }
+    } else if (op->kind == TWEAK_OP_REG_DWORD || op->kind == TWEAK_OP_HIBERNATE_OFF) {
+        wchar_t *wval = utf8_to_wide_alloc(op->value_name);
+        if (wval) {
+            DWORD v = 0, type = 0, sz = sizeof v;
+            if (RegQueryValueExW(h, wval, NULL, &type, (LPBYTE)&v, &sz) == ERROR_SUCCESS &&
+                type == REG_DWORD && v == op->apply_dword) {
+                matched = true;
+            }
+            free(wval);
+        }
+    } else if (op->kind == TWEAK_OP_REG_SZ) {
+        wchar_t *wval = utf8_to_wide_alloc(op->value_name);
+        if (wval) {
+            wchar_t wbuf[256] = { 0 };
+            DWORD type = 0, sz = sizeof wbuf - sizeof(wchar_t);
+            if (RegQueryValueExW(h, wval, NULL, &type, (LPBYTE)wbuf, &sz) == ERROR_SUCCESS &&
+                (type == REG_SZ || type == REG_EXPAND_SZ)) {
+                char utf8[256] = { 0 };
+                wide_to_utf8(wbuf, utf8, sizeof utf8);
+                if (tweak_str_eq_ci(utf8, op->apply_sz ? op->apply_sz : "")) {
+                    matched = true;
+                }
+            }
+            free(wval);
+        }
+    }
+
+    RegCloseKey(h);
+    return matched;
+}
+
+static tweak_state evaluate_tweak_live(const tweak_def *def) {
+    if (!def || def->op_count == 0) return TWEAK_STATE_UNKNOWN;
+    if (def->op_count == 1 && def->ops[0].kind == TWEAK_OP_TELEMETRY_TASKS) {
+        return eval_telemetry_tasks_live();
+    }
+    size_t matched = 0;
+    for (size_t i = 0; i < def->op_count; ++i) {
+        if (eval_single_op(&def->ops[i])) matched++;
+    }
+    return tweak_eval_state(matched, def->op_count);
+}
+
+static bool apply_single_op(tweak_service *s, const tweak_op *op, bool apply, char *err_out, size_t err_cap) {
+    char desc[320];
+    tweak_format_op_summary(op, apply, desc, sizeof desc);
+    output_printf(s, "  %s %s\n", apply ? "[APPLY]" : "[REVERT]", desc);
+
+    if (op->kind == TWEAK_OP_SERVICE_START) {
+        return apply_service_start_op(s, op, apply, err_out, err_cap);
+    }
+
+    if (op->kind == TWEAK_OP_TELEMETRY_TASKS) {
+        return apply_telemetry_tasks_op(s, apply, err_out, err_cap);
+    }
+
+    if (op->kind == TWEAK_OP_FSUTIL_LAST_ACCESS) {
+        const char *cmd = apply ? "fsutil.exe behavior set disablelastaccess 1"
+                                : "fsutil.exe behavior set disablelastaccess 2";
+        char out[256] = { 0 };
+        DWORD code = 0;
+        bool ok = run_hidden_capture(cmd, out, sizeof out, &code);
+        if (!ok) snprintf(err_out, err_cap, "fsutil exited with code %lu.", (unsigned long)code);
+        return ok;
+    }
+
+    if (op->kind == TWEAK_OP_POWER_HIGH_PERF) {
+        const char *cmd = apply
+            ? "powercfg.exe /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+            : "powercfg.exe /setactive 381b4222-f694-41f0-9685-ff5bb260df2e";
+        char out[256] = { 0 };
+        DWORD code = 0;
+        bool ok = run_hidden_capture(cmd, out, sizeof out, &code);
+        if (!ok && apply) {
+            /* Some Modern Standby laptops hide High Performance; try duplicating scheme first */
+            run_hidden_capture("powercfg.exe -duplicatescheme 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+                               out, sizeof out, NULL);
+            ok = run_hidden_capture(cmd, out, sizeof out, &code);
+        }
+        if (!ok) {
+            snprintf(err_out, err_cap, "powercfg exited with code %lu (scheme may be unavailable on Modern Standby).",
+                     (unsigned long)code);
+        }
+        return ok;
+    }
+
+    if (op->kind == TWEAK_OP_HIBERNATE_OFF) {
+        const char *cmd = apply ? "powercfg.exe /hibernate off" : "powercfg.exe /hibernate on";
+        char out[256] = { 0 };
+        DWORD code = 0;
+        bool ok = run_hidden_capture(cmd, out, sizeof out, &code);
+        if (!ok) snprintf(err_out, err_cap, "powercfg /hibernate exited with code %lu.", (unsigned long)code);
+        return ok;
+    }
+
+    HKEY root = hive_to_hkey(op->hive);
+
+    if (op->kind == TWEAK_OP_REG_KEY_DEFAULT_EMPTY) {
+        if (apply) {
+            wchar_t *wsub = utf8_to_wide_alloc(op->subkey);
+            if (!wsub) return false;
+            HKEY h = NULL;
+            LONG r = RegCreateKeyExW(root, wsub, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &h, NULL);
+            free(wsub);
+            if (r != ERROR_SUCCESS) {
+                snprintf(err_out, err_cap, "RegCreateKeyExW failed (%ld).", r);
+                return false;
+            }
+            const wchar_t empty[1] = { L'\0' };
+            r = RegSetValueExW(h, L"", 0, REG_SZ, (const BYTE *)empty, sizeof empty);
+            RegCloseKey(h);
+            if (r != ERROR_SUCCESS) {
+                snprintf(err_out, err_cap, "RegSetValueExW failed (%ld).", r);
+                return false;
+            }
+            return true;
+        } else {
+            /* Delete parent CLSID key cleanly: trim trailing \InprocServer32 */
+            char parent[256];
+            snprintf(parent, sizeof parent, "%s", op->subkey);
+            char *last = strrchr(parent, '\\');
+            if (last) *last = '\0';
+            wchar_t *wparent = utf8_to_wide_alloc(parent);
+            if (!wparent) return false;
+            LONG r = RegDeleteTreeW(root, wparent);
+            free(wparent);
+            if (r != ERROR_SUCCESS && r != ERROR_FILE_NOT_FOUND) {
+                snprintf(err_out, err_cap, "RegDeleteTreeW failed (%ld).", r);
+                return false;
+            }
+            return true;
+        }
+    }
+
+    wchar_t *wsub = utf8_to_wide_alloc(op->subkey);
+    wchar_t *wval = utf8_to_wide_alloc(op->value_name);
+    if (!wsub || !wval) {
+        free(wsub);
+        free(wval);
+        return false;
+    }
+
+    if (!apply && !op->has_revert_value) {
+        HKEY h = NULL;
+        LONG r = RegOpenKeyExW(root, wsub, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &h);
+        if (r == ERROR_SUCCESS) {
+            r = RegDeleteValueW(h, wval);
+            RegCloseKey(h);
+            if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;
+        } else if (r == ERROR_FILE_NOT_FOUND) {
+            r = ERROR_SUCCESS;
+        }
+        free(wsub);
+        free(wval);
+        if (r != ERROR_SUCCESS) {
+            snprintf(err_out, err_cap, "RegDeleteValueW failed (%ld).", r);
+            return false;
+        }
+        return true;
+    }
+
+    HKEY h = NULL;
+    LONG r = RegCreateKeyExW(root, wsub, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &h, NULL);
+    free(wsub);
+    if (r != ERROR_SUCCESS) {
+        free(wval);
+        snprintf(err_out, err_cap, "RegCreateKeyExW failed (%ld).", r);
+        return false;
+    }
+
+    if (op->kind == TWEAK_OP_REG_DWORD) {
+        DWORD v = apply ? (DWORD)op->apply_dword : (DWORD)op->revert_dword;
+        r = RegSetValueExW(h, wval, 0, REG_DWORD, (const BYTE *)&v, sizeof v);
+    } else {
+        const char *str = apply ? (op->apply_sz ? op->apply_sz : "")
+                                : (op->revert_sz ? op->revert_sz : "");
+        wchar_t *wstr = utf8_to_wide_alloc(str);
+        if (!wstr) {
+            RegCloseKey(h);
+            free(wval);
+            return false;
+        }
+        r = RegSetValueExW(h, wval, 0, REG_SZ, (const BYTE *)wstr,
+                           (DWORD)((wcslen(wstr) + 1) * sizeof(wchar_t)));
+        free(wstr);
+    }
+    RegCloseKey(h);
+    free(wval);
+    if (r != ERROR_SUCCESS) {
+        snprintf(err_out, err_cap, "RegSetValueExW failed (%ld).", r);
+        return false;
+    }
+    return true;
+}
+
+/* ---------------- Automatic Pre-Change Backup Snapshot ---------------- */
+
+static bool backup_file_exists(const char *path) {
+    if (!path || !path[0]) return false;
+    wchar_t *wpath = utf8_to_wide_alloc(path);
+    if (!wpath) return false;
+    DWORD attr = GetFileAttributesW(wpath);
+    free(wpath);
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static void record_prechange_backup(tweak_service *s, const bool *change_mask, size_t count) {
+    if (!s->backup_path[0]) return;
+
+    /* Preserve original pre-WinKit states: load existing backup if present, only insert new keys. */
+    bool orig[TWEAK_MAX_ITEMS] = { 0 };
+    bool have[TWEAK_MAX_ITEMS] = { 0 };
+
+    char *existing = tweak_read_utf8_file(s->backup_path);
+    if (existing) {
+        yyjson_doc *doc = yyjson_read(existing, strlen(existing), 0);
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *tw = yyjson_is_obj(root) ? yyjson_obj_get(root, "tweaks") : NULL;
+            if (yyjson_is_obj(tw)) {
+                size_t idx = 0, max = 0;
+                yyjson_val *k = NULL, *v = NULL;
+                yyjson_obj_foreach(tw, idx, max, k, v) {
+                    if (!yyjson_is_str(k) || !yyjson_is_bool(v)) continue;
+                    int ti = tweak_catalog_find(yyjson_get_str(k));
+                    if (ti >= 0 && (size_t)ti < TWEAK_MAX_ITEMS) {
+                        orig[ti] = yyjson_get_bool(v);
+                        have[ti] = true;
+                    }
+                }
+            }
+            yyjson_doc_free(doc);
+        }
+        free(existing);
+    }
+
+    bool updated = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!change_mask[i] || have[i]) continue;
+        const tweak_def *def = tweak_catalog_get(i);
+        if (!def) continue;
+        tweak_state cur = evaluate_tweak_live(def);
+        orig[i] = (cur == TWEAK_STATE_APPLIED);
+        have[i] = true;
+        updated = true;
+    }
+
+    if (!updated) return;
+
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc) return;
+    yyjson_mut_val *root = yyjson_mut_obj(mdoc);
+    yyjson_mut_doc_set_root(mdoc, root);
+    yyjson_mut_obj_add_int(mdoc, root, "schema_version", 1);
+    yyjson_mut_val *tw = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_val(mdoc, root, "tweaks", tw);
+
+    for (size_t i = 0; i < count; ++i) {
+        if (!have[i]) continue;
+        const tweak_def *def = tweak_catalog_get(i);
+        if (def) yyjson_mut_obj_add_bool(mdoc, tw, def->id, orig[i]);
+    }
+
+    char *json = yyjson_mut_write(mdoc, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL);
+    yyjson_mut_doc_free(mdoc);
+    if (json) {
+        if (tweak_write_utf8_file(s->backup_path, json)) {
+            lock_svc(s);
+            s->has_backup = true;
+            unlock_svc(s);
+            output_printf(s, "\x1b[2mSaved pre-change snapshot to %s\x1b[0m\n", s->backup_path);
+        }
+        free(json);
+    }
+}
+
+/* ---------------- Worker Thread ---------------- */
+
+static void run_scan(tweak_service *s) {
+    size_t n = tweak_catalog_count();
+    if (n > TWEAK_MAX_ITEMS) n = TWEAK_MAX_ITEMS;
+
+    tweak_state next[TWEAK_MAX_ITEMS];
+    for (size_t i = 0; i < n; ++i) {
+        next[i] = evaluate_tweak_live(tweak_catalog_get(i));
+    }
+
+    bool has_bak = backup_file_exists(s->backup_path);
+
+    lock_svc(s);
+    memcpy(s->states, next, n * sizeof(tweak_state));
+    s->total_count = n;
+    s->scan_loaded = true;
+    s->has_backup = has_bak;
+    s->generation++;
+    unlock_svc(s);
+}
+
+static void run_apply_batch(tweak_service *s, const bool *mask, const bool *desired,
+                            bool create_rp, bool is_restore_backup, bool is_reinforce) {
+    size_t n = tweak_catalog_count();
+    if (n > TWEAK_MAX_ITEMS) n = TWEAK_MAX_ITEMS;
+    bool is_admin = s->is_admin;
+
+    output_printf(s, "\x1b[36m==> %s system tweaks…\x1b[0m\n",
+                  is_restore_backup ? "Restoring original backup of"
+                                    : (is_reinforce ? "Reinforcing active" : "Applying staged"));
+
+    if (!is_restore_backup && !is_reinforce) {
+        record_prechange_backup(s, mask, n);
+    }
+
+    if (create_rp && is_admin) {
+        output_printf(s, "Creating Windows System Restore Point (WinKit System Tweaks)…\n");
+        char out[512] = { 0 };
+        DWORD code = 0;
+        if (run_hidden_capture(
+                "powershell.exe -NoProfile -NonInteractive -Command "
+                "\"Checkpoint-Computer -Description 'WinKit System Tweaks' -RestorePointType MODIFY_SETTINGS\"",
+                out, sizeof out, &code)) {
+            output_printf(s, "\x1b[32mSystem Restore Point created.\x1b[0m\n");
+        } else {
+            output_printf(s, "\x1b[33mWarning: could not create restore point (may be disabled or created within 24h).\x1b[0m\n");
+        }
+    }
+
+    size_t applied_ok = 0;
+    size_t reverted_ok = 0;
+    size_t failed = 0;
+    bool explorer_needed = false;
+    bool reboot_needed = false;
+
+    for (size_t i = 0; i < n; ++i) {
+        if (!mask[i]) continue;
+        const tweak_def *def = tweak_catalog_get(i);
+        if (!def) continue;
+
+        bool want = desired[i];
+        if (def->needs_admin && !is_admin) {
+            output_printf(s, "\x1b[33m[SKIP] %s — Administrator privileges required.\x1b[0m\n", def->name);
+            failed++;
+            continue;
+        }
+
+        output_printf(s, "%s: %s\n", want ? "Applying" : "Reverting", def->name);
+        bool ok = true;
+        char err[200] = { 0 };
+        for (size_t k = 0; k < def->op_count; ++k) {
+            if (!apply_single_op(s, &def->ops[k], want, err, sizeof err)) {
+                ok = false;
+                output_printf(s, "\x1b[31m  Error: %s\x1b[0m\n", err[0] ? err : "Registry update failed");
+            }
+        }
+
+        if (ok) {
+            if (want) applied_ok++;
+            else reverted_ok++;
+            if (def->needs_explorer_restart) explorer_needed = true;
+            if (def->needs_reboot) reboot_needed = true;
+        } else {
+            failed++;
+        }
+    }
+
+    /* Notify Windows Shell / Explorer of setting changes */
+    if (applied_ok + reverted_ok > 0) {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                            (LPARAM)L"TraySettings", SMTO_ABORTIFHUNG, 500, &res);
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                            (LPARAM)L"Policy", SMTO_ABORTIFHUNG, 500, &res);
+    }
+
+    /* Rescan live states to confirm exact on-disk values */
+    run_scan(s);
+
+    tweak_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.is_restore_backup = is_restore_backup;
+    ev.is_reinforce = is_reinforce;
+    ev.had_errors = failed > 0;
+    ev.applied_ok = applied_ok;
+    ev.reverted_ok = reverted_ok;
+    ev.failed_count = failed;
+    ev.explorer_restart_needed = explorer_needed;
+    ev.reboot_needed = reboot_needed;
+
+    if (is_restore_backup) {
+        snprintf(ev.summary, sizeof ev.summary,
+                 "Restored %zu tweak%s from backup%s.",
+                 applied_ok + reverted_ok, (applied_ok + reverted_ok) == 1 ? "" : "s",
+                 failed > 0 ? " (some skipped/failed)" : "");
+    } else if (is_reinforce) {
+        snprintf(ev.summary, sizeof ev.summary,
+                 "Reinforced %zu active tweak%s%s.",
+                 applied_ok, applied_ok == 1 ? "" : "s",
+                 failed > 0 ? " (some require Admin or failed)" : "");
+    } else if (failed == 0) {
+        snprintf(ev.summary, sizeof ev.summary,
+                 "Updated %zu tweak%s (%zu applied, %zu reverted).",
+                 applied_ok + reverted_ok, (applied_ok + reverted_ok) == 1 ? "" : "s",
+                 applied_ok, reverted_ok);
+    } else {
+        snprintf(ev.summary, sizeof ev.summary,
+                 "Updated %zu tweak%s; %zu failed/skipped (see output log).",
+                 applied_ok + reverted_ok, (applied_ok + reverted_ok) == 1 ? "" : "s",
+                 failed);
+    }
+
+    output_printf(s, "\x1b[32m==> %s\x1b[0m\n\n", ev.summary);
+    app_log_info("Tweak: %s", ev.summary);
+
+    lock_svc(s);
+    if (explorer_needed) s->explorer_restart_recommended = true;
+    if (reboot_needed) s->reboot_recommended = true;
+    event_push_locked(s, &ev);
+    s->generation++;
+    unlock_svc(s);
+}
+
+static DWORD WINAPI tweak_worker_thread(LPVOID param) {
+    tweak_service *s = param;
+    for (;;) {
+        WaitForSingleObject(s->ev_work, INFINITE);
+
+        for (;;) {
+            lock_svc(s);
+            if (s->shutdown) {
+                unlock_svc(s);
+                return 0;
+            }
+            if (s->restore_backup_requested) {
+                s->restore_backup_requested = false;
+                s->apply_busy = true;
+                unlock_svc(s);
+
+                char *json = tweak_read_utf8_file(s->backup_path);
+                if (json) {
+                    bool mask[TWEAK_MAX_ITEMS] = { 0 };
+                    bool desired[TWEAK_MAX_ITEMS] = { 0 };
+                    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+                    if (doc) {
+                        yyjson_val *root = yyjson_doc_get_root(doc);
+                        yyjson_val *tw = yyjson_is_obj(root) ? yyjson_obj_get(root, "tweaks") : NULL;
+                        if (yyjson_is_obj(tw)) {
+                            size_t idx = 0, max = 0;
+                            yyjson_val *k = NULL, *v = NULL;
+                            yyjson_obj_foreach(tw, idx, max, k, v) {
+                                if (!yyjson_is_str(k) || !yyjson_is_bool(v)) continue;
+                                int ti = tweak_catalog_find(yyjson_get_str(k));
+                                if (ti >= 0 && (size_t)ti < TWEAK_MAX_ITEMS) {
+                                    mask[ti] = true;
+                                    desired[ti] = yyjson_get_bool(v);
+                                }
+                            }
+                        }
+                        yyjson_doc_free(doc);
+                    }
+                    free(json);
+                    run_apply_batch(s, mask, desired, false, true, false);
+                }
+
+                lock_svc(s);
+                s->apply_busy = false;
+                unlock_svc(s);
+                continue;
+            }
+
+            if (s->reinforce_requested) {
+                s->reinforce_requested = false;
+                s->apply_busy = true;
+                bool mask[TWEAK_MAX_ITEMS] = { 0 };
+                bool desired[TWEAK_MAX_ITEMS] = { 0 };
+                size_t any = 0;
+                for (size_t i = 0; i < s->total_count; ++i) {
+                    const tweak_def *def = tweak_catalog_get(i);
+                    if (!def) continue;
+                    if (s->states[i] == TWEAK_STATE_APPLIED || s->states[i] == TWEAK_STATE_PARTIAL) {
+                        if (!def->needs_admin || s->is_admin) {
+                            mask[i] = true;
+                            desired[i] = true;
+                            any++;
+                        }
+                    }
+                }
+                unlock_svc(s);
+
+                if (any > 0) {
+                    run_apply_batch(s, mask, desired, false, false, true);
+                } else {
+                    tweak_event ev;
+                    memset(&ev, 0, sizeof ev);
+                    ev.is_reinforce = true;
+                    snprintf(ev.summary, sizeof ev.summary, "No active tweaks available to reinforce.");
+                    lock_svc(s);
+                    event_push_locked(s, &ev);
+                    unlock_svc(s);
+                }
+
+                lock_svc(s);
+                s->apply_busy = false;
+                unlock_svc(s);
+                continue;
+            }
+
+            if (s->apply_requested) {
+                bool mask[TWEAK_MAX_ITEMS];
+                bool desired[TWEAK_MAX_ITEMS];
+                memcpy(mask, s->apply_mask, sizeof mask);
+                memcpy(desired, s->apply_desired, sizeof desired);
+                bool rp = s->apply_create_rp;
+                s->apply_requested = false;
+                s->apply_busy = true;
+                unlock_svc(s);
+
+                run_apply_batch(s, mask, desired, rp, false, false);
+
+                lock_svc(s);
+                s->apply_busy = false;
+                unlock_svc(s);
+                continue;
+            }
+
+            if (s->scan_requested) {
+                s->scan_requested = false;
+                s->scan_busy = true;
+                unlock_svc(s);
+
+                run_scan(s);
+
+                lock_svc(s);
+                s->scan_busy = false;
+                unlock_svc(s);
+                continue;
+            }
+
+            unlock_svc(s);
+            break;
+        }
+    }
+}
+
+/* ---------------- Public API ---------------- */
+
+tweak_service *tweak_service_create(const char *backup_dir) {
+    tweak_service *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+
+    InitializeCriticalSection(&s->mu);
+    s->is_admin = app_is_process_elevated();
+    s->total_count = tweak_catalog_count();
+    if (s->total_count > TWEAK_MAX_ITEMS) s->total_count = TWEAK_MAX_ITEMS;
+
+    if (backup_dir && backup_dir[0]) {
+        size_t dlen = strlen(backup_dir);
+        const char *sep = (dlen > 0 && (backup_dir[dlen - 1] == '\\' || backup_dir[dlen - 1] == '/')) ? "" : "\\";
+        snprintf(s->backup_path, sizeof s->backup_path, "%s%stweak-backup.json", backup_dir, sep);
+        s->has_backup = backup_file_exists(s->backup_path);
+    }
+
+    s->ev_work = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!s->ev_work) {
+        DeleteCriticalSection(&s->mu);
+        free(s);
+        return NULL;
+    }
+
+    s->th_worker = CreateThread(NULL, 0, tweak_worker_thread, s, 0, NULL);
+    if (!s->th_worker) {
+        CloseHandle(s->ev_work);
+        DeleteCriticalSection(&s->mu);
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+
+void tweak_service_destroy(tweak_service *svc) {
+    if (!svc) return;
+    lock_svc(svc);
+    svc->shutdown = true;
+    unlock_svc(svc);
+    SetEvent(svc->ev_work);
+    if (svc->th_worker) {
+        WaitForSingleObject(svc->th_worker, 5000);
+        CloseHandle(svc->th_worker);
+    }
+    if (svc->ev_work) CloseHandle(svc->ev_work);
+    DeleteCriticalSection(&svc->mu);
+    free(svc);
+}
+
+void tweak_service_request_scan(tweak_service *svc) {
+    if (!svc) return;
+    lock_svc(svc);
+    svc->scan_requested = true;
+    unlock_svc(svc);
+    SetEvent(svc->ev_work);
+}
+
+bool tweak_service_request_apply(tweak_service *svc,
+                                 const bool *change_mask,
+                                 const bool *desired_values,
+                                 size_t count,
+                                 bool create_restore_point) {
+    if (!svc || !change_mask || !desired_values || count == 0) return false;
+    lock_svc(svc);
+    if (svc->apply_busy || svc->apply_requested) {
+        unlock_svc(svc);
+        return false;
+    }
+    memset(svc->apply_mask, 0, sizeof svc->apply_mask);
+    memset(svc->apply_desired, 0, sizeof svc->apply_desired);
+    size_t n = count < svc->total_count ? count : svc->total_count;
+    size_t any = 0;
+    for (size_t i = 0; i < n; ++i) {
+        svc->apply_mask[i] = change_mask[i];
+        svc->apply_desired[i] = desired_values[i];
+        if (change_mask[i]) any++;
+    }
+    if (any == 0) {
+        unlock_svc(svc);
+        return false;
+    }
+    svc->apply_create_rp = create_restore_point;
+    svc->apply_requested = true;
+    unlock_svc(svc);
+    SetEvent(svc->ev_work);
+    return true;
+}
+
+bool tweak_service_request_restore_backup(tweak_service *svc) {
+    if (!svc) return false;
+    lock_svc(svc);
+    if (!svc->has_backup || svc->apply_busy || svc->restore_backup_requested || svc->reinforce_requested) {
+        unlock_svc(svc);
+        return false;
+    }
+    svc->restore_backup_requested = true;
+    unlock_svc(svc);
+    SetEvent(svc->ev_work);
+    return true;
+}
+
+bool tweak_service_request_reinforce(tweak_service *svc) {
+    if (!svc) return false;
+    lock_svc(svc);
+    if (svc->apply_busy || svc->apply_requested || svc->restore_backup_requested || svc->reinforce_requested) {
+        unlock_svc(svc);
+        return false;
+    }
+    svc->reinforce_requested = true;
+    unlock_svc(svc);
+    SetEvent(svc->ev_work);
+    return true;
+}
+
+bool tweak_service_restart_explorer(tweak_service *svc) {
+    if (!svc) return false;
+    output_printf(svc, "\x1b[36m==> Restarting Windows Explorer…\x1b[0m\n");
+    DWORD code = 0;
+    run_hidden_capture("taskkill.exe /F /IM explorer.exe", NULL, 0, &code);
+    HINSTANCE res = ShellExecuteW(NULL, L"open", L"explorer.exe", NULL, NULL, SW_SHOWNORMAL);
+    bool ok = (INT_PTR)res > 32;
+    if (ok) {
+        lock_svc(svc);
+        svc->explorer_restart_recommended = false;
+        unlock_svc(svc);
+        output_printf(svc, "\x1b[32mExplorer restarted.\x1b[0m\n\n");
+    } else {
+        output_printf(svc, "\x1b[31mCould not relaunch explorer.exe.\x1b[0m\n\n");
+    }
+    return ok;
+}
+
+void tweak_service_get_status(tweak_service *svc, tweak_service_status *out) {
+    if (!svc || !out) return;
+    memset(out, 0, sizeof *out);
+    lock_svc(svc);
+    out->is_admin = svc->is_admin;
+    out->scan_busy = svc->scan_busy || svc->scan_requested;
+    out->scan_loaded = svc->scan_loaded;
+    out->apply_busy = svc->apply_busy || svc->apply_requested ||
+                      svc->restore_backup_requested || svc->reinforce_requested;
+    out->has_backup = svc->has_backup;
+    out->explorer_restart_recommended = svc->explorer_restart_recommended;
+    out->reboot_recommended = svc->reboot_recommended;
+    out->generation = svc->generation;
+    out->total_count = svc->total_count;
+    for (size_t i = 0; i < svc->total_count; ++i) {
+        if (svc->states[i] == TWEAK_STATE_APPLIED) out->applied_count++;
+        else if (svc->states[i] == TWEAK_STATE_PARTIAL) out->partial_count++;
+    }
+    out->has_pending_output = svc->output_len > 0;
+    unlock_svc(svc);
+}
+
+bool tweak_service_is_busy(tweak_service *svc) {
+    if (!svc) return false;
+    lock_svc(svc);
+    bool busy = svc->scan_busy || svc->scan_requested ||
+                svc->apply_busy || svc->apply_requested ||
+                svc->restore_backup_requested || svc->reinforce_requested ||
+                svc->output_len > 0 || svc->event_count > 0;
+    unlock_svc(svc);
+    return busy;
+}
+
+size_t tweak_service_copy_states(tweak_service *svc, tweak_state *out, size_t cap) {
+    if (!svc || !out || cap == 0) return 0;
+    lock_svc(svc);
+    size_t n = svc->total_count < cap ? svc->total_count : cap;
+    memcpy(out, svc->states, n * sizeof(tweak_state));
+    unlock_svc(svc);
+    return n;
+}
+
+size_t tweak_service_drain_output(tweak_service *svc, char *out, size_t cap) {
+    if (!svc || !out || cap == 0) return 0;
+    lock_svc(svc);
+    size_t n = svc->output_len < cap ? svc->output_len : cap;
+    if (n > 0) {
+        size_t first = TWK_OUTPUT_RING_CAP - svc->output_head;
+        if (first > n) first = n;
+        memcpy(out, svc->output_buf + svc->output_head, first);
+        if (n > first) memcpy(out + first, svc->output_buf, n - first);
+        svc->output_head = (svc->output_head + n) % TWK_OUTPUT_RING_CAP;
+        svc->output_len -= n;
+    }
+    unlock_svc(svc);
+    return n;
+}
+
+bool tweak_service_pop_event(tweak_service *svc, tweak_event *out) {
+    if (!svc || !out) return false;
+    lock_svc(svc);
+    if (svc->event_count == 0) {
+        unlock_svc(svc);
+        return false;
+    }
+    *out = svc->events[svc->event_head];
+    svc->event_head = (svc->event_head + 1) % TWK_EVENT_CAP;
+    svc->event_count--;
+    unlock_svc(svc);
+    return true;
+}

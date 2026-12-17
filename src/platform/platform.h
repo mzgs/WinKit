@@ -15,6 +15,11 @@ int app_system_dark(void);
 /* Human-readable OS and architecture summary (e.g. "Windows (x64)"). */
 bool app_os_info(char *out, size_t capacity);
 
+/* Privilege helpers: check UAC elevation and relaunch elevated on a given page slug. */
+bool app_is_process_elevated(void);
+bool app_relaunch_as_admin(const char *page_slug, const char *settings_path,
+                           bool software_renderer, bool *user_cancelled_out);
+
 /* Native window helpers (backend is cui_app_backend(NULL)). */
 bool app_window_is_normal(void *native_window, const char *backend);
 bool app_window_get_pos(void *native_window, const char *backend, int *x, int *y);
