@@ -80,6 +80,13 @@ struct app_state {
     bool sidebar_collapsed;
     bool drawer_open;
     app_page_nav page_navs[APP_PAGE_COUNT];
+
+    /* Last synced General settings so Settings dialog updates propagate live
+     * without clobbering unrelated per-page session toggles. */
+    bool synced_silent_winget;
+    bool synced_auto_open_log;
+    bool synced_create_restore_point;
+    uint64_t synced_bulk_revision;
 };
 
 static bool page_name_eq_ci(const char *a, const char *b) {
@@ -294,8 +301,122 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
     }
 }
 
+static void sync_general_settings(app_state *app, bool force_all) {
+    if (!app) return;
+    const app_settings *st = app_chrome_settings(&app->chrome);
+    bool bulk = force_all || (app->chrome.settings_bulk_revision != app->synced_bulk_revision);
+
+    if (bulk || st->general.silent_winget != app->synced_silent_winget) {
+        app->apps.silent_mode = st->general.silent_winget;
+        app->synced_silent_winget = st->general.silent_winget;
+    }
+    if (bulk || st->general.auto_open_log != app->synced_auto_open_log) {
+        app->apps.auto_open_log = st->general.auto_open_log;
+        app->tweak.auto_open_log = st->general.auto_open_log;
+        app->cleaner.auto_open_log = st->general.auto_open_log;
+        app->drivers.auto_open_log = st->general.auto_open_log;
+        app->bloat.auto_open_log = st->general.auto_open_log;
+        app->synced_auto_open_log = st->general.auto_open_log;
+    }
+    if (bulk || st->general.create_restore_point != app->synced_create_restore_point) {
+        app->tweak.create_restore_point = st->general.create_restore_point;
+        app->drivers.create_restore_point = st->general.create_restore_point;
+        app->bloat.create_restore_point = st->general.create_restore_point;
+        app->synced_create_restore_point = st->general.create_restore_point;
+    }
+    app->synced_bulk_revision = app->chrome.settings_bulk_revision;
+}
+
+static void append_busy_line(char *summary, size_t cap, size_t *pos, const char *line) {
+    if (!summary || cap == 0 || !pos || !line || !line[0] || *pos + 1 >= cap) return;
+    int n = snprintf(summary + *pos, cap - *pos, "%s%s", *pos > 0 ? "\n" : "", line);
+    if (n > 0) {
+        size_t added = (size_t)n;
+        *pos = (*pos + added < cap) ? (*pos + added) : (cap - 1);
+    }
+}
+
+static bool check_active_jobs(char *summary, size_t summary_cap, void *user) {
+    app_state *app = user;
+    if (summary && summary_cap > 0) summary[0] = '\0';
+    if (!app) return false;
+
+    bool busy = false;
+    size_t pos = 0;
+
+    if (app->apps.service) {
+        winget_service_status st;
+        winget_service_get_status(app->apps.service, &st);
+        if (st.queue_running || st.queued_count > 0) {
+            busy = true;
+            size_t total = st.queued_count + (st.queue_running ? 1 : 0);
+            char line[96];
+            snprintf(line, sizeof line, "Apps (%zu WinGet %s in progress)",
+                     total, total == 1 ? "task" : "tasks");
+            append_busy_line(summary, summary_cap, &pos, line);
+        }
+    }
+
+    if (app->tweak.service) {
+        tweak_service_status st;
+        tweak_service_get_status(app->tweak.service, &st);
+        if (st.apply_busy) {
+            busy = true;
+            append_busy_line(summary, summary_cap, &pos, "Tweak (applying Windows changes)");
+        }
+    }
+
+    if (app->cleaner.service) {
+        cleaner_service_status st;
+        cleaner_service_get_status(app->cleaner.service, &st);
+        if (st.clean_busy && !st.clean_dry_run) {
+            busy = true;
+            append_busy_line(summary, summary_cap, &pos, "Cleaner (deleting cleanup targets)");
+        }
+    }
+
+    if (app->drivers.service) {
+        drivers_service_status st;
+        drivers_service_get_status(app->drivers.service, &st);
+        if (st.queue_running || st.queued_count > 0) {
+            busy = true;
+            size_t total = st.queued_count + (st.queue_running ? 1 : 0);
+            char line[96];
+            snprintf(line, sizeof line, "Drivers (%zu %s in progress)",
+                     total, total == 1 ? "task" : "tasks");
+            append_busy_line(summary, summary_cap, &pos, line);
+        }
+    }
+
+    if (app->bloat.service) {
+        bloat_service_status st;
+        bloat_service_get_status(app->bloat.service, &st);
+        if (st.queue_running || st.queued_count > 0) {
+            busy = true;
+            size_t total = st.queued_count + (st.queue_running ? 1 : 0);
+            char line[96];
+            snprintf(line, sizeof line, "Remove Bloat (%zu removal %s in progress)",
+                     total, total == 1 ? "task" : "tasks");
+            append_busy_line(summary, summary_cap, &pos, line);
+        }
+    }
+
+    if (app->sysinfo.service) {
+        sysinfo_service_status st;
+        sysinfo_service_get_status(app->sysinfo.service, &st);
+        if (st.pawnio_installing) {
+            busy = true;
+            append_busy_line(summary, summary_cap, &pos,
+                             "System Info (installing PawnIO sensor driver)");
+        }
+    }
+
+    return busy;
+}
+
 static void frame(cui_ctx *ui, void *user) {
     app_state *app = user;
+    sync_general_settings(app, false);
     bool narrow = is_narrow_viewport(ui);
     if (!narrow) app->drawer_open = false;
     app_chrome_set_action_checked(&app->chrome, "toggle_sidebar",
@@ -322,6 +443,7 @@ static void frame(cui_ctx *ui, void *user) {
     }
 
     app_chrome_end_frame(&app->chrome, ui);
+    sync_general_settings(app, false);
 }
 
 int main(int argc, char **argv) {
@@ -372,29 +494,18 @@ int main(int argc, char **argv) {
     app_settings_dir(settings_dir, sizeof settings_dir, app.chrome.cli.settings_path, true);
 
     apps_page_init(&app.apps, app.chrome.env_screenshot_mode);
-    app.apps.silent_mode = st->general.silent_winget;
-    app.apps.auto_open_log = st->general.auto_open_log;
-
     tweak_page_init(&app.tweak, app.chrome.env_screenshot_mode, settings_dir);
-    app.tweak.create_restore_point = st->general.create_restore_point;
-
     cleaner_page_init(&app.cleaner, app.chrome.env_screenshot_mode);
-    app.cleaner.auto_open_log = st->general.auto_open_log;
-
     drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);
-    app.drivers.create_restore_point = st->general.create_restore_point;
-    app.drivers.auto_open_log = st->general.auto_open_log;
-
     bloat_page_init(&app.bloat, app.chrome.env_screenshot_mode);
-    app.bloat.create_restore_point = st->general.create_restore_point;
-    app.bloat.auto_open_log = st->general.auto_open_log;
-
     sysinfo_page_init(&app.sysinfo, app.chrome.env_screenshot_mode);
+    sync_general_settings(&app, true);
 
     app_chrome_register_actions(&app.chrome, actions,
                                 sizeof actions / sizeof actions[0], &app);
     app_chrome_set_action_enabled(&app.chrome, "save", page_supports_save(app.active_page));
     app_chrome_set_palette_provider(&app.chrome, provide_palette_commands, &app);
+    app_chrome_set_quit_guard(&app.chrome, check_active_jobs, &app);
 
     cui_app_desc desc = app_chrome_app_desc(&app.chrome);
     int status = cui_app_run(&desc, frame, &app);

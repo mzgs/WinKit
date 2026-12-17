@@ -61,6 +61,7 @@ void chrome_reset_settings(app_chrome *chrome) {
     app_settings_reset_keybindings(&defaults);
     chrome->settings = defaults;
     chrome->settings_load_failed = false;
+    chrome->settings_bulk_revision++;
     chrome->command_palette_kb =
         app_settings_find_keybinding(&chrome->settings, APP_KEYBINDING_COMMAND_PALETTE);
 }
@@ -609,6 +610,7 @@ static void chrome_poll_updater(app_chrome *chrome, cui_ctx *ui) {
         save_if_dirty(chrome);
         if (app_updater_relaunch(snap.relaunch_path, chrome->cli.settings_path,
                                  chrome->cli.software_renderer)) {
+            chrome->quit_confirmed = true;
             cui_app_quit(NULL);
         } else {
             chrome->update_relaunch_failed = true;
@@ -650,16 +652,145 @@ static void draw_menu_group_actions(app_chrome *chrome, cui_ctx *ui, app_menu_gr
     }
 }
 
+void app_chrome_set_quit_guard(app_chrome *chrome, app_quit_guard_fn guard, void *user) {
+    if (!chrome) return;
+    chrome->quit_guard = guard;
+    chrome->quit_guard_user = user;
+}
+
+bool app_chrome_has_active_jobs(const app_chrome *chrome, char *summary, size_t summary_cap) {
+    if (summary && summary_cap > 0) summary[0] = '\0';
+    if (!chrome) return false;
+
+    bool busy = false;
+    char combined[512] = "";
+    size_t pos = 0;
+
+    if (chrome->updater) {
+        app_update_snapshot upd;
+        app_updater_snapshot(chrome->updater, &upd);
+        if (upd.state == APP_UPDATE_UPDATING) {
+            busy = true;
+            int n = snprintf(combined + pos, sizeof combined - pos,
+                             "WinKit Update (downloading and installing)");
+            if (n > 0 && (size_t)n < sizeof combined - pos) pos += (size_t)n;
+        }
+    }
+
+    if (chrome->quit_guard) {
+        char guard_buf[512] = "";
+        if (chrome->quit_guard(guard_buf, sizeof guard_buf, chrome->quit_guard_user)) {
+            busy = true;
+            const char *text = guard_buf[0] ? guard_buf : "Background task in progress";
+            int n = snprintf(combined + pos, sizeof combined - pos,
+                             "%s%s", pos > 0 ? "\n" : "", text);
+            if (n > 0 && (size_t)n < sizeof combined - pos) pos += (size_t)n;
+        }
+    }
+
+    if (busy && summary && summary_cap > 0) {
+        snprintf(summary, summary_cap, "%s",
+                 combined[0] ? combined : "Background tasks are still running");
+    }
+    return busy;
+}
+
+static void chrome_finish_quit(app_chrome *chrome) {
+    if (!chrome) return;
+    chrome->quit_confirm_open = false;
+    chrome->quit_confirmed = true;
+    capture_live_window_bounds(chrome);
+    save_if_dirty(chrome);
+    cui_app_quit(NULL);
+}
+
+void app_chrome_request_quit(app_chrome *chrome, cui_ctx *ui) {
+    if (!chrome) {
+        cui_app_quit(NULL);
+        return;
+    }
+    if (chrome->quit_confirmed) {
+        chrome_finish_quit(chrome);
+        return;
+    }
+    if (app_chrome_has_active_jobs(chrome, chrome->quit_busy_summary,
+                                   sizeof chrome->quit_busy_summary)) {
+        chrome->palette_open = false;
+        chrome->quit_confirm_open = true;
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+    chrome_finish_quit(chrome);
+}
+
+bool chrome_handle_window_closing(app_chrome *chrome) {
+    if (!chrome) return true;
+    if (!chrome->quit_confirmed &&
+        app_chrome_has_active_jobs(chrome, chrome->quit_busy_summary,
+                                   sizeof chrome->quit_busy_summary)) {
+        chrome->palette_open = false;
+        chrome->quit_confirm_open = true;
+        cui_ctx *ui = cui_app_ui(NULL);
+        if (ui) cui_request_redraw(ui);
+        return false;
+    }
+    capture_live_window_bounds(chrome);
+    save_if_dirty(chrome);
+    return true;
+}
+
+static void chrome_draw_quit_confirm_dialog(app_chrome *chrome, cui_ctx *ui) {
+    if (!chrome || !ui || !chrome->quit_confirm_open) return;
+
+    char live_summary[512] = "";
+    bool still_busy = app_chrome_has_active_jobs(chrome, live_summary, sizeof live_summary);
+    if (still_busy) {
+        snprintf(chrome->quit_busy_summary, sizeof chrome->quit_busy_summary, "%s", live_summary);
+        cui_request_wakeup(ui, 0.25f);
+    }
+
+    cui_dialog(ui, "Confirm Exit", &chrome->quit_confirm_open, .width = 460) {
+        cui_column(ui, .width = CUI_FILL, .gap = 12) {
+            if (still_busy) {
+                cui_alert(ui, "Tasks are still running",
+                          .description = "Closing WinKit now may interrupt active operations and leave changes incomplete.",
+                          .tone = CUI_TONE_WARNING);
+                if (chrome->quit_busy_summary[0]) {
+                    cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
+                               .radius = 8, .pad_x = 12, .pad_y = 10, .gap = 4) {
+                        cui_text(ui, "Active tasks", .font = CUI_FONT_MEDIUM, .size = 12,
+                                 .color = CUI_COLOR_TEXT_SECONDARY);
+                        cui_text(ui, chrome->quit_busy_summary, .size = 13);
+                    }
+                }
+            } else {
+                cui_alert(ui, "All background tasks have finished",
+                          .description = "No active tasks remain. You can safely quit WinKit now.",
+                          .tone = CUI_TONE_SUCCESS);
+            }
+            cui_dialog_footer(ui) {
+                if (cui_button(ui, still_busy ? "Keep Running###quit-keep" : "Cancel###quit-keep",
+                               .variant = CUI_BUTTON_SECONDARY)) {
+                    chrome->quit_confirm_open = false;
+                }
+                if (cui_button(ui, still_busy ? "Quit Anyway###quit-confirm" : "Quit###quit-confirm",
+                               .icon = CUI_ICON_LOG_OUT,
+                               .variant = still_busy ? CUI_BUTTON_DANGER : CUI_BUTTON_PRIMARY)) {
+                    chrome_finish_quit(chrome);
+                }
+            }
+        }
+    }
+}
+
 static void on_window_moved(void *user) {
     (void)user;
     cui_ctx *ui = cui_app_ui(NULL);
     if (ui) cui_request_redraw(ui);
 }
 
-static void on_window_closing(void *user) {
-    app_chrome *chrome = user;
-    capture_live_window_bounds(chrome);
-    save_if_dirty(chrome);
+static bool on_window_closing(void *user) {
+    return chrome_handle_window_closing((app_chrome *)user);
 }
 
 static void on_window_theme_changed(void *user) {
@@ -770,7 +901,7 @@ void app_chrome_begin_frame(app_chrome *chrome, cui_ctx *ui) {
                 chrome->settings_open = true;
             cui_menu_separator(ui);
             if (cui_menu_item(ui, "Quit", .icon = CUI_ICON_LOG_OUT, .shortcut = "Ctrl Q"))
-                cui_app_quit(NULL);
+                app_chrome_request_quit(chrome, ui);
         }
         if (has_menu_actions(chrome, APP_MENU_EDIT)) {
             cui_menu_bar_menu(ui, "Edit") {
@@ -801,6 +932,7 @@ void app_chrome_begin_frame(app_chrome *chrome, cui_ctx *ui) {
 }
 
 static void handle_chrome_shortcuts(app_chrome *chrome, cui_ctx *ui) {
+    if (chrome->quit_confirm_open) return;
     if (!chrome->settings_open) {
         if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_COMMA)) {
             chrome->palette_open = false;
@@ -808,7 +940,7 @@ static void handle_chrome_shortcuts(app_chrome *chrome, cui_ctx *ui) {
             return;
         }
         if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_Q)) {
-            cui_app_quit(NULL);
+            app_chrome_request_quit(chrome, ui);
             return;
         }
         if (cui_shortcut(ui, 0, CUI_KEY_F11)) {
@@ -844,6 +976,7 @@ void app_chrome_end_frame(app_chrome *chrome, cui_ctx *ui) {
         chrome_draw_command_palette(chrome, ui);
     }
     chrome_draw_settings_dialog(chrome, ui);
+    chrome_draw_quit_confirm_dialog(chrome, ui);
     chrome_poll_updater(chrome, ui);
 }
 
@@ -957,6 +1090,7 @@ bool app_chrome_init(app_chrome *chrome, int argc, char **argv, int *exit_code) 
     }
     app_log_install_crash_handler();
     app_log_info("Starting %s %s", APP_NAME, APP_VERSION);
+    app_updater_cleanup_old_binary();
     chrome->settings_load_failed = !app_settings_load_startup(&chrome->settings, chrome->cli.settings_path);
     const char *env_theme = getenv("CUI_THEME");
     const char *env_accent = getenv("CUI_ACCENT");

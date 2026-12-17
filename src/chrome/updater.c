@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
 #undef _WIN32_WINNT
@@ -464,9 +465,211 @@ bool app_updater_is_busy(app_updater *updater) {
     return busy;
 }
 
+static bool append_wstr(wchar_t *dst, size_t cap, size_t *pos, const wchar_t *src) {
+    if (!dst || !pos || !src) return false;
+    size_t len = wcslen(src);
+    if (*pos + len >= cap) return false;
+    wmemcpy(dst + *pos, src, len);
+    *pos += len;
+    dst[*pos] = L'\0';
+    return true;
+}
+
+static bool append_ps_single_quoted(wchar_t *dst, size_t cap, size_t *pos, const wchar_t *val) {
+    if (!dst || !pos || !val) return false;
+    if (*pos + 2 >= cap) return false;
+    dst[(*pos)++] = L'\'';
+    for (const wchar_t *p = val; *p; ++p) {
+        if (*p == L'\'') {
+            if (*pos + 3 >= cap) return false;
+            dst[(*pos)++] = L'\'';
+            dst[(*pos)++] = L'\'';
+        } else {
+            if (*pos + 2 >= cap) return false;
+            dst[(*pos)++] = *p;
+        }
+    }
+    dst[(*pos)++] = L'\'';
+    dst[*pos] = L'\0';
+    return true;
+}
+
+static bool append_win32_quoted_arg(wchar_t *dst, size_t cap, size_t *pos, const wchar_t *arg) {
+    if (!dst || !pos || !arg) return false;
+    if (*pos + 2 >= cap) return false;
+    dst[(*pos)++] = L'"';
+    size_t backslashes = 0;
+    for (const wchar_t *p = arg; *p; ++p) {
+        if (*p == L'\\') {
+            backslashes++;
+        } else if (*p == L'"') {
+            for (size_t i = 0; i < backslashes * 2 + 1; ++i) {
+                if (*pos + 2 >= cap) return false;
+                dst[(*pos)++] = L'\\';
+            }
+            if (*pos + 2 >= cap) return false;
+            dst[(*pos)++] = L'"';
+            backslashes = 0;
+        } else {
+            for (size_t i = 0; i < backslashes; ++i) {
+                if (*pos + 2 >= cap) return false;
+                dst[(*pos)++] = L'\\';
+            }
+            backslashes = 0;
+            if (*pos + 2 >= cap) return false;
+            dst[(*pos)++] = *p;
+        }
+    }
+    for (size_t i = 0; i < backslashes * 2; ++i) {
+        if (*pos + 2 >= cap) return false;
+        dst[(*pos)++] = L'\\';
+    }
+    if (*pos + 2 >= cap) return false;
+    dst[(*pos)++] = L'"';
+    dst[*pos] = L'\0';
+    return true;
+}
+
+static char *encode_base64_utf16le(const wchar_t *text) {
+    static const char k_b64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (!text) return NULL;
+    size_t wlen = wcslen(text);
+    size_t byte_len = wlen * 2;
+    unsigned char *bytes = malloc(byte_len > 0 ? byte_len : 1);
+    if (!bytes) return NULL;
+    for (size_t i = 0; i < wlen; ++i) {
+        unsigned short u = (unsigned short)text[i];
+        bytes[i * 2] = (unsigned char)(u & 0xFFu);
+        bytes[i * 2 + 1] = (unsigned char)((u >> 8) & 0xFFu);
+    }
+    size_t out_len = ((byte_len + 2) / 3) * 4;
+    char *out = malloc(out_len + 1);
+    if (!out) {
+        free(bytes);
+        return NULL;
+    }
+    size_t j = 0;
+    for (size_t i = 0; i < byte_len; i += 3) {
+        unsigned int a = bytes[i];
+        unsigned int b = (i + 1 < byte_len) ? bytes[i + 1] : 0;
+        unsigned int c = (i + 2 < byte_len) ? bytes[i + 2] : 0;
+        unsigned int triple = (a << 16) | (b << 8) | c;
+        out[j++] = k_b64[(triple >> 18) & 0x3Fu];
+        out[j++] = k_b64[(triple >> 12) & 0x3Fu];
+        out[j++] = (i + 1 < byte_len) ? k_b64[(triple >> 6) & 0x3Fu] : '=';
+        out[j++] = (i + 2 < byte_len) ? k_b64[triple & 0x3Fu] : '=';
+    }
+    out[j] = '\0';
+    free(bytes);
+    return out;
+}
+
 bool app_updater_relaunch(const char *relaunch_path, const char *settings_path, bool software_renderer) {
-    (void)relaunch_path;
-    (void)settings_path;
-    (void)software_renderer;
-    return false;
+    if (!relaunch_path || !relaunch_path[0]) return false;
+
+    wchar_t wpath[4096];
+    int n = MultiByteToWideChar(CP_UTF8, 0, relaunch_path, -1,
+                                wpath, (int)(sizeof wpath / sizeof wpath[0]));
+    if (n <= 0 || (size_t)n > sizeof wpath / sizeof wpath[0]) return false;
+    DWORD attrs = GetFileAttributesW(wpath);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
+
+    wchar_t wold[4096];
+    int on = _snwprintf(wold, sizeof wold / sizeof wold[0], L"%ls.old", wpath);
+    if (on <= 0 || (size_t)on >= sizeof wold / sizeof wold[0]) return false;
+
+    wchar_t wargs[4096];
+    size_t apos = 0;
+    wargs[0] = L'\0';
+    if (settings_path && settings_path[0]) {
+        wchar_t wsettings[4096];
+        int sn = MultiByteToWideChar(CP_UTF8, 0, settings_path, -1,
+                                     wsettings, (int)(sizeof wsettings / sizeof wsettings[0]));
+        if (sn <= 0 || (size_t)sn > sizeof wsettings / sizeof wsettings[0]) return false;
+        if (!append_wstr(wargs, sizeof wargs / sizeof wargs[0], &apos, L"--settings ") ||
+            !append_win32_quoted_arg(wargs, sizeof wargs / sizeof wargs[0], &apos, wsettings)) {
+            return false;
+        }
+    }
+    if (software_renderer) {
+        if (apos > 0 && !append_wstr(wargs, sizeof wargs / sizeof wargs[0], &apos, L" ")) return false;
+        if (!append_wstr(wargs, sizeof wargs / sizeof wargs[0], &apos, L"--software")) return false;
+    }
+
+    wchar_t script[16384];
+    size_t spos = 0;
+    script[0] = L'\0';
+    wchar_t head[192];
+    int hn = _snwprintf(head, sizeof head / sizeof head[0],
+                        L"$ErrorActionPreference='SilentlyContinue';"
+                        L"Wait-Process -Id %lu -Timeout 15;"
+                        L"Start-Sleep -Milliseconds 150;"
+                        L"if(Test-Path -LiteralPath ",
+                        (unsigned long)GetCurrentProcessId());
+    if (hn <= 0 || (size_t)hn >= sizeof head / sizeof head[0]) return false;
+
+    const size_t scap = sizeof script / sizeof script[0];
+    if (!append_wstr(script, scap, &spos, head) ||
+        !append_ps_single_quoted(script, scap, &spos, wold) ||
+        !append_wstr(script, scap, &spos, L"){Remove-Item -LiteralPath ") ||
+        !append_ps_single_quoted(script, scap, &spos, wold) ||
+        !append_wstr(script, scap, &spos,
+                     L" -Force};$p=New-Object System.Diagnostics.ProcessStartInfo;$p.FileName=") ||
+        !append_ps_single_quoted(script, scap, &spos, wpath) ||
+        !append_wstr(script, scap, &spos, L";$p.Arguments=") ||
+        !append_ps_single_quoted(script, scap, &spos, wargs) ||
+        !append_wstr(script, scap, &spos,
+                     L";$p.UseShellExecute=$true;[System.Diagnostics.Process]::Start($p)|Out-Null")) {
+        return false;
+    }
+
+    char *b64 = encode_base64_utf16le(script);
+    if (!b64) return false;
+
+    wchar_t ps_exe[MAX_PATH + 64] = L"powershell.exe";
+    wchar_t sys_dir[MAX_PATH] = { 0 };
+    UINT slen = GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (slen > 0 && slen < MAX_PATH) {
+        wchar_t candidate[MAX_PATH + 64];
+        int pn = _snwprintf(candidate, sizeof candidate / sizeof candidate[0],
+                            L"%ls\\WindowsPowerShell\\v1.0\\powershell.exe", sys_dir);
+        if (pn > 0 && (size_t)pn < sizeof candidate / sizeof candidate[0] &&
+            GetFileAttributesW(candidate) != INVALID_FILE_ATTRIBUTES) {
+            wcscpy(ps_exe, candidate);
+        }
+    }
+
+    size_t cmd_cap = strlen(b64) + 512;
+    wchar_t *cmd = malloc(cmd_cap * sizeof(wchar_t));
+    if (!cmd) {
+        free(b64);
+        return false;
+    }
+    int cn = _snwprintf(cmd, cmd_cap,
+                        L"\"%ls\" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand %hs",
+                        ps_exe, b64);
+    free(b64);
+    if (cn <= 0 || (size_t)cn >= cmd_cap) {
+        free(cmd);
+        return false;
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE,
+                             CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                             NULL, NULL, &si, &pi);
+    free(cmd);
+    if (!ok) return false;
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
 }

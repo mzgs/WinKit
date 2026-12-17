@@ -672,6 +672,98 @@ static void test_settings_dir_rejects_file_and_env_path(void) {
     cleanup_test_dir(dir, path);
 }
 
+typedef struct {
+    bool busy;
+    const char *label;
+} mock_quit_guard_state;
+
+static bool mock_quit_guard(char *summary, size_t summary_cap, void *user) {
+    const mock_quit_guard_state *st = user;
+    if (!st || !st->busy) return false;
+    if (summary && summary_cap > 0 && st->label) {
+        snprintf(summary, summary_cap, "%s", st->label);
+    }
+    return true;
+}
+
+static void test_quit_guard_blocks_close_and_ctrl_q(void) {
+    char dir[1024], path[1088];
+    temp_settings_path("quitguard", dir, sizeof dir, path, sizeof path);
+
+    app_chrome chrome;
+    init_test_chrome(&chrome, path);
+
+    mock_quit_guard_state guard_st = {
+        .busy = true,
+        .label = "Apps (2 WinGet tasks in progress)",
+    };
+    app_chrome_set_quit_guard(&chrome, mock_quit_guard, &guard_st);
+
+    /* Active jobs are reported and WM_CLOSE is vetoed with the confirmation dialog. */
+    char summary[256] = "";
+    CHECK(app_chrome_has_active_jobs(&chrome, summary, sizeof summary));
+    CHECK(strcmp(summary, "Apps (2 WinGet tasks in progress)") == 0);
+    CHECK(!chrome.quit_confirm_open);
+    CHECK(!chrome_handle_window_closing(&chrome));
+    CHECK(chrome.quit_confirm_open);
+    CHECK(strcmp(chrome.quit_busy_summary, "Apps (2 WinGet tasks in progress)") == 0);
+
+    /* Render the quit confirmation modal while busy and after jobs finish. */
+    cui_ctx *ui = cui_create(NULL);
+    CHECK(ui != NULL);
+    cui_set_viewport(ui, 800, 600, 1.0f);
+    cui_set_reduced_motion(ui, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    app_chrome_begin_frame(&chrome, ui);
+    app_chrome_end_frame(&chrome, ui);
+    cui_end_frame(ui);
+    CHECK(chrome.quit_confirm_open);
+
+    /* Ctrl+Q while busy opens confirmation dialog instead of quitting. */
+    chrome.quit_confirm_open = false;
+    cui_input_key(ui, CUI_KEY_Q, true, CUI_MOD_PRIMARY);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    app_chrome_begin_frame(&chrome, ui);
+    app_chrome_end_frame(&chrome, ui);
+    cui_end_frame(ui);
+    cui_input_key(ui, CUI_KEY_Q, false, CUI_MOD_PRIMARY);
+    CHECK(chrome.quit_confirm_open);
+
+    /* Once jobs finish, active-jobs check clears and WM_CLOSE is allowed. */
+    guard_st.busy = false;
+    summary[0] = '\0';
+    CHECK(!app_chrome_has_active_jobs(&chrome, summary, sizeof summary));
+    CHECK(summary[0] == '\0');
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    app_chrome_begin_frame(&chrome, ui);
+    app_chrome_end_frame(&chrome, ui);
+    cui_end_frame(ui);
+    CHECK(chrome_handle_window_closing(&chrome));
+
+    /* Explicit quit confirmation bypasses the busy guard. */
+    guard_st.busy = true;
+    chrome.quit_confirmed = true;
+    CHECK(chrome_handle_window_closing(&chrome));
+
+    /* Verify live general settings changes and bulk revision tracking. */
+    uint64_t rev_before = chrome.settings_bulk_revision;
+    chrome.settings.general.silent_winget = false;
+    chrome.settings.general.auto_open_log = false;
+    chrome.settings.general.create_restore_point = false;
+    CHECK(!app_chrome_settings(&chrome)->general.silent_winget);
+    CHECK(!app_chrome_settings(&chrome)->general.auto_open_log);
+    CHECK(!app_chrome_settings(&chrome)->general.create_restore_point);
+    chrome_reset_settings(&chrome);
+    CHECK(chrome.settings_bulk_revision == rev_before + 1);
+    CHECK(app_chrome_settings(&chrome)->general.silent_winget);
+    CHECK(app_chrome_settings(&chrome)->general.auto_open_log);
+    CHECK(app_chrome_settings(&chrome)->general.create_restore_point);
+
+    cui_destroy(ui);
+    app_chrome_shutdown(&chrome);
+    cleanup_test_dir(dir, path);
+}
+
 int main(void) {
     test_settings_recovery();
     test_registration_and_trigger();
@@ -680,6 +772,7 @@ int main(void) {
     test_shortcuts_and_text_focus();
     test_palette_shortcut_no_input_leak();
     test_settings_dir_rejects_file_and_env_path();
+    test_quit_guard_blocks_close_and_ctrl_q();
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed.\n", failures);
         return 1;

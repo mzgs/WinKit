@@ -36,7 +36,8 @@ void app_platform_shutdown(void);
 typedef struct {
     void *user;
     void (*on_moved)(void *user);
-    void (*on_closing)(void *user);
+    /* Return true to allow the window to close, or false to veto WM_CLOSE. */
+    bool (*on_closing)(void *user);
     void (*on_theme_changed)(void *user);
 } app_window_hooks;
 void app_window_set_hooks(void *native_window, const char *backend, const app_window_hooks *hooks);
@@ -49,8 +50,20 @@ bool app_http_resolve_redirect(const char *url, char *final_url, size_t capacity
                                app_updater_abort_fn should_abort, void *abort_user,
                                char *err, size_t err_cap);
 
+/* Build the expected GitHub release zip asset URL for Windows. */
+bool app_updater_build_asset_url(const char *repo, const char *tag, const char *arch,
+                                 char *out, size_t capacity);
+
+/* Remove any leftover .old executable left behind by a prior in-place self-update. */
+void app_updater_cleanup_old_binary(void);
+
 /* True when the running installation can be updated in place. */
 bool app_updater_can_self_update(void);
+
+/* Extract a release zip archive and atomically replace target_exe_path on disk. */
+bool app_updater_install_archive(const char *zip_path, const char *target_exe_path,
+                                 app_updater_abort_fn should_abort, void *abort_user,
+                                 char *err, size_t err_cap);
 
 /* Download, extract, and atomically replace the running app on disk. */
 bool app_updater_install_release(const char *repo, const char *tag,

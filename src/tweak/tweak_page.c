@@ -135,6 +135,7 @@ static void apply_staged_changes(tweak_page_state *page) {
     bool do_rp = page->create_restore_point && page->status.is_admin && !page->restore_point_created_session;
     if (tweak_service_request_apply(page->service, mask, page->desired, page->item_count, do_rp)) {
         if (do_rp) page->restore_point_created_session = true;
+        if (page->auto_open_log) page->drawer_open = true;
     }
 }
 
@@ -189,6 +190,7 @@ void tweak_page_init(tweak_page_state *page, bool screenshot_mode, const char *b
     memset(page, 0, sizeof *page);
     page->screenshot_mode = screenshot_mode;
     page->create_restore_point = true;
+    page->auto_open_log = true;
     page->inspector_index = -1;
     page->item_count = tweak_catalog_count();
     if (page->item_count > TWEAK_MAX_ITEMS) page->item_count = TWEAK_MAX_ITEMS;
@@ -309,7 +311,10 @@ static void draw_inspector_sheet(tweak_page_state *page, cui_ctx *ui, bool narro
                             bool vals[TWEAK_MAX_ITEMS] = { 0 };
                             mask[page->inspector_index] = true;
                             vals[page->inspector_index] = false;
-                            (void)tweak_service_request_apply(page->service, mask, vals, page->item_count, false);
+                            if (tweak_service_request_apply(page->service, mask, vals, page->item_count, false) &&
+                                page->auto_open_log) {
+                                page->drawer_open = true;
+                            }
                         }
                         cui_pop_disabled(ui);
                     }
@@ -434,6 +439,8 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                     cui_switch(ui, "Create Restore Point first", &page->create_restore_point,
                                .description = "Create a System Restore Point before applying tweaks (Admin)",
                                .disabled = !page->status.is_admin);
+                    cui_switch(ui, "Auto-open output log", &page->auto_open_log,
+                               .description = "Show the activity log automatically when applying tweaks");
                     cui_separator(ui);
                     cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true) {
                         if (cui_button(ui, "Export…", .icon = CUI_ICON_DOWNLOAD,
@@ -452,7 +459,9 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                                            .icon = CUI_ICON_SHIELD, .variant = CUI_BUTTON_SECONDARY,
                                            .size = CUI_SIZE_SM)) {
                         cui_popover_close(ui, "tweak-options-popover");
-                        (void)tweak_service_request_reinforce(page->service);
+                        if (tweak_service_request_reinforce(page->service) && page->auto_open_log) {
+                            page->drawer_open = true;
+                        }
                     }
                     cui_pop_disabled(ui);
                     cui_separator(ui);
@@ -529,7 +538,9 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                     if (cui_confirm_button(ui, rf_lbl, .confirm_label = "Confirm Reinforce",
                                            .icon = CUI_ICON_SHIELD, .variant = CUI_BUTTON_SECONDARY,
                                            .size = CUI_SIZE_SM)) {
-                        (void)tweak_service_request_reinforce(page->service);
+                        if (tweak_service_request_reinforce(page->service) && page->auto_open_log) {
+                            page->drawer_open = true;
+                        }
                     }
                     cui_pop_disabled(ui);
                 }
@@ -538,7 +549,9 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                     if (cui_confirm_button(ui, "Restore Backup", .confirm_label = "Confirm Restore",
                                            .icon = CUI_ICON_HISTORY, .variant = CUI_BUTTON_GHOST,
                                            .size = CUI_SIZE_SM)) {
-                        (void)tweak_service_request_restore_backup(page->service);
+                        if (tweak_service_request_restore_backup(page->service) && page->auto_open_log) {
+                            page->drawer_open = true;
+                        }
                     }
                     cui_pop_disabled(ui);
                 }
@@ -769,7 +782,10 @@ static void cmd_tweak_import(cui_ctx *ui, void *user) {
 static void cmd_tweak_reinforce(cui_ctx *ui, void *user) {
     (void)ui;
     tweak_page_state *page = user;
-    if (page && page->service) (void)tweak_service_request_reinforce(page->service);
+    if (page && page->service &&
+        tweak_service_request_reinforce(page->service) && page->auto_open_log) {
+        page->drawer_open = true;
+    }
 }
 
 static void cmd_tweak_preset_privacy(cui_ctx *ui, void *user) {

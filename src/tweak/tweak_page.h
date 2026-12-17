@@ -21,6 +21,7 @@ typedef struct {
 
     /* Options */
     bool create_restore_point;
+    bool auto_open_log;
     bool restore_point_created_session;
     bool explorer_banner_dismissed;
     bool reboot_banner_dismissed;

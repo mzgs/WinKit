@@ -77,6 +77,7 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
                     imported.window = chrome->settings.window;
                     imported.updates.last_checked = chrome->settings.updates.last_checked;
                     chrome->settings = imported;
+                    chrome->settings_bulk_revision++;
                     chrome_reload_appearance(chrome, ui);
                     changed = false;
                     if (chrome_save_settings(chrome, ui))

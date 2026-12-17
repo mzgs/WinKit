@@ -80,6 +80,11 @@ typedef struct {
 typedef struct app_palette_builder app_palette_builder;
 typedef void (*app_palette_provider)(app_palette_builder *builder, void *user);
 
+/* Callback queried before closing/quitting (WM_CLOSE, File -> Quit, Ctrl+Q).
+ * Return true if mutating/in-flight jobs are running and optionally write a
+ * human-readable summary (newline-separated items) into summary. */
+typedef bool (*app_quit_guard_fn)(char *summary, size_t summary_cap, void *user);
+
 struct app_updater;
 
 typedef struct {
@@ -100,6 +105,16 @@ typedef struct {
     int command_palette_kb;
     app_palette_provider palette_provider;
     void *palette_provider_user;
+
+    /* Busy-job exit guard state */
+    app_quit_guard_fn quit_guard;
+    void *quit_guard_user;
+    bool quit_confirm_open;
+    bool quit_confirmed;
+    char quit_busy_summary[512];
+
+    /* Bumped on bulk settings import/reset so pages can re-sync overrides. */
+    uint64_t settings_bulk_revision;
 
     /* Update checker state */
     struct app_updater *updater;
@@ -157,6 +172,11 @@ bool app_chrome_set_action_checked(app_chrome *chrome, const char *id, bool chec
 void app_chrome_set_palette_provider(app_chrome *chrome,
                                      app_palette_provider provider, void *user);
 bool app_palette_add(app_palette_builder *builder, const app_palette_command *cmd);
+
+/* Optional busy-job guard checked before exiting via WM_CLOSE, File -> Quit, or Ctrl+Q. */
+void app_chrome_set_quit_guard(app_chrome *chrome, app_quit_guard_fn guard, void *user);
+bool app_chrome_has_active_jobs(const app_chrome *chrome, char *summary, size_t summary_cap);
+void app_chrome_request_quit(app_chrome *chrome, cui_ctx *ui);
 
 /* Call at the start and end of frame() around your application UI. */
 void app_chrome_begin_frame(app_chrome *chrome, cui_ctx *ui);
