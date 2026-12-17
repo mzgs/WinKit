@@ -549,6 +549,13 @@ static void run_search_query(winget_service *s, const char *query, const char *s
     winget_package_list_init(&parsed);
     if (res.started && buf.data) {
         winget_parse_table_output(buf.data, WINGET_PARSE_SEARCH, &parsed);
+        if (source && source[0]) {
+            for (size_t i = 0; i < parsed.count; ++i) {
+                if (!parsed.items[i].source[0]) {
+                    snprintf(parsed.items[i].source, sizeof parsed.items[i].source, "%s", source);
+                }
+            }
+        }
     }
     free(buf.data);
 

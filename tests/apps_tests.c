@@ -235,11 +235,18 @@ static void test_service_and_page_ui_smoke(void) {
         .source = "winget",
         .explicit_target = true,
     };
+    winget_package p3 = {
+        .name = "Brave Browser",
+        .id = "XP8C9QZMS2PC1T",
+        .version = "Unknown",
+        .source = "msstore",
+    };
     CHECK(winget_package_list_push(&page.installed, &p1));
     CHECK(winget_package_list_push(&page.installed, &p2));
     CHECK(winget_package_list_push(&page.updates, &p1));
     CHECK(winget_package_list_push(&page.updates, &p2));
     CHECK(winget_package_list_push(&page.search_results, &p1));
+    CHECK(winget_package_list_push(&page.search_results, &p3));
     page.status.inventory_loaded = true;
     page.status.availability = WINGET_AVAIL_READY;
     page.status.search_completed = true;
@@ -320,9 +327,91 @@ static void test_icon_helpers(void) {
 
     CHECK(!app_icons_extract_manifest_logo("<Package></Package>", logo, sizeof logo));
 
+    /* MS Store ID detection */
+    CHECK(app_icons_is_msstore_id("9NBLGGH4NNS1", "msstore"));
+    CHECK(app_icons_is_msstore_id("XP8C9QZMS2PC1T", "msstore"));
+    CHECK(app_icons_is_msstore_id("9P5BK1MJ0RDD", ""));
+    CHECK(app_icons_is_msstore_id("XPFFTQ037JWMHS", NULL));
+    CHECK(!app_icons_is_msstore_id("Mozilla.Firefox", "winget"));
+    CHECK(!app_icons_is_msstore_id("Mozilla.Firefox", ""));
+    CHECK(!app_icons_is_msstore_id("9NBLGGH4NNS1", "winget"));
+    CHECK(!app_icons_is_msstore_id("../evil", "msstore"));
+
+    /* WinGet manifest URL builder */
+    char url[512];
+    CHECK(app_icons_build_winget_manifest_url("Mozilla.Firefox", "162.0.1", "en-US", url, sizeof url));
+    CHECK(strcmp(url, "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/m/Mozilla/Firefox/162.0.1/Mozilla.Firefox.locale.en-US.yaml") == 0);
+    CHECK(app_icons_build_winget_manifest_url("Alex313031.Thorium.AVX2", "159.0.8154.74", NULL, url, sizeof url));
+    CHECK(strcmp(url, "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/a/Alex313031/Thorium/AVX2/159.0.8154.74/Alex313031.Thorium.AVX2.yaml") == 0);
+    CHECK(app_icons_build_winget_manifest_url("Ablaze.Floorp", "12.21.6@162.0.1", "en-US", url, sizeof url));
+    CHECK(strstr(url, "/12.21.6@162.0.1/Ablaze.Floorp.locale.en-US.yaml") != NULL);
+    CHECK(app_icons_build_winget_manifest_url("Notepad++.Notepad++", "8.9.9.1", "en-US", url, sizeof url));
+    CHECK(strstr(url, "/n/Notepad++/Notepad++/8.9.9.1/Notepad++.Notepad++.locale.en-US.yaml") != NULL);
+    CHECK(!app_icons_build_winget_manifest_url("Mozilla.Firefox", "Unknown", "en-US", url, sizeof url));
+    CHECK(!app_icons_build_winget_manifest_url("Mozilla.Firefox", "162.0\xe2\x80\xa6", "en-US", url, sizeof url));
+    CHECK(!app_icons_build_winget_manifest_url("ARP\\Machine\\X64\\App", "1.0", "en-US", url, sizeof url));
+    CHECK(!app_icons_build_winget_manifest_url("NoDotId", "1.0", "en-US", url, sizeof url));
+    CHECK(!app_icons_build_winget_manifest_url("Bad..Id", "1.0", "en-US", url, sizeof url));
+
+    /* YAML field extractor */
+    char field[256];
+    const char *sample_yaml =
+        "\xef\xbb\xbfPackageIdentifier: Mozilla.Firefox\r\n"
+        "DefaultLocale: zh-CN\r\n"
+        "Description: |\r\n"
+        "  PackageUrl: https://ignored.example.com/\r\n"
+        "PackageUrl: 'https://www.mozilla.org/firefox/'\r\n"
+        "PublisherUrl: \"https://www.mozilla.org/\"\r\n";
+    CHECK(app_icons_extract_yaml_field(sample_yaml, "DefaultLocale", field, sizeof field));
+    CHECK(strcmp(field, "zh-CN") == 0);
+    CHECK(app_icons_extract_yaml_field(sample_yaml, "PackageUrl", field, sizeof field));
+    CHECK(strcmp(field, "https://www.mozilla.org/firefox/") == 0);
+    CHECK(app_icons_extract_yaml_field(sample_yaml, "PublisherUrl", field, sizeof field));
+    CHECK(strcmp(field, "https://www.mozilla.org/") == 0);
+    CHECK(!app_icons_extract_yaml_field(sample_yaml, "Description", field, sizeof field));
+    CHECK(!app_icons_extract_yaml_field(sample_yaml, "MissingKey", field, sizeof field));
+
+    /* Microsoft Store StoreEdgeFD JSON logo selector */
+    const char *store_json_9 =
+        "{\"Payload\":{\"Images\":["
+        "{\"ImageType\":\"screenshot\",\"Width\":1920,\"Height\":1080,\"Url\":\"https://store-images.s-microsoft.com/image/ss.png\"},"
+        "{\"ImageType\":\"tile\",\"Width\":310,\"Height\":150,\"Url\":\"https://store-images.s-microsoft.com/image/wide.png\"},"
+        "{\"ImageType\":\"logo\",\"Width\":50,\"Height\":50,\"Url\":\"//store-images.s-microsoft.com/image/logo50.png\"},"
+        "{\"ImageType\":\"logo\",\"Width\":75,\"Height\":75,\"Url\":\"https://store-images.s-microsoft.com/image/logo75.png\"}"
+        "]}}";
+    CHECK(app_icons_parse_store_logo_url(store_json_9, url, sizeof url));
+    CHECK(strcmp(url, "https://store-images.s-microsoft.com/image/logo75.png") == 0);
+
+    const char *store_json_xp =
+        "{\"Payload\":{\"Images\":["
+        "{\"ImageType\":\"logo\",\"Width\":2160,\"Height\":2160,\"Url\":\"https://images-eds-ssl.xboxlive.com/image?url=abc&format=source\"}"
+        "]}}";
+    CHECK(app_icons_parse_store_logo_url(store_json_xp, url, sizeof url));
+    CHECK(strcmp(url, "https://images-eds-ssl.xboxlive.com/image?url=abc&w=64&h=64&format=png") == 0);
+    CHECK(!app_icons_parse_store_logo_url("{\"Payload\":{\"Images\":[]}}", url, sizeof url));
+
+    /* URL host & GitHub owner extraction + Google favicon URL builder */
+    char host[128], owner[64];
+    CHECK(app_icons_extract_url_target("https://www.mozilla.org/firefox/", host, sizeof host, owner, sizeof owner));
+    CHECK(strcmp(host, "www.mozilla.org") == 0);
+    CHECK(owner[0] == '\0');
+    CHECK(app_icons_extract_url_target("https://github.com/Alacritty/alacritty", host, sizeof host, owner, sizeof owner));
+    CHECK(strcmp(host, "github.com") == 0);
+    CHECK(strcmp(owner, "Alacritty") == 0);
+    CHECK(app_icons_extract_url_target("https://github.com/topics/rust", host, sizeof host, owner, sizeof owner));
+    CHECK(owner[0] == '\0');
+    CHECK(!app_icons_extract_url_target("mailto:support@example.com", host, sizeof host, owner, sizeof owner));
+
+    CHECK(app_icons_build_favicon_url("https://www.mozilla.org/firefox/", url, sizeof url));
+    CHECK(strcmp(url, "https://www.google.com/s2/favicons?domain_url=https%3A%2F%2Fwww.mozilla.org%2Ffirefox%2F&sz=64") == 0);
+    CHECK(!app_icons_build_favicon_url("ftp://example.com", url, sizeof url));
+
     app_icon_cache *icons = app_icons_create(true);
     CHECK(icons != NULL);
+    CHECK(!app_icons_is_busy(icons));
     CHECK(app_icons_get(icons, "7zip.7zip", "7-Zip") == 0);
+    CHECK(app_icons_get_discover(icons, "Mozilla.Firefox", "Mozilla Firefox", "162.0.1", "winget") == 0);
+    CHECK(!app_icons_is_busy(icons));
     app_icons_destroy(icons);
 }
 

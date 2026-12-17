@@ -8,10 +8,10 @@
 typedef struct app_icon_cache app_icon_cache;
 
 /* Create an async icon resolver & GPU texture cache.
- * When screenshot_mode is true, skips background indexing. */
+ * When screenshot_mode is true, skips background indexing and network fetches. */
 app_icon_cache *app_icons_create(bool screenshot_mode);
 
-/* Stop worker thread cleanly and free CPU-side resources. */
+/* Stop worker threads cleanly and free CPU-side resources. */
 void app_icons_destroy(app_icon_cache *cache);
 
 /* Re-scan local Windows app icon sources (e.g. after installs or uninstalls). */
@@ -20,14 +20,32 @@ void app_icons_refresh_index(app_icon_cache *cache);
 /* Upload ready RGBA icons into CUI textures (bounded per frame) and request wakeup while busy. */
 void app_icons_poll(app_icon_cache *cache, cui_ctx *ui);
 
-/* Look up or asynchronously request a local icon texture for an app.
+/* True when local indexing, remote icon fetches, or pending GPU uploads are in flight. */
+bool app_icons_is_busy(app_icon_cache *cache);
+
+/* Look up or asynchronously request a local icon texture for an installed app.
  * Returns a valid cui_texture when ready, or 0 if pending or unavailable. */
 cui_texture app_icons_get(app_icon_cache *cache, const char *pkg_id,
                           const char *name);
+
+/* Look up or asynchronously request an icon texture for a Discover search result.
+ * Tries local Windows icons first, then disk cache and remote resolution.
+ * Returns a valid cui_texture when ready, or 0 if pending or unavailable. */
+cui_texture app_icons_get_discover(app_icon_cache *cache, const char *pkg_id,
+                                   const char *name, const char *version,
+                                   const char *source);
 
 /* Pure testable helpers. */
 void app_icons_normalize_name(const char *raw, char *out, size_t cap);
 bool app_icons_parse_icon_location(const char *raw, char *path_out, size_t path_cap, int *index_out);
 bool app_icons_extract_manifest_logo(const char *xml, char *rel_path_out, size_t cap);
+bool app_icons_is_msstore_id(const char *pkg_id, const char *source);
+bool app_icons_build_winget_manifest_url(const char *pkg_id, const char *version,
+                                         const char *locale, char *out, size_t cap);
+bool app_icons_extract_yaml_field(const char *yaml, const char *key, char *out, size_t cap);
+bool app_icons_parse_store_logo_url(const char *json, char *url_out, size_t cap);
+bool app_icons_extract_url_target(const char *url, char *host_out, size_t host_cap,
+                                  char *github_owner_out, size_t owner_cap);
+bool app_icons_build_favicon_url(const char *page_url, char *out, size_t cap);
 
 #endif

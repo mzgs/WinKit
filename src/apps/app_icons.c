@@ -5,6 +5,7 @@
 #endif
 
 #include "app_icons.h"
+#include "app_config.h"
 #include "app_log.h"
 #include "winget_parser.h"
 #include <ctype.h>
@@ -17,17 +18,24 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wincodec.h>
+#include <winhttp.h>
+#include <yyjson.h>
 
 enum {
     ICON_TEX_SIZE = 48,
     ICON_RGBA_BYTES = ICON_TEX_SIZE * ICON_TEX_SIZE * 4,
-    ICON_CACHE_CAP = 512,
+    ICON_CACHE_CAP = 1024,
     ICON_MAX_UPLOADS_PER_FRAME = 8,
+    ICON_REMOTE_WORKERS = 4,
+    ICON_HTTP_MAX_BYTES = 512 * 1024,
+    ICON_URL_MAX = 1024,
 };
 
 typedef enum {
     ICON_STATE_EMPTY = 0,
-    ICON_STATE_PENDING,
+    ICON_STATE_PENDING_LOCAL,
+    ICON_STATE_PENDING_REMOTE,
+    ICON_STATE_RESOLVING_REMOTE,
     ICON_STATE_DECODED,
     ICON_STATE_READY,
     ICON_STATE_NONE,
@@ -36,7 +44,13 @@ typedef enum {
 typedef struct {
     char pkg_id[WINGET_ID_MAX];
     char name[WINGET_NAME_MAX];
+    char version[WINGET_VERSION_MAX];
+    char source[WINGET_SOURCE_MAX];
     icon_slot_state state;
+    bool allow_remote;
+    bool from_local;
+    bool retry_local;
+    uint64_t priority;
     uint8_t *rgba;
     cui_texture tex;
 } icon_slot;
@@ -57,16 +71,31 @@ typedef struct {
     int icon_index;
 } local_icon_entry;
 
+typedef struct {
+    app_icon_cache *cache;
+    int worker_index;
+} remote_worker_ctx;
+
 struct app_icon_cache {
     CRITICAL_SECTION mu;
     bool screenshot_mode;
     bool shutdown;
     bool index_dirty;
     bool index_built;
-    bool worker_busy;
+    bool local_busy;
+    bool remote_started;
+    int remote_active;
+    uint64_t priority_clock;
 
-    HANDLE ev_work;
-    HANDLE th_worker;
+    HANDLE ev_local;
+    HANDLE th_local;
+    HANDLE ev_remote;
+    HANDLE th_remote[ICON_REMOTE_WORKERS];
+    remote_worker_ctx remote_ctx[ICON_REMOTE_WORKERS];
+    HINTERNET remote_reqs[ICON_REMOTE_WORKERS];
+
+    wchar_t cache_dir[MAX_PATH];
+    bool has_cache_dir;
 
     local_icon_entry *local_entries;
     size_t local_count;
@@ -78,6 +107,16 @@ struct app_icon_cache {
 
 static void lock_cache(app_icon_cache *c) { EnterCriticalSection(&c->mu); }
 static void unlock_cache(app_icon_cache *c) { LeaveCriticalSection(&c->mu); }
+
+static void close_worker_http_req(app_icon_cache *c, int worker_idx) {
+    if (!c || worker_idx < 0 || worker_idx >= ICON_REMOTE_WORKERS) return;
+    HINTERNET req = NULL;
+    lock_cache(c);
+    req = c->remote_reqs[worker_idx];
+    c->remote_reqs[worker_idx] = NULL;
+    unlock_cache(c);
+    if (req) WinHttpCloseHandle(req);
+}
 
 /* ---------------- Pure normalization & parsing helpers ---------------- */
 
@@ -273,7 +312,391 @@ bool app_icons_extract_manifest_logo(const char *xml, char *rel_path_out, size_t
     return true;
 }
 
-/* ---------------- UTF-8 / wide helpers ---------------- */
+static bool has_utf8_ellipsis(const char *s) {
+    if (!s) return false;
+    return strstr(s, "\xe2\x80\xa6") != NULL;
+}
+
+static bool is_safe_url_path_seg(const char *s) {
+    if (!s || !s[0]) return false;
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return false;
+    if (strstr(s, "..") != NULL) return false;
+    if (has_utf8_ellipsis(s)) return false;
+    for (const char *p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20u || c == 0x7Fu || c == '/' || c == '\\' || c == '?' || c == '#') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool append_str(char *out, size_t cap, size_t *pos, const char *s) {
+    size_t len = strlen(s);
+    if (*pos + len + 1 > cap) return false;
+    memcpy(out + *pos, s, len);
+    *pos += len;
+    out[*pos] = '\0';
+    return true;
+}
+
+static bool append_pct_encoded(char *out, size_t cap, size_t *pos, const char *s, bool allow_path_plus_at) {
+    static const char k_hex[] = "0123456789ABCDEF";
+    for (const char *p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        bool safe = isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' ||
+                    (allow_path_plus_at && (c == '+' || c == '@'));
+        if (safe) {
+            if (*pos + 2 > cap) return false;
+            out[(*pos)++] = (char)c;
+            out[*pos] = '\0';
+        } else {
+            if (*pos + 4 > cap) return false;
+            out[(*pos)++] = '%';
+            out[(*pos)++] = k_hex[(c >> 4) & 0xFu];
+            out[(*pos)++] = k_hex[c & 0xFu];
+            out[*pos] = '\0';
+        }
+    }
+    return true;
+}
+
+bool app_icons_is_msstore_id(const char *pkg_id, const char *source) {
+    if (!pkg_id || !pkg_id[0]) return false;
+    size_t len = strlen(pkg_id);
+    for (size_t i = 0; i < len; ++i) {
+        if (!isalnum((unsigned char)pkg_id[i])) return false;
+    }
+    if (source && source[0]) {
+        return winget_str_eq_ci(source, "msstore");
+    }
+    if (len < 12 || len > 14) return false;
+    if (pkg_id[0] == '9') return true;
+    if ((pkg_id[0] == 'X' || pkg_id[0] == 'x') &&
+        (pkg_id[1] == 'P' || pkg_id[1] == 'p')) {
+        return true;
+    }
+    return false;
+}
+
+bool app_icons_build_winget_manifest_url(const char *pkg_id, const char *version,
+                                         const char *locale, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!pkg_id || !pkg_id[0] || !version || !version[0] || !out || cap == 0) return false;
+    if (winget_str_eq_ci(version, "Unknown")) return false;
+    if (_strnicmp(pkg_id, "ARP\\", 4) == 0 || _strnicmp(pkg_id, "MSIX\\", 5) == 0) return false;
+    if (!isalnum((unsigned char)pkg_id[0])) return false;
+    if (!is_safe_url_path_seg(pkg_id) || !is_safe_url_path_seg(version)) return false;
+    if (strchr(pkg_id, ' ') != NULL) return false;
+
+    /* Must have at least Publisher.Package with non-empty dot-separated segments. */
+    const char *first_dot = strchr(pkg_id, '.');
+    if (!first_dot || first_dot == pkg_id || first_dot[1] == '\0') return false;
+    for (const char *p = pkg_id; *p; ++p) {
+        if (*p == '.' && (p[1] == '.' || p[1] == '\0')) return false;
+    }
+
+    if (locale && locale[0]) {
+        for (const char *p = locale; *p; ++p) {
+            unsigned char c = (unsigned char)*p;
+            if (!(isalnum(c) || c == '-' || c == '_')) return false;
+        }
+    }
+
+    size_t pos = 0;
+    char bucket[3] = { (char)tolower((unsigned char)pkg_id[0]), '/', '\0' };
+    if (!append_str(out, cap, &pos,
+                    "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/")) {
+        return false;
+    }
+    if (!append_str(out, cap, &pos, bucket)) return false;
+
+    const char *seg = pkg_id;
+    while (*seg) {
+        const char *dot = strchr(seg, '.');
+        size_t slen = dot ? (size_t)(dot - seg) : strlen(seg);
+        if (slen == 0 || slen >= 128) return false;
+        char part[128];
+        memcpy(part, seg, slen);
+        part[slen] = '\0';
+        if (!append_pct_encoded(out, cap, &pos, part, true)) return false;
+        if (!append_str(out, cap, &pos, "/")) return false;
+        if (!dot) break;
+        seg = dot + 1;
+    }
+
+    if (!append_pct_encoded(out, cap, &pos, version, true)) return false;
+    if (!append_str(out, cap, &pos, "/")) return false;
+    if (!append_pct_encoded(out, cap, &pos, pkg_id, true)) return false;
+    if (locale && locale[0]) {
+        if (!append_str(out, cap, &pos, ".locale.")) return false;
+        if (!append_str(out, cap, &pos, locale)) return false;
+    }
+    if (!append_str(out, cap, &pos, ".yaml")) return false;
+    return true;
+}
+
+bool app_icons_extract_yaml_field(const char *yaml, const char *key, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!yaml || !key || !key[0] || !out || cap == 0) return false;
+
+    /* Skip optional UTF-8 BOM at start of document. */
+    if ((unsigned char)yaml[0] == 0xEF &&
+        (unsigned char)yaml[1] == 0xBB &&
+        (unsigned char)yaml[2] == 0xBF) {
+        yaml += 3;
+    }
+
+    size_t klen = strlen(key);
+    const char *p = yaml;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t line_len = nl ? (size_t)(nl - p) : strlen(p);
+        while (line_len > 0 && p[line_len - 1] == '\r') --line_len;
+
+        /* Match top-level YAML keys starting at column 0 to avoid Description text matches. */
+        if (line_len > klen && strncmp(p, key, klen) == 0 && p[klen] == ':') {
+            const char *v = p + klen + 1;
+            const char *end = p + line_len;
+            while (v < end && (*v == ' ' || *v == '\t')) ++v;
+            while (end > v && (end[-1] == ' ' || end[-1] == '\t')) --end;
+            if (end - v >= 2 &&
+                ((v[0] == '\'' && end[-1] == '\'') || (v[0] == '"' && end[-1] == '"'))) {
+                ++v;
+                --end;
+            }
+            size_t vlen = (size_t)(end - v);
+            if (vlen == 0 || vlen >= cap) return false;
+            if ((vlen == 1 && (v[0] == '|' || v[0] == '>')) ||
+                (vlen == 2 && (v[0] == '|' || v[0] == '>') && (v[1] == '-' || v[1] == '+'))) {
+                return false;
+            }
+            memcpy(out, v, vlen);
+            out[vlen] = '\0';
+            return true;
+        }
+
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+static bool format_store_logo_url(const char *raw_url, int width, int height,
+                                  char *out, size_t cap) {
+    if (!raw_url || !raw_url[0] || !out || cap == 0) return false;
+    char norm[ICON_URL_MAX];
+    if (strncmp(raw_url, "//", 2) == 0) {
+        if (snprintf(norm, sizeof norm, "https:%s", raw_url) >= (int)sizeof norm) return false;
+    } else if (_strnicmp(raw_url, "http://", 7) == 0) {
+        if (snprintf(norm, sizeof norm, "https://%s", raw_url + 7) >= (int)sizeof norm) return false;
+    } else if (_strnicmp(raw_url, "https://", 8) == 0) {
+        if (snprintf(norm, sizeof norm, "%s", raw_url) >= (int)sizeof norm) return false;
+    } else {
+        return false;
+    }
+
+    /* Request compact 64x64 transparent PNGs from Microsoft's XboxLive/Store image resizer
+     * instead of downloading multi-megabyte 2160x2160 source logos. */
+    if (strstr(norm, "images-eds-ssl.xboxlive.com/image?") != NULL) {
+        char cleaned[ICON_URL_MAX];
+        const char *fmt = strstr(norm, "&format=source");
+        if (fmt) {
+            size_t prefix = (size_t)(fmt - norm);
+            if (snprintf(cleaned, sizeof cleaned, "%.*s%s", (int)prefix, norm, fmt + 14) >= (int)sizeof cleaned) {
+                return false;
+            }
+        } else {
+            snprintf(cleaned, sizeof cleaned, "%s", norm);
+        }
+        int n = snprintf(out, cap, "%s&w=64&h=64&format=png", cleaned);
+        return n > 0 && (size_t)n < cap;
+    }
+
+    int dim = width < height ? width : height;
+    if (strstr(norm, "store-images.s-microsoft.com/image/") != NULL &&
+        dim > 160 && strchr(norm, '?') == NULL) {
+        int n = snprintf(out, cap, "%s?w=64&h=64&mode=scale", norm);
+        return n > 0 && (size_t)n < cap;
+    }
+
+    int n = snprintf(out, cap, "%s", norm);
+    return n > 0 && (size_t)n < cap;
+}
+
+bool app_icons_parse_store_logo_url(const char *json, char *url_out, size_t cap) {
+    if (url_out && cap > 0) url_out[0] = '\0';
+    if (!json || !json[0] || !url_out || cap == 0) return false;
+
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    if (!doc) return false;
+
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *payload = yyjson_is_obj(root) ? yyjson_obj_get(root, "Payload") : NULL;
+    yyjson_val *images = yyjson_is_obj(payload) ? yyjson_obj_get(payload, "Images") : NULL;
+
+    const char *best_url = NULL;
+    int best_w = 0;
+    int best_h = 0;
+    int best_score = -1000000;
+
+    if (yyjson_is_arr(images)) {
+        size_t idx = 0, max = 0;
+        yyjson_val *img = NULL;
+        yyjson_arr_foreach(images, idx, max, img) {
+            if (!yyjson_is_obj(img)) continue;
+            yyjson_val *v_type = yyjson_obj_get(img, "ImageType");
+            yyjson_val *v_url = yyjson_obj_get(img, "Url");
+            if (!yyjson_is_str(v_type) || !yyjson_is_str(v_url)) continue;
+
+            const char *itype = yyjson_get_str(v_type);
+            const char *iurl = yyjson_get_str(v_url);
+            if (!itype || !iurl || !iurl[0]) continue;
+
+            int score = 0;
+            if (winget_str_eq_ci(itype, "logo")) score = 1000;
+            else if (winget_str_eq_ci(itype, "tile")) score = 500;
+            else continue;
+
+            yyjson_val *v_w = yyjson_obj_get(img, "Width");
+            yyjson_val *v_h = yyjson_obj_get(img, "Height");
+            int w = yyjson_is_num(v_w) ? yyjson_get_int(v_w) : 0;
+            int h = yyjson_is_num(v_h) ? yyjson_get_int(v_h) : 0;
+
+            if (w > 0 && h > 0) {
+                if (w == h) score += 200;
+                int dim = w < h ? w : h;
+                if (dim >= ICON_TEX_SIZE && dim <= 150) {
+                    score += 150 - abs(dim - 64);
+                } else if (dim > 150) {
+                    int penalty = dim / 64;
+                    if (penalty > 99) penalty = 99;
+                    score += 100 - penalty;
+                } else {
+                    score += dim;
+                }
+            }
+
+            if (score > best_score) {
+                best_score = score;
+                best_url = iurl;
+                best_w = w;
+                best_h = h;
+            }
+        }
+    }
+
+    bool ok = best_url != NULL && format_store_logo_url(best_url, best_w, best_h, url_out, cap);
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+static bool is_generic_hosting_domain(const char *host) {
+    static const char *const k_hosts[] = {
+        "github.com", "www.github.com", "gist.github.com", "raw.githubusercontent.com",
+        "gitlab.com", "www.gitlab.com",
+        "bitbucket.org", "www.bitbucket.org",
+        "sourceforge.net", "www.sourceforge.net",
+        "codeberg.org", "gitee.com",
+        "npmjs.com", "www.npmjs.com",
+        "pypi.org", "crates.io",
+    };
+    for (size_t i = 0; i < sizeof k_hosts / sizeof k_hosts[0]; ++i) {
+        if (winget_str_eq_ci(host, k_hosts[i])) return true;
+    }
+    return false;
+}
+
+static bool is_reserved_github_owner(const char *owner) {
+    static const char *const k_reserved[] = {
+        "about", "apps", "collections", "enterprise", "events", "explore",
+        "features", "issues", "join", "login", "marketplace", "new",
+        "notifications", "orgs", "pricing", "pulls", "search", "security",
+        "settings", "signup", "sponsors", "topics", "trending",
+    };
+    for (size_t i = 0; i < sizeof k_reserved / sizeof k_reserved[0]; ++i) {
+        if (winget_str_eq_ci(owner, k_reserved[i])) return true;
+    }
+    return false;
+}
+
+bool app_icons_extract_url_target(const char *url, char *host_out, size_t host_cap,
+                                  char *github_owner_out, size_t owner_cap) {
+    if (host_out && host_cap > 0) host_out[0] = '\0';
+    if (github_owner_out && owner_cap > 0) github_owner_out[0] = '\0';
+    if (!url || !url[0]) return false;
+
+    const char *p = NULL;
+    if (_strnicmp(url, "https://", 8) == 0) p = url + 8;
+    else if (_strnicmp(url, "http://", 7) == 0) p = url + 7;
+    else return false;
+
+    const char *host_start = p;
+    while (*p && *p != '/' && *p != '?' && *p != '#' && *p != ':') ++p;
+    size_t hlen = (size_t)(p - host_start);
+    if (hlen == 0 || hlen >= 128) return false;
+
+    char host[128];
+    bool has_dot = false;
+    for (size_t i = 0; i < hlen; ++i) {
+        unsigned char c = (unsigned char)host_start[i];
+        if (!(isalnum(c) || c == '.' || c == '-')) return false;
+        if (c == '.') has_dot = true;
+        host[i] = (char)tolower(c);
+    }
+    host[hlen] = '\0';
+    if (!has_dot || host[0] == '.' || host[hlen - 1] == '.') return false;
+
+    if (host_out && host_cap > 0) {
+        snprintf(host_out, host_cap, "%s", host);
+    }
+
+    if ((strcmp(host, "github.com") == 0 || strcmp(host, "www.github.com") == 0) &&
+        github_owner_out && owner_cap > 0) {
+        /* Skip optional :port before path. */
+        while (*p && *p != '/' && *p != '?' && *p != '#') ++p;
+        if (*p == '/') {
+            ++p;
+            const char *owner_start = p;
+            while (*p && *p != '/' && *p != '?' && *p != '#') ++p;
+            size_t olen = (size_t)(p - owner_start);
+            if (olen > 0 && olen < 64 && olen < owner_cap) {
+                char owner[64];
+                bool valid = true;
+                for (size_t i = 0; i < olen; ++i) {
+                    unsigned char c = (unsigned char)owner_start[i];
+                    if (!(isalnum(c) || c == '-' || c == '_')) {
+                        valid = false;
+                        break;
+                    }
+                    owner[i] = (char)c;
+                }
+                owner[olen] = '\0';
+                if (valid && owner[0] != '-' && !is_reserved_github_owner(owner)) {
+                    snprintf(github_owner_out, owner_cap, "%s", owner);
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+bool app_icons_build_favicon_url(const char *page_url, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!page_url || !page_url[0] || !out || cap == 0) return false;
+    if (_strnicmp(page_url, "https://", 8) != 0 && _strnicmp(page_url, "http://", 7) != 0) {
+        return false;
+    }
+
+    size_t pos = 0;
+    if (!append_str(out, cap, &pos, "https://www.google.com/s2/favicons?domain_url=")) return false;
+    if (!append_pct_encoded(out, cap, &pos, page_url, false)) return false;
+    if (!append_str(out, cap, &pos, "&sz=64")) return false;
+    return true;
+}
+
+/* ---------------- UTF-8 / wide helpers & local disk cache path ---------------- */
 
 static bool wide_to_utf8(const wchar_t *w, char *out, size_t cap) {
     if (!w || !out || cap == 0) return false;
@@ -293,6 +716,85 @@ static bool utf8_to_wide(const char *s, wchar_t *out, size_t cap) {
         return false;
     }
     return true;
+}
+
+static uint32_t fnv1a_ci32(const char *s) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        h ^= (uint32_t)tolower(*p);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void init_disk_cache_dir(app_icon_cache *c) {
+    wchar_t local_app[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+
+    wchar_t app_dir[MAX_PATH];
+    wchar_t app_name_w[64];
+    if (!utf8_to_wide(APP_NAME, app_name_w, sizeof app_name_w / sizeof app_name_w[0])) return;
+
+    int w1 = _snwprintf(app_dir, MAX_PATH, L"%ls\\%ls", local_app, app_name_w);
+    if (w1 <= 0 || w1 >= MAX_PATH) return;
+    CreateDirectoryW(app_dir, NULL);
+
+    int w2 = _snwprintf(c->cache_dir, MAX_PATH, L"%ls\\icons", app_dir);
+    if (w2 <= 0 || w2 >= MAX_PATH) return;
+    CreateDirectoryW(c->cache_dir, NULL);
+    c->has_cache_dir = true;
+}
+
+static bool build_pkg_cache_path(const app_icon_cache *c, const char *pkg_id,
+                                 wchar_t *out, size_t cap) {
+    if (!c->has_cache_dir || !pkg_id || !pkg_id[0] || !out || cap == 0) return false;
+    wchar_t safe[96];
+    size_t j = 0;
+    bool sanitized = false;
+    for (const char *p = pkg_id; *p; ++p) {
+        unsigned char ch = (unsigned char)*p;
+        if (j + 1 >= 80) {
+            sanitized = true;
+            break;
+        }
+        if (isalnum(ch) || ch == '.' || ch == '-' || ch == '_') {
+            safe[j++] = (wchar_t)tolower(ch);
+        } else {
+            safe[j++] = L'_';
+            sanitized = true;
+        }
+    }
+    safe[j] = L'\0';
+    if (j == 0) return false;
+
+    int n = 0;
+    if (sanitized) {
+        n = _snwprintf(out, cap, L"%ls\\id_%ls_%08x.img", c->cache_dir, safe, fnv1a_ci32(pkg_id));
+    } else {
+        n = _snwprintf(out, cap, L"%ls\\id_%ls.img", c->cache_dir, safe);
+    }
+    return n > 0 && (size_t)n < cap;
+}
+
+static void save_cache_file_atomic(const wchar_t *disk_path, const uint8_t *bytes, size_t len) {
+    if (!disk_path || !disk_path[0] || !bytes || len == 0) return;
+    wchar_t tmp_path[MAX_PATH];
+    int n = _snwprintf(tmp_path, MAX_PATH, L"%ls.%lu.tmp",
+                       disk_path, (unsigned long)GetCurrentThreadId());
+    if (n <= 0 || n >= MAX_PATH) return;
+
+    FILE *f = _wfopen(tmp_path, L"wb");
+    if (!f) return;
+    size_t wrote = fwrite(bytes, 1, len, f);
+    fclose(f);
+    if (wrote == len) {
+        if (!MoveFileExW(tmp_path, disk_path, MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(tmp_path);
+        }
+    } else {
+        DeleteFileW(tmp_path);
+    }
 }
 
 /* ---------------- Local Windows Icon Index Builder ---------------- */
@@ -666,6 +1168,26 @@ static bool decode_image_file_rgba48(IWICImagingFactory *factory, const wchar_t 
     return ok;
 }
 
+static bool decode_image_memory_rgba48(IWICImagingFactory *factory,
+                                       const uint8_t *bytes, size_t len,
+                                       uint8_t out_rgba[ICON_RGBA_BYTES]) {
+    if (!factory || !bytes || len == 0 || len > ICON_HTTP_MAX_BYTES) return false;
+    IWICStream *stream = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    bool ok = false;
+    if (SUCCEEDED(IWICImagingFactory_CreateStream(factory, &stream))) {
+        if (SUCCEEDED(IWICStream_InitializeFromMemory(stream, (BYTE *)bytes, (DWORD)len))) {
+            if (SUCCEEDED(IWICImagingFactory_CreateDecoderFromStream(
+                    factory, (IStream *)stream, NULL, WICDecodeMetadataCacheOnDemand, &decoder))) {
+                ok = wic_decoder_best_frame_to_rgba48(factory, decoder, out_rgba);
+                IWICBitmapDecoder_Release(decoder);
+            }
+        }
+        IWICStream_Release(stream);
+    }
+    return ok;
+}
+
 static bool extract_hicon_rgba48(IWICImagingFactory *factory, const wchar_t *wpath,
                                  int icon_index, uint8_t out_rgba[ICON_RGBA_BYTES]) {
     if (!factory || !wpath || !wpath[0]) return false;
@@ -1017,9 +1539,476 @@ static bool resolve_local_icon(app_icon_cache *c, IWICImagingFactory *factory,
     return false;
 }
 
-/* ---------------- Worker Thread ---------------- */
+/* ---------------- Remote Icon Resolution (Discover Search Results) ---------------- */
 
-static DWORD WINAPI icon_worker_main(LPVOID param) {
+static HINTERNET open_icon_http_session(void) {
+    wchar_t ua_w[128];
+    const wchar_t *ua = utf8_to_wide(APP_NAME "/" APP_VERSION, ua_w,
+                                     sizeof ua_w / sizeof ua_w[0]) ? ua_w : L"WinKit/1.0";
+    HINTERNET session = NULL;
+#ifdef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session && GetLastError() == ERROR_INVALID_PARAMETER) {
+        session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+#else
+    session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+#endif
+    if (session) {
+        WinHttpSetTimeouts(session, 3000, 3000, 4000, 4000);
+    }
+    return session;
+}
+
+static bool http_get_https_bytes(app_icon_cache *c, int worker_idx, HINTERNET session,
+                                 const char *url_utf8, size_t max_bytes,
+                                 uint8_t **bytes_out, size_t *len_out, DWORD *status_out) {
+    if (bytes_out) *bytes_out = NULL;
+    if (len_out) *len_out = 0;
+    if (status_out) *status_out = 0;
+    if (!c || !session || !url_utf8 || !url_utf8[0] || !bytes_out || !len_out) return false;
+
+    lock_cache(c);
+    bool aborted = c->shutdown;
+    unlock_cache(c);
+    if (aborted) return false;
+
+    wchar_t wide_url[ICON_URL_MAX];
+    if (!utf8_to_wide(url_utf8, wide_url, sizeof wide_url / sizeof wide_url[0])) return false;
+
+    wchar_t host[256] = { 0 };
+    wchar_t path[ICON_URL_MAX] = { 0 };
+    wchar_t extra[ICON_URL_MAX] = { 0 };
+    URL_COMPONENTSW parts;
+    memset(&parts, 0, sizeof parts);
+    parts.dwStructSize = sizeof parts;
+    parts.lpszHostName = host;
+    parts.dwHostNameLength = (DWORD)(sizeof host / sizeof host[0]);
+    parts.lpszUrlPath = path;
+    parts.dwUrlPathLength = (DWORD)(sizeof path / sizeof path[0]);
+    parts.lpszExtraInfo = extra;
+    parts.dwExtraInfoLength = (DWORD)(sizeof extra / sizeof extra[0]);
+
+    if (!WinHttpCrackUrl(wide_url, 0, 0, &parts) || !host[0] ||
+        parts.nScheme != INTERNET_SCHEME_HTTPS) {
+        return false;
+    }
+
+    wchar_t full_path[ICON_URL_MAX];
+    int pn = _snwprintf(full_path, sizeof full_path / sizeof full_path[0],
+                        L"%ls%ls", path[0] ? path : L"/", extra);
+    if (pn <= 0 || pn >= (int)(sizeof full_path / sizeof full_path[0])) return false;
+
+    HINTERNET connect = NULL;
+    HINTERNET request = NULL;
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    bool ok = false;
+
+    do {
+        connect = WinHttpConnect(session, host, parts.nPort, 0);
+        if (!connect) break;
+
+        request = WinHttpOpenRequest(connect, L"GET", full_path, NULL, WINHTTP_NO_REFERER,
+                                     WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (!request) break;
+
+        lock_cache(c);
+        if (c->shutdown) {
+            unlock_cache(c);
+            WinHttpCloseHandle(request);
+            request = NULL;
+            break;
+        }
+        c->remote_reqs[worker_idx] = request;
+        unlock_cache(c);
+
+        if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !WinHttpReceiveResponse(request, NULL)) {
+            break;
+        }
+
+        DWORD status = 0;
+        DWORD status_size = sizeof status;
+        if (!WinHttpQueryHeaders(request,
+                                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
+                                 WINHTTP_NO_HEADER_INDEX)) {
+            break;
+        }
+        if (status_out) *status_out = status;
+        if (status != 200) break;
+
+        size_t cap = 4096;
+        buf = malloc(cap + 1);
+        if (!buf) break;
+
+        bool read_err = false;
+        for (;;) {
+            lock_cache(c);
+            aborted = c->shutdown;
+            unlock_cache(c);
+            if (aborted) {
+                read_err = true;
+                break;
+            }
+
+            DWORD avail = 0;
+            if (!WinHttpQueryDataAvailable(request, &avail)) {
+                read_err = true;
+                break;
+            }
+            if (avail == 0) break;
+            if (len + (size_t)avail > max_bytes) {
+                read_err = true;
+                break;
+            }
+            if (len + (size_t)avail > cap) {
+                while (cap < len + (size_t)avail) cap *= 2;
+                if (cap > max_bytes) cap = max_bytes;
+                uint8_t *grown = realloc(buf, cap + 1);
+                if (!grown) {
+                    read_err = true;
+                    break;
+                }
+                buf = grown;
+            }
+            DWORD got = 0;
+            if (!WinHttpReadData(request, buf + len, avail, &got)) {
+                read_err = true;
+                break;
+            }
+            if (got == 0) break;
+            len += (size_t)got;
+        }
+        if (!read_err && len > 0) {
+            buf[len] = '\0';
+            ok = true;
+        }
+    } while (0);
+
+    close_worker_http_req(c, worker_idx);
+    if (connect) WinHttpCloseHandle(connect);
+
+    if (ok) {
+        *bytes_out = buf;
+        *len_out = len;
+        return true;
+    }
+    free(buf);
+    return false;
+}
+
+static bool download_and_decode_icon_url(app_icon_cache *c, int worker_idx, HINTERNET session,
+                                         IWICImagingFactory *factory, const char *url,
+                                         const wchar_t *disk_path,
+                                         uint8_t out_rgba[ICON_RGBA_BYTES]) {
+    uint8_t *bytes = NULL;
+    size_t len = 0;
+    DWORD status = 0;
+    if (!http_get_https_bytes(c, worker_idx, session, url, ICON_HTTP_MAX_BYTES,
+                              &bytes, &len, &status)) {
+        return false;
+    }
+
+    bool decoded = len > 32 && decode_image_memory_rgba48(factory, bytes, len, out_rgba);
+    if (decoded && disk_path && disk_path[0]) {
+        save_cache_file_atomic(disk_path, bytes, len);
+    }
+    free(bytes);
+    return decoded;
+}
+
+static bool resolve_msstore_icon(app_icon_cache *c, int worker_idx, HINTERNET session,
+                                 IWICImagingFactory *factory, const char *pkg_id,
+                                 const wchar_t *disk_path, uint8_t out_rgba[ICON_RGBA_BYTES]) {
+    char api_url[256];
+    int n = snprintf(api_url, sizeof api_url,
+                     "https://storeedgefd.dsx.mp.microsoft.com/v9.0/products/%s"
+                     "?market=US&locale=en-US&deviceFamily=Windows.Desktop",
+                     pkg_id);
+    if (n <= 0 || n >= (int)sizeof api_url) return false;
+
+    uint8_t *json_bytes = NULL;
+    size_t json_len = 0;
+    DWORD status = 0;
+    if (!http_get_https_bytes(c, worker_idx, session, api_url, ICON_HTTP_MAX_BYTES,
+                              &json_bytes, &json_len, &status)) {
+        return false;
+    }
+
+    char logo_url[ICON_URL_MAX];
+    bool has_logo = app_icons_parse_store_logo_url((const char *)json_bytes,
+                                                   logo_url, sizeof logo_url);
+    free(json_bytes);
+    if (!has_logo) return false;
+
+    return download_and_decode_icon_url(c, worker_idx, session, factory,
+                                        logo_url, disk_path, out_rgba);
+}
+
+static bool push_candidate_url(char list[][ICON_URL_MAX], size_t *count, size_t max_count,
+                               const char *url) {
+    if (!url || !url[0] || *count >= max_count) return false;
+    for (size_t i = 0; i < *count; ++i) {
+        if (strcmp(list[i], url) == 0) return false;
+    }
+    snprintf(list[*count], ICON_URL_MAX, "%s", url);
+    (*count)++;
+    return true;
+}
+
+static bool fetch_winget_manifest_urls(app_icon_cache *c, int worker_idx, HINTERNET session,
+                                       const char *pkg_id, const char *version,
+                                       char *pkg_url_out, size_t pkg_cap,
+                                       char *pub_url_out, size_t pub_cap) {
+    pkg_url_out[0] = '\0';
+    pub_url_out[0] = '\0';
+
+    char url[ICON_URL_MAX];
+    if (!app_icons_build_winget_manifest_url(pkg_id, version, "en-US", url, sizeof url)) {
+        return false;
+    }
+
+    uint8_t *yaml_bytes = NULL;
+    size_t yaml_len = 0;
+    DWORD status = 0;
+    if (http_get_https_bytes(c, worker_idx, session, url, ICON_HTTP_MAX_BYTES,
+                             &yaml_bytes, &yaml_len, &status)) {
+        app_icons_extract_yaml_field((const char *)yaml_bytes, "PackageUrl", pkg_url_out, pkg_cap);
+        app_icons_extract_yaml_field((const char *)yaml_bytes, "PublisherUrl", pub_url_out, pub_cap);
+        free(yaml_bytes);
+        if (pkg_url_out[0] != '\0' || pub_url_out[0] != '\0') return true;
+        /* Secondary en-US locale overrides often omit PackageUrl/PublisherUrl; check DefaultLocale. */
+    } else if (status != 404) {
+        return false;
+    }
+
+    /* Fall back to version/singleton manifest when default locale is non-en-US (e.g. zh-CN). */
+    if (!app_icons_build_winget_manifest_url(pkg_id, version, NULL, url, sizeof url)) {
+        return false;
+    }
+
+    if (!http_get_https_bytes(c, worker_idx, session, url, ICON_HTTP_MAX_BYTES,
+                              &yaml_bytes, &yaml_len, &status)) {
+        return false;
+    }
+
+    app_icons_extract_yaml_field((const char *)yaml_bytes, "PackageUrl", pkg_url_out, pkg_cap);
+    app_icons_extract_yaml_field((const char *)yaml_bytes, "PublisherUrl", pub_url_out, pub_cap);
+    if (pkg_url_out[0] || pub_url_out[0]) {
+        free(yaml_bytes);
+        return true;
+    }
+
+    char def_locale[32] = "";
+    bool has_loc = app_icons_extract_yaml_field((const char *)yaml_bytes, "DefaultLocale",
+                                                def_locale, sizeof def_locale);
+    free(yaml_bytes);
+    if (!has_loc || winget_str_eq_ci(def_locale, "en-US")) return false;
+
+    if (!app_icons_build_winget_manifest_url(pkg_id, version, def_locale, url, sizeof url)) {
+        return false;
+    }
+    if (!http_get_https_bytes(c, worker_idx, session, url, ICON_HTTP_MAX_BYTES,
+                              &yaml_bytes, &yaml_len, &status)) {
+        return false;
+    }
+    app_icons_extract_yaml_field((const char *)yaml_bytes, "PackageUrl", pkg_url_out, pkg_cap);
+    app_icons_extract_yaml_field((const char *)yaml_bytes, "PublisherUrl", pub_url_out, pub_cap);
+    free(yaml_bytes);
+    return pkg_url_out[0] != '\0' || pub_url_out[0] != '\0';
+}
+
+static bool resolve_winget_icon(app_icon_cache *c, int worker_idx, HINTERNET session,
+                                IWICImagingFactory *factory, const char *pkg_id,
+                                const char *version, const wchar_t *disk_path,
+                                uint8_t out_rgba[ICON_RGBA_BYTES]) {
+    char pkg_url[512] = "";
+    char pub_url[512] = "";
+    if (!fetch_winget_manifest_urls(c, worker_idx, session, pkg_id, version,
+                                    pkg_url, sizeof pkg_url, pub_url, sizeof pub_url)) {
+        return false;
+    }
+
+    char pkg_host[128] = "";
+    char pkg_gh_owner[64] = "";
+    char pub_host[128] = "";
+    char pub_gh_owner[64] = "";
+    app_icons_extract_url_target(pkg_url, pkg_host, sizeof pkg_host,
+                                 pkg_gh_owner, sizeof pkg_gh_owner);
+    app_icons_extract_url_target(pub_url, pub_host, sizeof pub_host,
+                                 pub_gh_owner, sizeof pub_gh_owner);
+
+    char candidates[6][ICON_URL_MAX];
+    size_t cand_count = 0;
+    char tmp[ICON_URL_MAX];
+
+    if (pkg_host[0] && !is_generic_hosting_domain(pkg_host)) {
+        if (app_icons_build_favicon_url(pkg_url, tmp, sizeof tmp)) {
+            push_candidate_url(candidates, &cand_count, 6, tmp);
+        }
+        if (snprintf(tmp, sizeof tmp, "https://icons.duckduckgo.com/ip3/%s.ico", pkg_host) < (int)sizeof tmp) {
+            push_candidate_url(candidates, &cand_count, 6, tmp);
+        }
+    }
+
+    if (pub_host[0] && !is_generic_hosting_domain(pub_host) &&
+        (!pkg_host[0] || !winget_str_eq_ci(pub_host, pkg_host))) {
+        if (app_icons_build_favicon_url(pub_url, tmp, sizeof tmp)) {
+            push_candidate_url(candidates, &cand_count, 6, tmp);
+        }
+        if (snprintf(tmp, sizeof tmp, "https://icons.duckduckgo.com/ip3/%s.ico", pub_host) < (int)sizeof tmp) {
+            push_candidate_url(candidates, &cand_count, 6, tmp);
+        }
+    }
+
+    const char *gh_owner = pkg_gh_owner[0] ? pkg_gh_owner : pub_gh_owner;
+    if (gh_owner[0]) {
+        if (snprintf(tmp, sizeof tmp, "https://github.com/%s.png?size=64", gh_owner) < (int)sizeof tmp) {
+            push_candidate_url(candidates, &cand_count, 6, tmp);
+        }
+    }
+
+    for (size_t i = 0; i < cand_count; ++i) {
+        if (download_and_decode_icon_url(c, worker_idx, session, factory,
+                                         candidates[i], disk_path, out_rgba)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool resolve_remote_icon(app_icon_cache *c, int worker_idx, HINTERNET session,
+                                IWICImagingFactory *factory, const char *pkg_id,
+                                const char *version, const char *source,
+                                uint8_t out_rgba[ICON_RGBA_BYTES]) {
+    if (!c || !factory || !pkg_id || !pkg_id[0]) return false;
+
+    wchar_t disk_path[MAX_PATH] = { 0 };
+    bool have_disk = build_pkg_cache_path(c, pkg_id, disk_path, MAX_PATH);
+    if (have_disk && GetFileAttributesW(disk_path) != INVALID_FILE_ATTRIBUTES) {
+        if (decode_image_file_rgba48(factory, disk_path, out_rgba)) return true;
+    }
+
+    if (!session) return false;
+    const wchar_t *save_path = have_disk ? disk_path : NULL;
+
+    if (app_icons_is_msstore_id(pkg_id, source)) {
+        return resolve_msstore_icon(c, worker_idx, session, factory, pkg_id, save_path, out_rgba);
+    }
+    return resolve_winget_icon(c, worker_idx, session, factory, pkg_id, version, save_path, out_rgba);
+}
+
+/* ---------------- Worker Threads ---------------- */
+
+static DWORD WINAPI remote_worker_main(LPVOID param) {
+    remote_worker_ctx *ctx = param;
+    app_icon_cache *c = ctx->cache;
+    int worker_idx = ctx->worker_index;
+
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IWICImagingFactory *factory = NULL;
+    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                &IID_IWICImagingFactory, (void **)&factory))) {
+        factory = NULL;
+    }
+    HINTERNET session = open_icon_http_session();
+
+    for (;;) {
+        WaitForSingleObject(c->ev_remote, INFINITE);
+
+        for (;;) {
+            size_t slot_idx = ICON_CACHE_CAP;
+            uint64_t best_prio = 0;
+            char pkg_id[WINGET_ID_MAX] = "";
+            char version[WINGET_VERSION_MAX] = "";
+            char source[WINGET_SOURCE_MAX] = "";
+
+            lock_cache(c);
+            if (c->shutdown) {
+                unlock_cache(c);
+                goto done;
+            }
+            for (size_t i = 0; i < c->slot_count; ++i) {
+                if (c->slots[i].state == ICON_STATE_PENDING_REMOTE &&
+                    (slot_idx >= ICON_CACHE_CAP || c->slots[i].priority >= best_prio)) {
+                    slot_idx = i;
+                    best_prio = c->slots[i].priority;
+                }
+            }
+            if (slot_idx < ICON_CACHE_CAP) {
+                icon_slot *slot = &c->slots[slot_idx];
+                slot->state = ICON_STATE_RESOLVING_REMOTE;
+                snprintf(pkg_id, sizeof pkg_id, "%s", slot->pkg_id);
+                snprintf(version, sizeof version, "%s", slot->version);
+                snprintf(source, sizeof source, "%s", slot->source);
+                c->remote_active++;
+            } else {
+                ResetEvent(c->ev_remote);
+            }
+            unlock_cache(c);
+
+            if (slot_idx >= ICON_CACHE_CAP) break;
+
+            uint8_t *rgba = NULL;
+            bool got_remote = false;
+            if (factory) {
+                rgba = malloc(ICON_RGBA_BYTES);
+                if (rgba) {
+                    got_remote = resolve_remote_icon(c, worker_idx, session, factory,
+                                                     pkg_id, version, source, rgba);
+                    if (!got_remote) {
+                        free(rgba);
+                        rgba = NULL;
+                    }
+                }
+            }
+
+            lock_cache(c);
+            c->remote_active--;
+            if (!c->shutdown && slot_idx < c->slot_count) {
+                icon_slot *slot = &c->slots[slot_idx];
+                if (slot->state == ICON_STATE_RESOLVING_REMOTE) {
+                    if (got_remote) {
+                        free(slot->rgba);
+                        slot->rgba = rgba;
+                        rgba = NULL;
+                        slot->from_local = false;
+                        slot->state = ICON_STATE_DECODED;
+                    } else {
+                        slot->state = ICON_STATE_NONE;
+                    }
+                }
+            }
+            unlock_cache(c);
+            free(rgba);
+        }
+    }
+
+done:
+    close_worker_http_req(c, worker_idx);
+    if (session) WinHttpCloseHandle(session);
+    if (factory) IWICImagingFactory_Release(factory);
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+    return 0;
+}
+
+static void ensure_remote_workers_locked(app_icon_cache *c) {
+    if (c->remote_started || c->shutdown || c->screenshot_mode || !c->ev_remote) return;
+    c->remote_started = true;
+    for (int i = 0; i < ICON_REMOTE_WORKERS; ++i) {
+        c->remote_ctx[i].cache = c;
+        c->remote_ctx[i].worker_index = i;
+        c->th_remote[i] = CreateThread(NULL, 0, remote_worker_main, &c->remote_ctx[i], 0, NULL);
+    }
+}
+
+static DWORD WINAPI local_worker_main(LPVOID param) {
     app_icon_cache *c = param;
     HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     IWICImagingFactory *factory = NULL;
@@ -1030,36 +2019,44 @@ static DWORD WINAPI icon_worker_main(LPVOID param) {
     }
 
     for (;;) {
-        WaitForSingleObject(c->ev_work, INFINITE);
+        WaitForSingleObject(c->ev_local, INFINITE);
 
         for (;;) {
             bool do_index = false;
+            bool only_local_upgrade = false;
             size_t slot_idx = ICON_CACHE_CAP;
+            uint64_t best_prio = 0;
             char pkg_id[WINGET_ID_MAX] = "";
             char name[WINGET_NAME_MAX] = "";
 
             lock_cache(c);
             if (c->shutdown) {
-                c->worker_busy = false;
+                c->local_busy = false;
                 unlock_cache(c);
                 goto done;
             }
             if (!c->index_built || c->index_dirty) {
                 do_index = true;
                 c->index_dirty = false;
-                c->worker_busy = true;
+                c->local_busy = true;
             } else {
                 for (size_t i = 0; i < c->slot_count; ++i) {
-                    if (c->slots[i].state == ICON_STATE_PENDING) {
-                        slot_idx = i;
-                        snprintf(pkg_id, sizeof pkg_id, "%s", c->slots[i].pkg_id);
-                        snprintf(name, sizeof name, "%s", c->slots[i].name);
-                        c->worker_busy = true;
-                        break;
+                    if (c->slots[i].state == ICON_STATE_PENDING_LOCAL || c->slots[i].retry_local) {
+                        if (slot_idx >= ICON_CACHE_CAP || c->slots[i].priority >= best_prio) {
+                            slot_idx = i;
+                            best_prio = c->slots[i].priority;
+                        }
                     }
                 }
-                if (slot_idx >= ICON_CACHE_CAP) {
-                    c->worker_busy = false;
+                if (slot_idx < ICON_CACHE_CAP) {
+                    icon_slot *slot = &c->slots[slot_idx];
+                    only_local_upgrade = (slot->state != ICON_STATE_PENDING_LOCAL && slot->retry_local);
+                    slot->retry_local = false;
+                    snprintf(pkg_id, sizeof pkg_id, "%s", slot->pkg_id);
+                    snprintf(name, sizeof name, "%s", slot->name);
+                    c->local_busy = true;
+                } else {
+                    c->local_busy = false;
                 }
             }
             unlock_cache(c);
@@ -1075,13 +2072,13 @@ static DWORD WINAPI icon_worker_main(LPVOID param) {
             if (slot_idx >= ICON_CACHE_CAP) break;
 
             uint8_t *rgba = NULL;
-            bool got_any = false;
+            bool got_local = false;
 
             if (factory) {
                 rgba = malloc(ICON_RGBA_BYTES);
                 if (rgba) {
-                    got_any = resolve_local_icon(c, factory, pkg_id, name, rgba);
-                    if (!got_any) {
+                    got_local = resolve_local_icon(c, factory, pkg_id, name, rgba);
+                    if (!got_local) {
                         free(rgba);
                         rgba = NULL;
                     }
@@ -1091,13 +2088,20 @@ static DWORD WINAPI icon_worker_main(LPVOID param) {
             lock_cache(c);
             if (!c->shutdown && slot_idx < c->slot_count) {
                 icon_slot *slot = &c->slots[slot_idx];
-                if (got_any) {
+                if (got_local) {
                     free(slot->rgba);
                     slot->rgba = rgba;
                     rgba = NULL;
+                    slot->from_local = true;
                     slot->state = ICON_STATE_DECODED;
-                } else {
-                    slot->state = ICON_STATE_NONE;
+                } else if (!only_local_upgrade) {
+                    if (slot->allow_remote) {
+                        slot->state = ICON_STATE_PENDING_REMOTE;
+                        ensure_remote_workers_locked(c);
+                        if (c->ev_remote) SetEvent(c->ev_remote);
+                    } else {
+                        slot->state = ICON_STATE_NONE;
+                    }
                 }
             }
             unlock_cache(c);
@@ -1120,34 +2124,55 @@ app_icon_cache *app_icons_create(bool screenshot_mode) {
     c->screenshot_mode = screenshot_mode;
 
     if (!screenshot_mode) {
+        init_disk_cache_dir(c);
         c->index_dirty = true;
-        c->ev_work = CreateEventW(NULL, FALSE, FALSE, NULL);
-        if (!c->ev_work) {
+        c->ev_local = CreateEventW(NULL, FALSE, FALSE, NULL);
+        c->ev_remote = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!c->ev_local || !c->ev_remote) {
             app_icons_destroy(c);
             return NULL;
         }
-        c->th_worker = CreateThread(NULL, 0, icon_worker_main, c, 0, NULL);
-        if (!c->th_worker) {
+        c->th_local = CreateThread(NULL, 0, local_worker_main, c, 0, NULL);
+        if (!c->th_local) {
             app_icons_destroy(c);
             return NULL;
         }
-        SetEvent(c->ev_work);
+        SetEvent(c->ev_local);
     }
     return c;
 }
 
 void app_icons_destroy(app_icon_cache *cache) {
     if (!cache) return;
+    HINTERNET reqs[ICON_REMOTE_WORKERS] = { 0 };
     lock_cache(cache);
     cache->shutdown = true;
+    for (int i = 0; i < ICON_REMOTE_WORKERS; ++i) {
+        reqs[i] = cache->remote_reqs[i];
+        cache->remote_reqs[i] = NULL;
+    }
+    if (cache->ev_local) SetEvent(cache->ev_local);
+    if (cache->ev_remote) SetEvent(cache->ev_remote);
     unlock_cache(cache);
 
-    if (cache->ev_work) SetEvent(cache->ev_work);
-    if (cache->th_worker) {
-        WaitForSingleObject(cache->th_worker, INFINITE);
-        CloseHandle(cache->th_worker);
+    for (int i = 0; i < ICON_REMOTE_WORKERS; ++i) {
+        if (reqs[i]) WinHttpCloseHandle(reqs[i]);
     }
-    if (cache->ev_work) CloseHandle(cache->ev_work);
+
+    HANDLE threads[1 + ICON_REMOTE_WORKERS];
+    DWORD tcount = 0;
+    if (cache->th_local) threads[tcount++] = cache->th_local;
+    for (int i = 0; i < ICON_REMOTE_WORKERS; ++i) {
+        if (cache->th_remote[i]) threads[tcount++] = cache->th_remote[i];
+    }
+    if (tcount > 0) {
+        WaitForMultipleObjects(tcount, threads, TRUE, INFINITE);
+    }
+    for (DWORD i = 0; i < tcount; ++i) {
+        CloseHandle(threads[i]);
+    }
+    if (cache->ev_local) CloseHandle(cache->ev_local);
+    if (cache->ev_remote) CloseHandle(cache->ev_remote);
 
     for (size_t i = 0; i < cache->slot_count; ++i) {
         free(cache->slots[i].rgba);
@@ -1162,21 +2187,51 @@ void app_icons_refresh_index(app_icon_cache *cache) {
     lock_cache(cache);
     cache->index_dirty = true;
     for (size_t i = 0; i < cache->slot_count; ++i) {
-        if (cache->slots[i].state == ICON_STATE_NONE) {
-            cache->slots[i].state = ICON_STATE_PENDING;
+        icon_slot *slot = &cache->slots[i];
+        if (!slot->from_local &&
+            (slot->state == ICON_STATE_NONE || slot->state == ICON_STATE_READY)) {
+            slot->retry_local = true;
         }
     }
+    if (cache->ev_local) SetEvent(cache->ev_local);
     unlock_cache(cache);
-    if (cache->ev_work) SetEvent(cache->ev_work);
+}
+
+static bool has_pending_work_locked(const app_icon_cache *cache) {
+    if (cache->local_busy || !cache->index_built || cache->index_dirty || cache->remote_active > 0) {
+        return true;
+    }
+    for (size_t i = 0; i < cache->slot_count; ++i) {
+        const icon_slot *slot = &cache->slots[i];
+        if (slot->state == ICON_STATE_PENDING_LOCAL ||
+            slot->state == ICON_STATE_PENDING_REMOTE ||
+            slot->state == ICON_STATE_RESOLVING_REMOTE ||
+            slot->state == ICON_STATE_DECODED ||
+            slot->retry_local) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool app_icons_is_busy(app_icon_cache *cache) {
+    if (!cache || cache->screenshot_mode) return false;
+    lock_cache(cache);
+    bool busy = has_pending_work_locked(cache);
+    unlock_cache(cache);
+    return busy;
 }
 
 void app_icons_poll(app_icon_cache *cache, cui_ctx *ui) {
     if (!cache || !ui || cache->screenshot_mode) return;
 
     int uploaded = 0;
-    bool more_pending = false;
+    size_t count = 0;
+    lock_cache(cache);
+    count = cache->slot_count;
+    unlock_cache(cache);
 
-    for (size_t i = 0; i < cache->slot_count; ++i) {
+    for (size_t i = 0; i < count; ++i) {
         uint8_t *rgba = NULL;
         cui_texture old_tex = 0;
 
@@ -1186,8 +2241,6 @@ void app_icons_poll(app_icon_cache *cache, cui_ctx *ui) {
             rgba = slot->rgba;
             slot->rgba = NULL;
             old_tex = slot->tex;
-        } else if (slot->state == ICON_STATE_DECODED || slot->state == ICON_STATE_PENDING) {
-            more_pending = true;
         }
         unlock_cache(cache);
 
@@ -1198,14 +2251,16 @@ void app_icons_poll(app_icon_cache *cache, cui_ctx *ui) {
 
             lock_cache(cache);
             cache->slots[i].tex = tex;
-            cache->slots[i].state = tex ? ICON_STATE_READY : ICON_STATE_NONE;
+            if (!cache->slots[i].rgba) {
+                cache->slots[i].state = tex ? ICON_STATE_READY : ICON_STATE_NONE;
+            }
             unlock_cache(cache);
             ++uploaded;
         }
     }
 
     lock_cache(cache);
-    bool busy = cache->worker_busy || !cache->index_built || cache->index_dirty || more_pending;
+    bool busy = has_pending_work_locked(cache);
     unlock_cache(cache);
 
     if (uploaded > 0) {
@@ -1216,18 +2271,43 @@ void app_icons_poll(app_icon_cache *cache, cui_ctx *ui) {
     }
 }
 
-cui_texture app_icons_get(app_icon_cache *cache, const char *pkg_id,
-                          const char *name) {
+static cui_texture icons_get_internal(app_icon_cache *cache, const char *pkg_id,
+                                      const char *name, const char *version,
+                                      const char *source, bool allow_remote) {
     if (!cache || cache->screenshot_mode || !pkg_id || !pkg_id[0]) return 0;
 
     cui_texture tex = 0;
-    bool wake = false;
 
     lock_cache(cache);
     for (size_t i = 0; i < cache->slot_count; ++i) {
         icon_slot *slot = &cache->slots[i];
         if (winget_str_eq_ci(slot->pkg_id, pkg_id)) {
             tex = slot->tex;
+            if (version && version[0] && !slot->version[0]) {
+                snprintf(slot->version, sizeof slot->version, "%s", version);
+            }
+            if (source && source[0] && !slot->source[0]) {
+                snprintf(slot->source, sizeof slot->source, "%s", source);
+            }
+            if (allow_remote && !slot->allow_remote) {
+                slot->allow_remote = true;
+                if (slot->state == ICON_STATE_NONE) {
+                    slot->priority = ++cache->priority_clock;
+                    if (slot->retry_local) {
+                        slot->retry_local = false;
+                        slot->state = ICON_STATE_PENDING_LOCAL;
+                        if (cache->ev_local) SetEvent(cache->ev_local);
+                    } else {
+                        slot->state = ICON_STATE_PENDING_REMOTE;
+                        ensure_remote_workers_locked(cache);
+                        if (cache->ev_remote) SetEvent(cache->ev_remote);
+                    }
+                }
+            } else if (allow_remote &&
+                       (slot->state == ICON_STATE_PENDING_LOCAL ||
+                        slot->state == ICON_STATE_PENDING_REMOTE)) {
+                slot->priority = ++cache->priority_clock;
+            }
             unlock_cache(cache);
             return tex;
         }
@@ -1238,11 +2318,28 @@ cui_texture app_icons_get(app_icon_cache *cache, const char *pkg_id,
         memset(slot, 0, sizeof *slot);
         snprintf(slot->pkg_id, sizeof slot->pkg_id, "%s", pkg_id);
         snprintf(slot->name, sizeof slot->name, "%s", (name && name[0]) ? name : pkg_id);
-        slot->state = ICON_STATE_PENDING;
-        wake = true;
+        if (version && version[0]) {
+            snprintf(slot->version, sizeof slot->version, "%s", version);
+        }
+        if (source && source[0]) {
+            snprintf(slot->source, sizeof slot->source, "%s", source);
+        }
+        slot->allow_remote = allow_remote;
+        slot->state = ICON_STATE_PENDING_LOCAL;
+        slot->priority = ++cache->priority_clock;
+        if (cache->ev_local) SetEvent(cache->ev_local);
     }
     unlock_cache(cache);
-
-    if (wake && cache->ev_work) SetEvent(cache->ev_work);
     return 0;
+}
+
+cui_texture app_icons_get(app_icon_cache *cache, const char *pkg_id,
+                          const char *name) {
+    return icons_get_internal(cache, pkg_id, name, NULL, NULL, false);
+}
+
+cui_texture app_icons_get_discover(app_icon_cache *cache, const char *pkg_id,
+                                   const char *name, const char *version,
+                                   const char *source) {
+    return icons_get_internal(cache, pkg_id, name, version, source, true);
 }

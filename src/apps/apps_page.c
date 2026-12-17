@@ -369,10 +369,7 @@ static void draw_search_input(apps_page_state *page, cui_ctx *ui, const char *id
     if (flags_out) *flags_out = flags;
 }
 
-static void draw_app_icon(apps_page_state *page, cui_ctx *ui,
-                          const char *pkg_id, const char *name,
-                          float size) {
-    cui_texture tex = app_icons_get(page->icons, pkg_id, name);
+static void draw_icon_texture(cui_ctx *ui, cui_texture tex, float size) {
     float radius = 5.0f;
     if (tex) {
         cui_image(ui, tex, .width = CUI_PX(size), .height = CUI_PX(size), .radius = radius);
@@ -383,6 +380,20 @@ static void draw_app_icon(apps_page_state *page, cui_ctx *ui,
             cui_icon(ui, CUI_ICON_PACKAGE, size * 0.56f, CUI_COLOR_TEXT_MUTED);
         }
     }
+}
+
+static void draw_app_icon(apps_page_state *page, cui_ctx *ui,
+                          const char *pkg_id, const char *name,
+                          float size) {
+    draw_icon_texture(ui, app_icons_get(page->icons, pkg_id, name), size);
+}
+
+static void draw_discover_icon(apps_page_state *page, cui_ctx *ui,
+                               const winget_package *pkg, float size) {
+    draw_icon_texture(ui,
+                      app_icons_get_discover(page->icons, pkg->id, pkg->name,
+                                             pkg->version, pkg->source),
+                      size);
 }
 
 /* ---------------- Tab 1: Installed Apps ---------------- */
@@ -539,7 +550,7 @@ static void draw_installed_tab(apps_page_state *page, cui_ctx *ui, app_chrome *c
 
             /* Col 0: Name */
             cui_data_grid_cell(ui);
-            draw_app_icon(page, ui, p->id, p->name, 22.0f);
+            draw_discover_icon(page, ui, p, 22.0f);
             cui_text(ui, p->name, .nowrap = true, .width = CUI_FILL);
             if (p->available[0]) {
                 cui_badge(ui, "Update", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
@@ -730,7 +741,7 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
 
             /* Col 0: Name */
             cui_data_grid_cell(ui);
-            draw_app_icon(page, ui, p->id, p->name, 22.0f);
+            draw_discover_icon(page, ui, p, 22.0f);
             cui_text(ui, p->name, .nowrap = true, .width = CUI_FILL);
             if (p->explicit_target) {
                 cui_badge(ui, "Explicit", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
@@ -909,7 +920,7 @@ static void draw_discover_tab(apps_page_state *page, cui_ctx *ui, bool narrow) {
 
             /* Col 0: Name */
             cui_data_grid_cell(ui);
-            draw_app_icon(page, ui, p->id, p->name, 22.0f);
+            draw_discover_icon(page, ui, p, 22.0f);
             cui_text(ui, p->name, .nowrap = true, .width = CUI_FILL);
 
             /* Col 1: ID */
@@ -1304,6 +1315,10 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
 
         /* Docked collapsible activity queue & live output drawer */
         draw_output_drawer(page, ui);
+    }
+
+    if (page->icons && app_icons_is_busy(page->icons)) {
+        cui_request_wakeup(ui, 0.08f);
     }
 }
 
