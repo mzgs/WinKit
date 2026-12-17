@@ -73,6 +73,11 @@ typedef struct {
         int64_t last_checked;
     } updates;
 
+    /* Persisted System Info one-time setup flags. */
+    struct {
+        bool pawnio_auto_install_attempted;
+    } sysinfo;
+
     /* Configurable action keybindings (built-in + app-registered). */
     app_keybinding keybindings[APP_MAX_KEYBINDINGS];
     int keybinding_count;

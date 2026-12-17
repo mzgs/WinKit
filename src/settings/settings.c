@@ -411,6 +411,15 @@ static bool load_settings(app_settings *settings, const char *override, bool sta
         }
     }
 
+    yyjson_val *sysinfo = yyjson_obj_get(root, "sysinfo");
+    if (yyjson_is_obj(sysinfo)) {
+        yyjson_val *pio = yyjson_obj_get(sysinfo, "pawnio_auto_install_attempted");
+        if (yyjson_is_bool(pio)) {
+            loaded.sysinfo.pawnio_auto_install_attempted = yyjson_get_bool(pio);
+            applied = true;
+        }
+    }
+
     yyjson_val *keybindings = yyjson_obj_get(root, "keybindings");
     if (yyjson_is_obj(keybindings)) {
         size_t idx = 0, max = 0;
@@ -505,6 +514,12 @@ bool app_settings_save(const app_settings *settings, const char *override) {
         ok = yyjson_mut_obj_add_sint(doc, updates, "last_checked", settings->updates.last_checked);
     }
     ok = ok && yyjson_mut_obj_add_val(doc, root, "updates", updates);
+
+    yyjson_mut_val *sysinfo = ok ? yyjson_mut_obj(doc) : NULL;
+    ok = ok && sysinfo &&
+        yyjson_mut_obj_add_bool(doc, sysinfo, "pawnio_auto_install_attempted",
+                                settings->sysinfo.pawnio_auto_install_attempted) &&
+        yyjson_mut_obj_add_val(doc, root, "sysinfo", sysinfo);
 
     yyjson_mut_val *keybindings = ok ? yyjson_mut_obj(doc) : NULL;
     ok = ok && keybindings && yyjson_mut_obj_add_val(doc, root, "keybindings", keybindings);

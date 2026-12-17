@@ -26,13 +26,45 @@ function(app_escape_rc out_var value)
 endfunction()
 
 include(FetchContent)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 FetchContent_Declare(cui
     GIT_REPOSITORY https://github.com/mzgs/Better-C-UI.git
     GIT_TAG afff67e5a15b775f87f7a47b8d4eacf754b7ffd9)
 FetchContent_Declare(yyjson
     GIT_REPOSITORY https://github.com/ibireme/yyjson.git
     GIT_TAG 6447536015f3d600f3d65323b10976103b337ca7)
-FetchContent_MakeAvailable(yyjson)
+FetchContent_Declare(pawnio_modules
+    URL https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip
+    URL_HASH SHA256=09698897CE19B92F1043A2E322CFCF0B1FE823E0B576971B178A65244FB0AF9D)
+FetchContent_MakeAvailable(yyjson pawnio_modules)
+
+function(winkit_embed_bin bin_path var_name out_var)
+    file(READ "${bin_path}" _hex HEX)
+    string(LENGTH "${_hex}" _hex_len)
+    math(EXPR _byte_len "${_hex_len} / 2")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _bytes "${_hex}")
+    string(REGEX REPLACE "((0x[0-9a-f][0-9a-f],){16})" "    \\1\n" _bytes "${_bytes}")
+    set(${out_var}
+        "static const unsigned char ${var_name}[${_byte_len}] = {\n${_bytes}\n};\n"
+        PARENT_SCOPE)
+endfunction()
+
+set(_pawnio_hdr "${CMAKE_CURRENT_BINARY_DIR}/generated/pawnio_modules.h")
+if(NOT EXISTS "${_pawnio_hdr}" OR "${pawnio_modules_SOURCE_DIR}/IntelMSR.bin" IS_NEWER_THAN "${_pawnio_hdr}")
+    winkit_embed_bin("${pawnio_modules_SOURCE_DIR}/IntelMSR.bin" k_pawnio_intel_msr _pawnio_intel_c)
+    winkit_embed_bin("${pawnio_modules_SOURCE_DIR}/AMDFamily17.bin" k_pawnio_amd_fam17 _pawnio_amd_c)
+    winkit_embed_bin("${pawnio_modules_SOURCE_DIR}/AppleT2Smc.bin" k_pawnio_apple_t2_smc _pawnio_smc_c)
+    file(WRITE "${_pawnio_hdr}"
+        "#ifndef WINKIT_PAWNIO_MODULES_H\n"
+        "#define WINKIT_PAWNIO_MODULES_H\n\n"
+        "/* Signed official modules from namazso/PawnIO.Modules v0.2.12 (LGPL-2.1) */\n"
+        "${_pawnio_intel_c}\n"
+        "${_pawnio_amd_c}\n"
+        "${_pawnio_smc_c}\n"
+        "#endif\n")
+endif()
 if(NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
     # Work around Better-C-UI passing "/" to file(RELATIVE_PATH) on Windows.
     if(CMAKE_INSTALL_LIBDIR)
@@ -98,8 +130,17 @@ add_library(app_drivers STATIC
 target_include_directories(app_drivers PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers")
 target_link_libraries(app_drivers PUBLIC app_chrome PRIVATE app_common setupapi cfgmgr32 advapi32 ole32 oleaut32 shell32 uuid)
 
+add_library(app_sysinfo STATIC
+    src/sysinfo/sysinfo_model.c
+    src/sysinfo/sysinfo_pawnio.c
+    src/sysinfo/sysinfo_thermal.c
+    src/sysinfo/sysinfo_service.c
+    src/sysinfo/sysinfo_page.c)
+target_include_directories(app_sysinfo PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/sysinfo")
+target_link_libraries(app_sysinfo PUBLIC app_chrome PRIVATE app_common yyjson setupapi advapi32 powrprof iphlpapi ws2_32 netapi32 user32 ole32 oleaut32 wbemuuid shell32)
+
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_apps app_drivers app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_apps app_drivers app_sysinfo app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -160,6 +201,10 @@ if(BUILD_TESTING)
     add_executable(drivers_tests tests/drivers_tests.c)
     target_link_libraries(drivers_tests PRIVATE app_drivers app_common)
     add_test(NAME drivers_tests COMMAND drivers_tests)
+
+    add_executable(sysinfo_tests tests/sysinfo_tests.c)
+    target_link_libraries(sysinfo_tests PRIVATE app_sysinfo app_common)
+    add_test(NAME sysinfo_tests COMMAND sysinfo_tests)
 
     add_test(NAME window_smoke COMMAND ${CMAKE_COMMAND} -E env
         "CUI_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window-smoke.png"

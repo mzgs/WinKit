@@ -4,6 +4,7 @@
 #include "app_chrome.h"
 #include "apps_page.h"
 #include "drivers_page.h"
+#include "sysinfo_page.h"
 #include <ctype.h>
 
 #define SIDEBAR_NARROW_BREAKPOINT 640.0f
@@ -14,6 +15,7 @@ typedef enum {
     APP_PAGE_CLEANER,
     APP_PAGE_DRIVERS,
     APP_PAGE_REMOVE_BLOAT,
+    APP_PAGE_SYSTEM_INFO,
     APP_PAGE_COUNT,
 } app_page;
 
@@ -49,6 +51,11 @@ static const app_page_info k_pages[APP_PAGE_COUNT] = {
         .icon = CUI_ICON_TRASH_2,
         .description = "Remove preinstalled apps and unwanted components.",
     },
+    {
+        .label = "System Info",
+        .icon = CUI_ICON_MONITOR,
+        .description = "Inspect hardware specs, storage, network, and Windows details.",
+    },
 };
 
 typedef struct app_state app_state;
@@ -62,6 +69,7 @@ struct app_state {
     app_chrome chrome;
     apps_page_state apps;
     drivers_page_state drivers;
+    sysinfo_page_state sysinfo;
     app_page active_page;
     bool sidebar_collapsed;
     bool drawer_open;
@@ -86,6 +94,9 @@ static app_page resolve_initial_page(const char *name) {
     if (page_name_eq_ci(name, "drivers")) return APP_PAGE_DRIVERS;
     if (page_name_eq_ci(name, "bloat") || page_name_eq_ci(name, "remove-bloat"))
         return APP_PAGE_REMOVE_BLOAT;
+    if (page_name_eq_ci(name, "sysinfo") || page_name_eq_ci(name, "system-info") ||
+        page_name_eq_ci(name, "system_info") || page_name_eq_ci(name, "system"))
+        return APP_PAGE_SYSTEM_INFO;
     return APP_PAGE_APPS;
 }
 
@@ -104,7 +115,11 @@ static void select_page(app_state *app, cui_ctx *ui, app_page page) {
 
 static void on_save(cui_ctx *ui, void *user) {
     app_state *app = user;
-    app_chrome_notify(&app->chrome, ui, "Save triggered.", CUI_TONE_SUCCESS);
+    if (app->active_page == APP_PAGE_SYSTEM_INFO) {
+        sysinfo_page_trigger_export(&app->sysinfo, ui, &app->chrome);
+    } else {
+        app_chrome_notify(&app->chrome, ui, "Save triggered.", CUI_TONE_SUCCESS);
+    }
 }
 
 static void on_find(cui_ctx *ui, void *user) {
@@ -113,6 +128,8 @@ static void on_find(cui_ctx *ui, void *user) {
         apps_page_focus_search(&app->apps);
     } else if (app->active_page == APP_PAGE_DRIVERS) {
         drivers_page_focus_search(&app->drivers);
+    } else if (app->active_page == APP_PAGE_SYSTEM_INFO) {
+        sysinfo_page_focus_search(&app->sysinfo);
     } else {
         app_chrome_notify(&app->chrome, ui, "Find triggered.", CUI_TONE_INFO);
     }
@@ -150,6 +167,7 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
     }
     apps_page_provide_palette_commands(&app->apps, builder);
     drivers_page_provide_palette_commands(&app->drivers, builder);
+    sysinfo_page_provide_palette_commands(&app->sysinfo, builder);
 }
 
 static const char *sidebar_shortcut_label(const app_state *app, cui_ctx *ui) {
@@ -205,13 +223,20 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
         cui_separator(ui);
         if (app->active_page == APP_PAGE_APPS) {
             drivers_page_tick_background(&app->drivers, ui, &app->chrome);
+            sysinfo_page_tick_background(&app->sysinfo, ui, &app->chrome);
             apps_page_draw(&app->apps, ui, &app->chrome, narrow);
         } else if (app->active_page == APP_PAGE_DRIVERS) {
             apps_page_tick_background(&app->apps, ui, &app->chrome);
+            sysinfo_page_tick_background(&app->sysinfo, ui, &app->chrome);
             drivers_page_draw(&app->drivers, ui, &app->chrome, narrow);
+        } else if (app->active_page == APP_PAGE_SYSTEM_INFO) {
+            apps_page_tick_background(&app->apps, ui, &app->chrome);
+            drivers_page_tick_background(&app->drivers, ui, &app->chrome);
+            sysinfo_page_draw(&app->sysinfo, ui, &app->chrome, narrow);
         } else {
             apps_page_tick_background(&app->apps, ui, &app->chrome);
             drivers_page_tick_background(&app->drivers, ui, &app->chrome);
+            sysinfo_page_tick_background(&app->sysinfo, ui, &app->chrome);
             cui_scroll(ui, .id = "page-body", .width = CUI_FILL, .height = CUI_FILL,
                        .pad = narrow ? 16.0f : 28.0f, .gap = 16, .fade_edges = true) {
                 cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
@@ -294,12 +319,14 @@ int main(int argc, char **argv) {
     app.active_page = resolve_initial_page(app.chrome.cli.initial_page);
     apps_page_init(&app.apps, app.chrome.env_screenshot_mode);
     drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);
+    sysinfo_page_init(&app.sysinfo, app.chrome.env_screenshot_mode);
     app_chrome_register_actions(&app.chrome, actions,
                                 sizeof actions / sizeof actions[0], &app);
     app_chrome_set_palette_provider(&app.chrome, provide_palette_commands, &app);
 
     cui_app_desc desc = app_chrome_app_desc(&app.chrome);
     int status = cui_app_run(&desc, frame, &app);
+    sysinfo_page_shutdown(&app.sysinfo);
     drivers_page_shutdown(&app.drivers);
     apps_page_shutdown(&app.apps);
     app_chrome_shutdown(&app.chrome);
