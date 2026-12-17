@@ -10,16 +10,11 @@
 #include "winget_service.h"
 
 typedef enum {
-    APPS_TAB_CATALOG = 0,
-    APPS_TAB_INSTALLED,
+    APPS_TAB_INSTALLED = 0,
     APPS_TAB_UPDATES,
     APPS_TAB_DISCOVER,
     APPS_TAB_COUNT,
 } apps_tab;
-
-enum {
-    APPS_CATALOG_MAX = 128,
-};
 
 typedef struct {
     winget_service *service;
@@ -29,9 +24,6 @@ typedef struct {
 
     /* Active tab and filters */
     int active_tab;
-    int catalog_category; /* -1 = All, 0..APPS_CAT_COUNT-1 */
-    char catalog_filter[128];
-    bool catalog_selected[APPS_CATALOG_MAX];
 
     char installed_filter[128];
     int installed_source_filter; /* 0 = All, 1 = winget, 2 = msstore, 3 = Local */

@@ -9,7 +9,7 @@ or dependencies.
 - `main.c`: user-facing entry point (`app_state`, `app_chrome_register_actions()`, responsive sidebar, `frame()`, `main()`).
 - `run.ps1` / `release.ps1`: Windows PowerShell helpers to build/run/test and cut releases.
 - `resources/`: Windows app icon (`app.png`, `app.ico`, `generate_icon.ps1`), resource template (`app.rc.in`), and generated config header template (`app_config.h.in`).
-- `src/apps/`: curated app catalog, cached app icons, WinGet parser & async queue (`apps_catalog.*`, `app_icons.*`, `winget_parser.*`, `winget_service.*`, `apps_page.*`).
+- `src/apps/`: local app icon cache, WinGet parser & async queue (`app_icons.*`, `winget_parser.*`, `winget_service.*`, `apps_page.*`).
 - `src/tweak/`: Windows Registry/power tweak catalog, live state scanner, automatic backup snapshot, JSON profile export/import, and Tweak page (`tweak_model.*`, `tweak_service.*`, `tweak_page.*`).
 - `src/cleaner/`: Windows cleanup targets & path guards, safe async scan/dry-run/clean service, and Cleaner page (`cleaner_model.*`, `cleaner_service.*`, `cleaner_page.*`).
 - `src/drivers/`: PnP device & Driver Store inventory, WUA updates, backup/restore service, and Drivers page (`drivers_model.*`, `drivers_service.*`, `drivers_page.*`).

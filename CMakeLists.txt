@@ -116,12 +116,11 @@ target_link_libraries(app_chrome PUBLIC app_settings PRIVATE app_common)
 
 add_library(app_apps STATIC
     src/apps/winget_parser.c
-    src/apps/apps_catalog.c
     src/apps/app_icons.c
     src/apps/winget_service.c
     src/apps/apps_page.c)
 target_include_directories(app_apps PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
-target_link_libraries(app_apps PUBLIC app_chrome PRIVATE app_common windowscodecs winhttp shell32 ole32 uuid)
+target_link_libraries(app_apps PUBLIC app_chrome PRIVATE app_common windowscodecs shell32 ole32 uuid)
 
 add_library(app_drivers STATIC
     src/drivers/drivers_model.c

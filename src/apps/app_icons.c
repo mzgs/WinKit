@@ -5,7 +5,6 @@
 #endif
 
 #include "app_icons.h"
-#include "app_config.h"
 #include "app_log.h"
 #include "winget_parser.h"
 #include <ctype.h>
@@ -18,15 +17,12 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wincodec.h>
-#include <winhttp.h>
 
 enum {
     ICON_TEX_SIZE = 48,
     ICON_RGBA_BYTES = ICON_TEX_SIZE * ICON_TEX_SIZE * 4,
     ICON_CACHE_CAP = 512,
     ICON_MAX_UPLOADS_PER_FRAME = 8,
-    ICON_HTTP_MAX_BYTES = 256 * 1024,
-    ICON_DOMAIN_MAX = 128,
 };
 
 typedef enum {
@@ -40,10 +36,7 @@ typedef enum {
 typedef struct {
     char pkg_id[WINGET_ID_MAX];
     char name[WINGET_NAME_MAX];
-    char domain[ICON_DOMAIN_MAX];
     icon_slot_state state;
-    bool from_local;
-    bool retry_local;
     uint8_t *rgba;
     cui_texture tex;
 } icon_slot;
@@ -74,10 +67,6 @@ struct app_icon_cache {
 
     HANDLE ev_work;
     HANDLE th_worker;
-    HINTERNET active_http_req;
-
-    wchar_t cache_dir[MAX_PATH];
-    bool has_cache_dir;
 
     local_icon_entry *local_entries;
     size_t local_count;
@@ -89,15 +78,6 @@ struct app_icon_cache {
 
 static void lock_cache(app_icon_cache *c) { EnterCriticalSection(&c->mu); }
 static void unlock_cache(app_icon_cache *c) { LeaveCriticalSection(&c->mu); }
-
-static void close_active_http_req(app_icon_cache *c) {
-    HINTERNET req = NULL;
-    lock_cache(c);
-    req = c->active_http_req;
-    c->active_http_req = NULL;
-    unlock_cache(c);
-    if (req) WinHttpCloseHandle(req);
-}
 
 /* ---------------- Pure normalization & parsing helpers ---------------- */
 
@@ -293,7 +273,7 @@ bool app_icons_extract_manifest_logo(const char *xml, char *rel_path_out, size_t
     return true;
 }
 
-/* ---------------- UTF-8 / wide helpers & local disk cache path ---------------- */
+/* ---------------- UTF-8 / wide helpers ---------------- */
 
 static bool wide_to_utf8(const wchar_t *w, char *out, size_t cap) {
     if (!w || !out || cap == 0) return false;
@@ -313,44 +293,6 @@ static bool utf8_to_wide(const char *s, wchar_t *out, size_t cap) {
         return false;
     }
     return true;
-}
-
-static void init_disk_cache_dir(app_icon_cache *c) {
-    wchar_t local_app[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return;
-
-    wchar_t app_dir[MAX_PATH];
-    wchar_t app_name_w[64];
-    if (!utf8_to_wide(APP_NAME, app_name_w, sizeof app_name_w / sizeof app_name_w[0])) return;
-
-    int w1 = _snwprintf(app_dir, MAX_PATH, L"%ls\\%ls", local_app, app_name_w);
-    if (w1 <= 0 || w1 >= MAX_PATH) return;
-    CreateDirectoryW(app_dir, NULL);
-
-    int w2 = _snwprintf(c->cache_dir, MAX_PATH, L"%ls\\icons", app_dir);
-    if (w2 <= 0 || w2 >= MAX_PATH) return;
-    CreateDirectoryW(c->cache_dir, NULL);
-    c->has_cache_dir = true;
-}
-
-static bool build_domain_cache_path(const app_icon_cache *c, const char *domain,
-                                    wchar_t *out, size_t cap) {
-    if (!c->has_cache_dir || !domain || !domain[0]) return false;
-    wchar_t safe[128];
-    size_t j = 0;
-    for (const char *p = domain; *p && j + 1 < sizeof safe / sizeof safe[0]; ++p) {
-        unsigned char ch = (unsigned char)*p;
-        if (isalnum(ch) || ch == '.' || ch == '-') {
-            safe[j++] = (wchar_t)tolower(ch);
-        } else {
-            safe[j++] = L'_';
-        }
-    }
-    safe[j] = L'\0';
-    if (j == 0) return false;
-    int n = _snwprintf(out, cap, L"%ls\\%ls.img", c->cache_dir, safe);
-    return n > 0 && (size_t)n < cap;
 }
 
 /* ---------------- Local Windows Icon Index Builder ---------------- */
@@ -724,26 +666,6 @@ static bool decode_image_file_rgba48(IWICImagingFactory *factory, const wchar_t 
     return ok;
 }
 
-static bool decode_image_memory_rgba48(IWICImagingFactory *factory,
-                                       const uint8_t *bytes, size_t len,
-                                       uint8_t out_rgba[ICON_RGBA_BYTES]) {
-    if (!factory || !bytes || len == 0 || len > ICON_HTTP_MAX_BYTES) return false;
-    IWICStream *stream = NULL;
-    IWICBitmapDecoder *decoder = NULL;
-    bool ok = false;
-    if (SUCCEEDED(IWICImagingFactory_CreateStream(factory, &stream))) {
-        if (SUCCEEDED(IWICStream_InitializeFromMemory(stream, (BYTE *)bytes, (DWORD)len))) {
-            if (SUCCEEDED(IWICImagingFactory_CreateDecoderFromStream(
-                    factory, (IStream *)stream, NULL, WICDecodeMetadataCacheOnDemand, &decoder))) {
-                ok = wic_decoder_best_frame_to_rgba48(factory, decoder, out_rgba);
-                IWICBitmapDecoder_Release(decoder);
-            }
-        }
-        IWICStream_Release(stream);
-    }
-    return ok;
-}
-
 static bool extract_hicon_rgba48(IWICImagingFactory *factory, const wchar_t *wpath,
                                  int icon_index, uint8_t out_rgba[ICON_RGBA_BYTES]) {
     if (!factory || !wpath || !wpath[0]) return false;
@@ -1095,154 +1017,6 @@ static bool resolve_local_icon(app_icon_cache *c, IWICImagingFactory *factory,
     return false;
 }
 
-/* ---------------- Cached Web Favicon Fallback (for non-installed catalog apps) ---------------- */
-
-static bool download_domain_favicon(app_icon_cache *c, const char *domain,
-                                    uint8_t **bytes_out, size_t *len_out) {
-    *bytes_out = NULL;
-    *len_out = 0;
-    if (!domain || !domain[0]) return false;
-
-    lock_cache(c);
-    bool aborted = c->shutdown;
-    unlock_cache(c);
-    if (aborted) return false;
-
-    wchar_t path_w[256];
-    wchar_t dom_w[128];
-    if (!utf8_to_wide(domain, dom_w, sizeof dom_w / sizeof dom_w[0])) return false;
-    int pn = _snwprintf(path_w, sizeof path_w / sizeof path_w[0],
-                        L"/s2/favicons?domain=%ls&sz=64", dom_w);
-    if (pn <= 0 || pn >= (int)(sizeof path_w / sizeof path_w[0])) return false;
-
-    HINTERNET session = NULL;
-    HINTERNET connect = NULL;
-    HINTERNET request = NULL;
-    uint8_t *buf = NULL;
-    size_t len = 0;
-    bool ok = false;
-
-    do {
-#ifdef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-        session = WinHttpOpen(L"WinKit/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!session && GetLastError() == ERROR_INVALID_PARAMETER) {
-            session = WinHttpOpen(L"WinKit/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        }
-#else
-        session = WinHttpOpen(L"WinKit/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-#endif
-        if (!session) break;
-        WinHttpSetTimeouts(session, 3000, 3000, 4000, 4000);
-
-        connect = WinHttpConnect(session, L"www.google.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-        if (!connect) break;
-
-        request = WinHttpOpenRequest(connect, L"GET", path_w, NULL, WINHTTP_NO_REFERER,
-                                     WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        if (!request) break;
-
-        lock_cache(c);
-        if (c->shutdown) {
-            unlock_cache(c);
-            WinHttpCloseHandle(request);
-            request = NULL;
-            break;
-        }
-        c->active_http_req = request;
-        unlock_cache(c);
-
-        if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-            !WinHttpReceiveResponse(request, NULL)) {
-            break;
-        }
-
-        DWORD status = 0;
-        DWORD status_size = sizeof status;
-        if (!WinHttpQueryHeaders(request,
-                                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
-                                 WINHTTP_NO_HEADER_INDEX) ||
-            status != 200) {
-            break;
-        }
-
-        size_t cap = 4096;
-        buf = malloc(cap);
-        if (!buf) break;
-
-        for (;;) {
-            lock_cache(c);
-            aborted = c->shutdown;
-            unlock_cache(c);
-            if (aborted) break;
-
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(request, &avail) || avail == 0) break;
-            if (len + avail > ICON_HTTP_MAX_BYTES) {
-                len = 0;
-                break;
-            }
-            if (len + avail > cap) {
-                while (cap < len + avail) cap *= 2;
-                uint8_t *grown = realloc(buf, cap);
-                if (!grown) {
-                    len = 0;
-                    break;
-                }
-                buf = grown;
-            }
-            DWORD got = 0;
-            if (!WinHttpReadData(request, buf + len, avail, &got) || got == 0) break;
-            len += got;
-        }
-        if (!aborted && len > 32) {
-            ok = true;
-        }
-    } while (0);
-
-    close_active_http_req(c);
-    if (connect) WinHttpCloseHandle(connect);
-    if (session) WinHttpCloseHandle(session);
-
-    if (ok) {
-        *bytes_out = buf;
-        *len_out = len;
-        return true;
-    }
-    free(buf);
-    return false;
-}
-
-static bool resolve_domain_icon(app_icon_cache *c, IWICImagingFactory *factory,
-                                const char *domain, uint8_t out_rgba[ICON_RGBA_BYTES]) {
-    if (!domain || !domain[0]) return false;
-
-    wchar_t disk_path[MAX_PATH] = { 0 };
-    bool have_disk = build_domain_cache_path(c, domain, disk_path, MAX_PATH);
-    if (have_disk && GetFileAttributesW(disk_path) != INVALID_FILE_ATTRIBUTES) {
-        if (decode_image_file_rgba48(factory, disk_path, out_rgba)) return true;
-    }
-
-    uint8_t *bytes = NULL;
-    size_t len = 0;
-    if (!download_domain_favicon(c, domain, &bytes, &len)) return false;
-
-    bool decoded = decode_image_memory_rgba48(factory, bytes, len, out_rgba);
-    if (decoded && have_disk) {
-        FILE *f = _wfopen(disk_path, L"wb");
-        if (f) {
-            fwrite(bytes, 1, len, f);
-            fclose(f);
-        }
-    }
-    free(bytes);
-    return decoded;
-}
-
 /* ---------------- Worker Thread ---------------- */
 
 static DWORD WINAPI icon_worker_main(LPVOID param) {
@@ -1263,8 +1037,6 @@ static DWORD WINAPI icon_worker_main(LPVOID param) {
             size_t slot_idx = ICON_CACHE_CAP;
             char pkg_id[WINGET_ID_MAX] = "";
             char name[WINGET_NAME_MAX] = "";
-            char domain[ICON_DOMAIN_MAX] = "";
-            bool only_local_upgrade = false;
 
             lock_cache(c);
             if (c->shutdown) {
@@ -1278,13 +1050,10 @@ static DWORD WINAPI icon_worker_main(LPVOID param) {
                 c->worker_busy = true;
             } else {
                 for (size_t i = 0; i < c->slot_count; ++i) {
-                    if (c->slots[i].state == ICON_STATE_PENDING || c->slots[i].retry_local) {
+                    if (c->slots[i].state == ICON_STATE_PENDING) {
                         slot_idx = i;
-                        only_local_upgrade = (c->slots[i].state != ICON_STATE_PENDING && c->slots[i].retry_local);
-                        c->slots[i].retry_local = false;
                         snprintf(pkg_id, sizeof pkg_id, "%s", c->slots[i].pkg_id);
                         snprintf(name, sizeof name, "%s", c->slots[i].name);
-                        snprintf(domain, sizeof domain, "%s", c->slots[i].domain);
                         c->worker_busy = true;
                         break;
                     }
@@ -1306,17 +1075,12 @@ static DWORD WINAPI icon_worker_main(LPVOID param) {
             if (slot_idx >= ICON_CACHE_CAP) break;
 
             uint8_t *rgba = NULL;
-            bool got_local = false;
             bool got_any = false;
 
             if (factory) {
                 rgba = malloc(ICON_RGBA_BYTES);
                 if (rgba) {
-                    got_local = resolve_local_icon(c, factory, pkg_id, name, rgba);
-                    got_any = got_local;
-                    if (!got_any && !only_local_upgrade && domain[0]) {
-                        got_any = resolve_domain_icon(c, factory, domain, rgba);
-                    }
+                    got_any = resolve_local_icon(c, factory, pkg_id, name, rgba);
                     if (!got_any) {
                         free(rgba);
                         rgba = NULL;
@@ -1331,9 +1095,8 @@ static DWORD WINAPI icon_worker_main(LPVOID param) {
                     free(slot->rgba);
                     slot->rgba = rgba;
                     rgba = NULL;
-                    slot->from_local = got_local;
                     slot->state = ICON_STATE_DECODED;
-                } else if (!only_local_upgrade) {
+                } else {
                     slot->state = ICON_STATE_NONE;
                 }
             }
@@ -1357,7 +1120,6 @@ app_icon_cache *app_icons_create(bool screenshot_mode) {
     c->screenshot_mode = screenshot_mode;
 
     if (!screenshot_mode) {
-        init_disk_cache_dir(c);
         c->index_dirty = true;
         c->ev_work = CreateEventW(NULL, FALSE, FALSE, NULL);
         if (!c->ev_work) {
@@ -1379,7 +1141,6 @@ void app_icons_destroy(app_icon_cache *cache) {
     lock_cache(cache);
     cache->shutdown = true;
     unlock_cache(cache);
-    close_active_http_req(cache);
 
     if (cache->ev_work) SetEvent(cache->ev_work);
     if (cache->th_worker) {
@@ -1401,12 +1162,8 @@ void app_icons_refresh_index(app_icon_cache *cache) {
     lock_cache(cache);
     cache->index_dirty = true;
     for (size_t i = 0; i < cache->slot_count; ++i) {
-        if (!cache->slots[i].from_local) {
-            if (cache->slots[i].state == ICON_STATE_NONE) {
-                cache->slots[i].state = ICON_STATE_PENDING;
-            } else if (cache->slots[i].state == ICON_STATE_READY) {
-                cache->slots[i].retry_local = true;
-            }
+        if (cache->slots[i].state == ICON_STATE_NONE) {
+            cache->slots[i].state = ICON_STATE_PENDING;
         }
     }
     unlock_cache(cache);
@@ -1429,8 +1186,7 @@ void app_icons_poll(app_icon_cache *cache, cui_ctx *ui) {
             rgba = slot->rgba;
             slot->rgba = NULL;
             old_tex = slot->tex;
-        } else if (slot->state == ICON_STATE_DECODED || slot->state == ICON_STATE_PENDING ||
-                   slot->retry_local) {
+        } else if (slot->state == ICON_STATE_DECODED || slot->state == ICON_STATE_PENDING) {
             more_pending = true;
         }
         unlock_cache(cache);
@@ -1461,7 +1217,7 @@ void app_icons_poll(app_icon_cache *cache, cui_ctx *ui) {
 }
 
 cui_texture app_icons_get(app_icon_cache *cache, const char *pkg_id,
-                          const char *name, const char *domain) {
+                          const char *name) {
     if (!cache || cache->screenshot_mode || !pkg_id || !pkg_id[0]) return 0;
 
     cui_texture tex = 0;
@@ -1472,16 +1228,7 @@ cui_texture app_icons_get(app_icon_cache *cache, const char *pkg_id,
         icon_slot *slot = &cache->slots[i];
         if (winget_str_eq_ci(slot->pkg_id, pkg_id)) {
             tex = slot->tex;
-            /* If a domain was provided later (e.g. catalog match) and slot had none, allow fetching. */
-            if (!slot->domain[0] && domain && domain[0]) {
-                snprintf(slot->domain, sizeof slot->domain, "%s", domain);
-                if (slot->state == ICON_STATE_NONE) {
-                    slot->state = ICON_STATE_PENDING;
-                    wake = true;
-                }
-            }
             unlock_cache(cache);
-            if (wake && cache->ev_work) SetEvent(cache->ev_work);
             return tex;
         }
     }
@@ -1491,7 +1238,6 @@ cui_texture app_icons_get(app_icon_cache *cache, const char *pkg_id,
         memset(slot, 0, sizeof *slot);
         snprintf(slot->pkg_id, sizeof slot->pkg_id, "%s", pkg_id);
         snprintf(slot->name, sizeof slot->name, "%s", (name && name[0]) ? name : pkg_id);
-        snprintf(slot->domain, sizeof slot->domain, "%s", (domain && domain[0]) ? domain : "");
         slot->state = ICON_STATE_PENDING;
         wake = true;
     }

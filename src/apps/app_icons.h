@@ -8,7 +8,7 @@
 typedef struct app_icon_cache app_icon_cache;
 
 /* Create an async icon resolver & GPU texture cache.
- * When screenshot_mode is true, skips background indexing and network fetches. */
+ * When screenshot_mode is true, skips background indexing. */
 app_icon_cache *app_icons_create(bool screenshot_mode);
 
 /* Stop worker thread cleanly and free CPU-side resources. */
@@ -20,10 +20,10 @@ void app_icons_refresh_index(app_icon_cache *cache);
 /* Upload ready RGBA icons into CUI textures (bounded per frame) and request wakeup while busy. */
 void app_icons_poll(app_icon_cache *cache, cui_ctx *ui);
 
-/* Look up or asynchronously request an icon texture for an app.
+/* Look up or asynchronously request a local icon texture for an app.
  * Returns a valid cui_texture when ready, or 0 if pending or unavailable. */
 cui_texture app_icons_get(app_icon_cache *cache, const char *pkg_id,
-                          const char *name, const char *domain);
+                          const char *name);
 
 /* Pure testable helpers. */
 void app_icons_normalize_name(const char *raw, char *out, size_t cap);

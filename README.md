@@ -22,7 +22,7 @@ Useful options:
 
 ## Tools
 
-- **Apps** (`src/apps/`): Curated Windows app catalog with cached icons, installed app inventory, available updates, WinGet/Store discovery search, batch install/upgrade/uninstall queue, and live terminal output drawer.
+- **Apps** (`src/apps/`): Installed app inventory with local app icons, available updates, WinGet/Store discovery search, batch install/upgrade/uninstall queue, and live terminal output drawer.
 - **Tweak** (`src/tweak/`): 70+ categorized Privacy, AI, UI & Explorer, Performance, Gaming, and Network/Update tweaks (informed by `hellzerg/optimizer` and `Raphire/Win11Debloat`) with live Windows Registry, SCM service, NTFS, scheduled-task, and power-plan detection — including Copilot, Recall, Edge/Paint/Notepad AI, and telemetry scheduled tasks, presets (*Recommended*, *Privacy*, *Gaming*, *Minimal*, *Windows Defaults*), staged apply/discard review, one-click **Reinforce** policy re-application, automatic pre-change backup snapshot (`tweak-backup.json`), optional System Restore Point, Explorer restart helper, and JSON profile export/import (`Ctrl+S`).
 - **Cleaner** (`src/cleaner/`): Async disk space analysis and safe cleanup across User/Windows Temp, Recycle Bin, Windows Update & Delivery Optimization caches, DirectX/GPU shader caches, crash dumps, logs, browser caches, app caches, DISM component cleanup, and DNS cache — with path safety guards, reparse-point skipping, dry-run preview, 24h recent-file protection, and target folder inspection.
 - **Drivers** (`src/drivers/`): PnP hardware & Driver Store inventory, Windows Update Agent (WUA) WHQL driver update scan and install, driver backup/restore/cleanup via `pnputil`, device inspector sheet with Hardware IDs & vendor download links, and restore-point integration.
@@ -37,7 +37,7 @@ run.ps1                Configure, build, test, and run helper for Windows
 release.ps1            Version bump, tag, and push helper for Windows Release CI
 resources/             Windows icon (app.png, app.ico, generate_icon.ps1) & version metadata (app.rc.in)
 src/
-  apps/                WinGet parser, curated catalog, icon cache, async queue, Apps page
+  apps/                WinGet parser, local icon cache, async queue, Apps page
   tweak/               Registry/power tweak catalog, live evaluator, backup/profile service, Tweak page
   cleaner/             Cleanup targets & path guards, async scan/clean service, Cleaner page
   drivers/             PnP/WUA/Driver Store model, service, and Drivers page

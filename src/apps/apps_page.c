@@ -1,5 +1,4 @@
 #include "apps_page.h"
-#include "apps_catalog.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -254,7 +253,6 @@ void apps_page_init(apps_page_state *page, bool screenshot_mode) {
     if (!page) return;
     memset(page, 0, sizeof *page);
     page->screenshot_mode = screenshot_mode;
-    page->catalog_category = -1;
     page->discover_sort.column = -1;
     page->silent_mode = true;
     page->auto_open_log = true;
@@ -373,318 +371,21 @@ static void draw_search_input(apps_page_state *page, cui_ctx *ui, const char *id
 
 static void draw_app_icon(apps_page_state *page, cui_ctx *ui,
                           const char *pkg_id, const char *name,
-                          const char *domain, const char *fallback_icon,
                           float size) {
-    if ((!domain || !domain[0]) && pkg_id && pkg_id[0]) {
-        const apps_catalog_entry *cat = apps_catalog_find_by_id(pkg_id);
-        if (cat) domain = cat->domain;
-    }
-    cui_texture tex = app_icons_get(page->icons, pkg_id, name, domain);
-    float radius = size >= 26.0f ? 6.0f : 5.0f;
+    cui_texture tex = app_icons_get(page->icons, pkg_id, name);
+    float radius = 5.0f;
     if (tex) {
         cui_image(ui, tex, .width = CUI_PX(size), .height = CUI_PX(size), .radius = radius);
     } else {
         cui_box(ui, .width = CUI_PX(size), .height = CUI_PX(size),
                 .radius = radius, .bg = CUI_COLOR_SURFACE_MUTED,
                 .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-            cui_icon(ui, fallback_icon ? fallback_icon : CUI_ICON_PACKAGE,
-                     size * 0.56f, CUI_COLOR_TEXT_MUTED);
+            cui_icon(ui, CUI_ICON_PACKAGE, size * 0.56f, CUI_COLOR_TEXT_MUTED);
         }
     }
 }
 
-/* ---------------- Tab 1: Curated Catalog ---------------- */
-
-static void draw_catalog_card(apps_page_state *page, cui_ctx *ui, size_t index,
-                              bool actions_enabled) {
-    const apps_catalog_entry *entry = apps_catalog_get(index);
-    if (!entry) return;
-
-    const apps_category_info *cinfo = apps_catalog_category_info(entry->category);
-    const winget_package *inst = find_pkg_by_id(&page->installed, entry->id);
-    const winget_package *upd = find_pkg_by_id(&page->updates, entry->id);
-    const winget_job *active_job = find_active_job_for_id(page, entry->id);
-
-    bool is_installed = (inst != NULL);
-    bool has_update = (upd != NULL) || (inst && inst->available[0] != '\0');
-    bool *sel = &page->catalog_selected[index];
-
-    cui_push_id_int(ui, (int)index);
-    cui_card(ui, .pad = 12, .gap = 8, .selected = *sel) {
-        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-            cui_checkbox(ui, "##sel", sel);
-            draw_app_icon(page, ui, entry->id, entry->name, entry->domain, cinfo->icon, 26.0f);
-            cui_text(ui, entry->name, .font = CUI_FONT_MEDIUM, .nowrap = true, .width = CUI_FILL);
-            if (active_job) {
-                cui_row(ui, .gap = 4, .align = CUI_ALIGN_CENTER) {
-                    if (active_job->status == WINGET_JOB_RUNNING) cui_spinner(ui, 12);
-                    cui_badge(ui, active_job_badge_label(active_job),
-                              .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
-                }
-            } else if (has_update) {
-                cui_badge(ui, "Update", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
-            } else if (is_installed) {
-                cui_badge(ui, "Installed", .tone = CUI_TONE_SUCCESS, .dot = true, .size = CUI_SIZE_SM);
-            }
-        }
-
-        cui_text(ui, entry->description, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
-        cui_spacer(ui);
-
-        cui_row(ui, .width = CUI_FILL, .min_height = 30, .gap = 8, .align = CUI_ALIGN_CENTER) {
-            cui_text(ui, entry->id, .font = CUI_FONT_MONO, .size = 11,
-                     .color = CUI_COLOR_TEXT_MUTED, .nowrap = true, .width = CUI_FILL);
-            if (!active_job) {
-                if (has_update) {
-                    if (cui_button(ui, "Update", .icon = CUI_ICON_ARROW_UP,
-                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
-                                   .disabled = !actions_enabled)) {
-                        enqueue_job(page, WINGET_JOB_UPGRADE, entry->id, entry->name, "winget");
-                    }
-                } else if (is_installed) {
-                    cui_text(ui, inst->version, .font = CUI_FONT_MONO, .size = 11,
-                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
-                } else {
-                    if (cui_button(ui, "Install", .icon = CUI_ICON_DOWNLOAD,
-                                   .variant = CUI_BUTTON_OUTLINE, .size = CUI_SIZE_SM,
-                                   .disabled = !actions_enabled)) {
-                        enqueue_job(page, WINGET_JOB_INSTALL, entry->id, entry->name, "winget");
-                    }
-                }
-            }
-        }
-    }
-    cui_pop_id(ui);
-}
-
-static void draw_catalog_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
-    bool actions_enabled = winget_ready_for_actions(page);
-    size_t total = apps_catalog_count();
-    if (total > APPS_CATALOG_MAX) total = APPS_CATALOG_MAX;
-
-    size_t sel_total = 0;
-    size_t sel_to_install = 0;
-    size_t sel_to_upgrade = 0;
-    size_t sel_installed = 0;
-    for (size_t i = 0; i < total; ++i) {
-        if (!page->catalog_selected[i]) continue;
-        const apps_catalog_entry *e = apps_catalog_get(i);
-        const winget_package *inst = find_pkg_by_id(&page->installed, e->id);
-        const winget_package *upd = find_pkg_by_id(&page->updates, e->id);
-        bool has_upd = (upd != NULL) || (inst && inst->available[0] != '\0');
-        sel_total++;
-        if (!inst) sel_to_install++;
-        else {
-            sel_installed++;
-            if (has_upd) sel_to_upgrade++;
-        }
-    }
-
-    /* Search & selection actions toolbar */
-    cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
-        cui_box(ui, .width = CUI_FILL, .min_width = narrow ? 180.0f : 220.0f) {
-            draw_search_input(page, ui, "apps-catalog-search",
-                              page->catalog_filter, sizeof page->catalog_filter,
-                              "Filter curated apps by name, category, or ID…", NULL);
-        }
-
-        if (sel_total > 0) {
-            char label[64];
-            if (sel_to_install > 0) {
-                snprintf(label, sizeof label, "Install Selected (%zu)###cat-install", sel_to_install);
-                if (cui_button(ui, label, .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
-                               .icon = CUI_ICON_DOWNLOAD, .disabled = !actions_enabled)) {
-                    size_t queued = 0;
-                    for (size_t i = 0; i < total; ++i) {
-                        if (!page->catalog_selected[i]) continue;
-                        const apps_catalog_entry *e = apps_catalog_get(i);
-                        if (!find_pkg_by_id(&page->installed, e->id)) {
-                            if (enqueue_job(page, WINGET_JOB_INSTALL, e->id, e->name, "winget")) {
-                                queued++;
-                            }
-                        }
-                        page->catalog_selected[i] = false;
-                    }
-                    if (queued > 0) {
-                        snprintf(label, sizeof label, "Queued %zu app%s for install.",
-                                 queued, queued == 1 ? "" : "s");
-                        app_chrome_notify(chrome, ui, label, CUI_TONE_INFO);
-                    }
-                }
-            }
-            if (sel_to_upgrade > 0) {
-                snprintf(label, sizeof label, "Update Selected (%zu)###cat-upgrade", sel_to_upgrade);
-                if (cui_button(ui, label, .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
-                               .icon = CUI_ICON_ARROW_UP, .disabled = !actions_enabled)) {
-                    size_t queued = 0;
-                    for (size_t i = 0; i < total; ++i) {
-                        if (!page->catalog_selected[i]) continue;
-                        const apps_catalog_entry *e = apps_catalog_get(i);
-                        const winget_package *inst = find_pkg_by_id(&page->installed, e->id);
-                        const winget_package *upd = find_pkg_by_id(&page->updates, e->id);
-                        if (upd || (inst && inst->available[0])) {
-                            if (enqueue_job(page, WINGET_JOB_UPGRADE, e->id, e->name, "winget")) {
-                                queued++;
-                            }
-                        }
-                        page->catalog_selected[i] = false;
-                    }
-                    if (queued > 0) {
-                        snprintf(label, sizeof label, "Queued %zu app%s for update.",
-                                 queued, queued == 1 ? "" : "s");
-                        app_chrome_notify(chrome, ui, label, CUI_TONE_INFO);
-                    }
-                }
-            }
-            if (sel_installed > 0) {
-                snprintf(label, sizeof label, "Uninstall (%zu)###cat-uninstall", sel_installed);
-                if (cui_button(ui, label, .variant = CUI_BUTTON_OUTLINE, .size = CUI_SIZE_SM,
-                               .icon = CUI_ICON_TRASH_2, .disabled = !actions_enabled)) {
-                    cui_popover_open(ui, "cat-uninstall-confirm");
-                }
-                char confirm_title[64];
-                snprintf(confirm_title, sizeof confirm_title, "Uninstall %zu selected app%s?",
-                         sel_installed, sel_installed == 1 ? "" : "s");
-                if (cui_confirm_popover(ui, "cat-uninstall-confirm",
-                                        .title = confirm_title,
-                                        .description = "Selected installed apps will be removed via winget.",
-                                        .confirm_label = "Uninstall",
-                                        .danger = true)) {
-                    for (size_t i = 0; i < total; ++i) {
-                        if (!page->catalog_selected[i]) continue;
-                        const apps_catalog_entry *e = apps_catalog_get(i);
-                        const winget_package *inst = find_pkg_by_id(&page->installed, e->id);
-                        if (inst) {
-                            enqueue_job(page, WINGET_JOB_UNINSTALL, inst->id, e->name, inst->source);
-                        }
-                        page->catalog_selected[i] = false;
-                    }
-                }
-            }
-            if (cui_button(ui, "Clear", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
-                memset(page->catalog_selected, 0, sizeof page->catalog_selected);
-            }
-        }
-    }
-
-    /* Category filter chips */
-    cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true) {
-        bool all_on = (page->catalog_category < 0);
-        if (cui_chip(ui, "All", &all_on)) {
-            page->catalog_category = -1;
-        }
-        for (int c = 0; c < APPS_CAT_COUNT; ++c) {
-            const apps_category_info *info = apps_catalog_category_info((apps_category)c);
-            bool on = (page->catalog_category == c);
-            if (cui_chip(ui, info->label, &on, .icon = info->icon)) {
-                page->catalog_category = on ? c : -1;
-            }
-        }
-    }
-
-    /* Scrollable categorized app cards */
-    cui_scroll(ui, .id = "apps-catalog-scroll", .width = CUI_FILL, .height = CUI_FILL,
-               .gap = 16, .fade_edges = true) {
-        size_t total_matches = 0;
-        bool grouping = (page->catalog_category < 0 && !page->catalog_filter[0]);
-
-        if (grouping) {
-            for (int c = 0; c < APPS_CAT_COUNT; ++c) {
-                const apps_category_info *info = apps_catalog_category_info((apps_category)c);
-                size_t cat_count = 0;
-                size_t cat_selected = 0;
-                for (size_t i = 0; i < total; ++i) {
-                    const apps_catalog_entry *e = apps_catalog_get(i);
-                    if (e->category == (apps_category)c) {
-                        cat_count++;
-                        if (page->catalog_selected[i]) cat_selected++;
-                    }
-                }
-                if (cat_count == 0) continue;
-                total_matches += cat_count;
-
-                cui_push_id_int(ui, c);
-                cui_column(ui, .width = CUI_FILL, .gap = 8) {
-                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-                        cui_icon(ui, info->icon, 15, CUI_COLOR_TEXT_SECONDARY);
-                        cui_label(ui, info->label);
-                        char cnt[16];
-                        snprintf(cnt, sizeof cnt, "%zu", cat_count);
-                        cui_badge(ui, cnt, .size = CUI_SIZE_SM);
-                        cui_spacer(ui);
-                        bool all_cat_sel = (cat_selected == cat_count);
-                        if (cui_button(ui, all_cat_sel ? "Deselect all" : "Select all",
-                                       .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
-                            for (size_t i = 0; i < total; ++i) {
-                                if (apps_catalog_get(i)->category == (apps_category)c) {
-                                    page->catalog_selected[i] = !all_cat_sel;
-                                }
-                            }
-                        }
-                    }
-                    cui_box(ui, .dir = CUI_GRID, .columns = 3, .min_column_width = 250, .gap = 10) {
-                        for (size_t i = 0; i < total; ++i) {
-                            if (apps_catalog_get(i)->category == (apps_category)c) {
-                                draw_catalog_card(page, ui, i, actions_enabled);
-                            }
-                        }
-                    }
-                }
-                cui_pop_id(ui);
-            }
-        } else {
-            for (size_t i = 0; i < total; ++i) {
-                const apps_catalog_entry *e = apps_catalog_get(i);
-                if (page->catalog_category >= 0 && e->category != (apps_category)page->catalog_category)
-                    continue;
-                const apps_category_info *cinfo = apps_catalog_category_info(e->category);
-                if (!str_contains_ci(e->name, page->catalog_filter) &&
-                    !str_contains_ci(e->id, page->catalog_filter) &&
-                    !str_contains_ci(e->description, page->catalog_filter) &&
-                    !str_contains_ci(cinfo->label, page->catalog_filter)) {
-                    continue;
-                }
-                total_matches++;
-            }
-
-            if (total_matches > 0) {
-                cui_box(ui, .dir = CUI_GRID, .columns = 3, .min_column_width = 250, .gap = 10) {
-                    for (size_t i = 0; i < total; ++i) {
-                        const apps_catalog_entry *e = apps_catalog_get(i);
-                        if (page->catalog_category >= 0 &&
-                            e->category != (apps_category)page->catalog_category)
-                            continue;
-                        const apps_category_info *cinfo = apps_catalog_category_info(e->category);
-                        if (!str_contains_ci(e->name, page->catalog_filter) &&
-                            !str_contains_ci(e->id, page->catalog_filter) &&
-                            !str_contains_ci(e->description, page->catalog_filter) &&
-                            !str_contains_ci(cinfo->label, page->catalog_filter)) {
-                            continue;
-                        }
-                        draw_catalog_card(page, ui, i, actions_enabled);
-                    }
-                }
-            }
-        }
-
-        if (total_matches == 0) {
-            cui_column(ui, .width = CUI_FILL, .pad_y = 32, .align = CUI_ALIGN_CENTER) {
-                if (cui_empty_state(ui, "No matching apps in catalog",
-                                    .icon = CUI_ICON_SEARCH,
-                                    .description = "Try clearing the filter or search the full winget catalog in Discover.",
-                                    .action = "Search in Discover")) {
-                    snprintf(page->discover_query, sizeof page->discover_query, "%s", page->catalog_filter);
-                    page->active_tab = APPS_TAB_DISCOVER;
-                    if (page->discover_query[0] && actions_enabled) {
-                        winget_service_request_search(page->service, page->discover_query, "");
-                    }
-                }
-            }
-        }
-    }
-}
-
-/* ---------------- Tab 2: Installed Apps ---------------- */
+/* ---------------- Tab 1: Installed Apps ---------------- */
 
 static bool matches_source_filter(const char *src, int filter) {
     if (filter == 0) return true;
@@ -838,7 +539,7 @@ static void draw_installed_tab(apps_page_state *page, cui_ctx *ui, app_chrome *c
 
             /* Col 0: Name */
             cui_data_grid_cell(ui);
-            draw_app_icon(page, ui, p->id, p->name, NULL, CUI_ICON_PACKAGE, 22.0f);
+            draw_app_icon(page, ui, p->id, p->name, 22.0f);
             cui_text(ui, p->name, .nowrap = true, .width = CUI_FILL);
             if (p->available[0]) {
                 cui_badge(ui, "Update", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
@@ -901,7 +602,7 @@ static void draw_installed_tab(apps_page_state *page, cui_ctx *ui, app_chrome *c
     }
 }
 
-/* ---------------- Tab 3: Available Updates ---------------- */
+/* ---------------- Tab 2: Available Updates ---------------- */
 
 static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
     bool actions_enabled = winget_ready_for_actions(page);
@@ -1029,7 +730,7 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
 
             /* Col 0: Name */
             cui_data_grid_cell(ui);
-            draw_app_icon(page, ui, p->id, p->name, NULL, CUI_ICON_PACKAGE, 22.0f);
+            draw_app_icon(page, ui, p->id, p->name, 22.0f);
             cui_text(ui, p->name, .nowrap = true, .width = CUI_FILL);
             if (p->explicit_target) {
                 cui_badge(ui, "Explicit", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
@@ -1081,7 +782,7 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
     }
 }
 
-/* ---------------- Tab 4: Discover (winget search) ---------------- */
+/* ---------------- Tab 3: Discover (winget search) ---------------- */
 
 static const char *discover_source_arg(int idx) {
     if (idx == 1) return "winget";
@@ -1208,7 +909,7 @@ static void draw_discover_tab(apps_page_state *page, cui_ctx *ui, bool narrow) {
 
             /* Col 0: Name */
             cui_data_grid_cell(ui);
-            draw_app_icon(page, ui, p->id, p->name, NULL, CUI_ICON_PACKAGE, 22.0f);
+            draw_app_icon(page, ui, p->id, p->name, 22.0f);
             cui_text(ui, p->name, .nowrap = true, .width = CUI_FILL);
 
             /* Col 1: ID */
@@ -1485,10 +1186,10 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
                 snprintf(upd_tab, sizeof upd_tab, "Updates");
             }
             const char *tab_labels[APPS_TAB_COUNT] = {
-                "Catalog", inst_tab, upd_tab, "Discover"
+                inst_tab, upd_tab, "Discover"
             };
             static const char *const tab_icons[APPS_TAB_COUNT] = {
-                CUI_ICON_GRID_3X3, CUI_ICON_PACKAGE, CUI_ICON_ARROW_UP, CUI_ICON_COMPASS
+                CUI_ICON_PACKAGE, CUI_ICON_ARROW_UP, CUI_ICON_COMPASS
             };
 
             cui_box(ui, .width = CUI_FILL, .min_width = 240.0f) {
@@ -1585,9 +1286,6 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
             }
 
             switch (page->active_tab) {
-            case APPS_TAB_CATALOG:
-                draw_catalog_tab(page, ui, chrome, narrow);
-                break;
             case APPS_TAB_INSTALLED:
                 draw_installed_tab(page, ui, chrome, narrow);
                 break;
@@ -1598,8 +1296,8 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
                 draw_discover_tab(page, ui, narrow);
                 break;
             default:
-                page->active_tab = APPS_TAB_CATALOG;
-                draw_catalog_tab(page, ui, chrome, narrow);
+                page->active_tab = APPS_TAB_INSTALLED;
+                draw_installed_tab(page, ui, chrome, narrow);
                 break;
             }
         }

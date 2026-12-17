@@ -1,4 +1,3 @@
-#include "apps_catalog.h"
 #include "app_icons.h"
 #include "apps_page.h"
 #include "winget_parser.h"
@@ -204,27 +203,6 @@ static void test_version_and_cmdlines(void) {
     CHECK(!winget_build_install_cmdline("--evil", NULL, true, cmd, sizeof cmd));
 }
 
-static void test_catalog_integrity(void) {
-    size_t n = apps_catalog_count();
-    CHECK(n >= 40);
-    CHECK(n <= APPS_CATALOG_MAX);
-    for (size_t i = 0; i < n; ++i) {
-        const apps_catalog_entry *e = apps_catalog_get(i);
-        CHECK(e != NULL);
-        if (!e) continue;
-        CHECK(e->name && e->name[0]);
-        CHECK(winget_is_valid_package_id(e->id));
-        CHECK(e->description && e->description[0]);
-        CHECK(e->domain == NULL || e->domain[0] != '\0');
-        CHECK(e->category >= 0 && e->category < APPS_CAT_COUNT);
-        CHECK(apps_catalog_find_by_id(e->id) == e);
-        for (size_t j = i + 1; j < n; ++j) {
-            const apps_catalog_entry *o = apps_catalog_get(j);
-            CHECK(!winget_str_eq_ci(e->id, o->id));
-        }
-    }
-}
-
 static void test_service_and_page_ui_smoke(void) {
     winget_service *svc = winget_service_create();
     CHECK(svc != NULL);
@@ -237,7 +215,7 @@ static void test_service_and_page_ui_smoke(void) {
     CHECK(!winget_service_enqueue(svc, WINGET_JOB_INSTALL, "--bad", "Bad", NULL, true, NULL));
     winget_service_destroy(svc);
 
-    /* Render Apps page across all 4 tabs, narrow/wide, light/dark, and expanded drawer. */
+    /* Render Apps page across all 3 tabs, narrow/wide, light/dark, and expanded drawer. */
     apps_page_state page;
     apps_page_init(&page, true);
 
@@ -344,7 +322,7 @@ static void test_icon_helpers(void) {
 
     app_icon_cache *icons = app_icons_create(true);
     CHECK(icons != NULL);
-    CHECK(app_icons_get(icons, "7zip.7zip", "7-Zip", "7-zip.org") == 0);
+    CHECK(app_icons_get(icons, "7zip.7zip", "7-Zip") == 0);
     app_icons_destroy(icons);
 }
 
@@ -353,7 +331,6 @@ int main(void) {
     test_parse_winget_upgrade();
     test_parse_winget_search();
     test_version_and_cmdlines();
-    test_catalog_integrity();
     test_icon_helpers();
     test_service_and_page_ui_smoke();
     if (failures > 0) {

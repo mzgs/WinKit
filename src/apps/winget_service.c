@@ -359,7 +359,7 @@ static bool copy_package_list(const winget_package_list *src, winget_package_lis
     return true;
 }
 
-/* Merge upgrade info into installed entries so Installed/Catalog stay consistent with Updates. */
+/* Merge upgrade info into installed entries so Installed stays consistent with Updates. */
 static void merge_upgrades_into_installed(winget_package_list *installed,
                                           const winget_package_list *upgrades) {
     for (size_t u = 0; u < upgrades->count; ++u) {
