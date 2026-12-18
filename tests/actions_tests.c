@@ -1,4 +1,5 @@
 #include "chrome_internal.h"
+#include "platform.h"
 #include <direct.h>
 #include <process.h>
 #include <stdio.h>
@@ -742,6 +743,8 @@ static void test_quit_guard_blocks_close_and_ctrl_q(void) {
 
     /* Explicit quit confirmation bypasses the busy guard. */
     guard_st.busy = true;
+    CHECK(!app_chrome_relaunch_as_admin(&chrome, NULL, "tweak"));
+    CHECK(app_chrome_is_admin(&chrome) == app_is_process_elevated());
     chrome.quit_confirmed = true;
     CHECK(chrome_handle_window_closing(&chrome));
 

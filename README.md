@@ -44,10 +44,11 @@ src/
   bloat/               Appx/Capabilities/Startup model, curated bloat catalog, service, Remove Bloat page
   sysinfo/             Hardware/OS snapshot, PawnIO & thermal sensors, live telemetry, System Info page
   chrome/              Lifecycle, CLI parsing, Settings dialog, Command Palette, update checker
+  common/              Shared string helpers, byte formatters, and System Restore Point runner
   log/                 Thread-safe, size-capped file logger & Windows crash handlers (`app_log_*`)
   settings/            JSON persistence, atomic writes, keybinding dispatch & conflicts
   platform/            Windows dark mode (DWM), window positioning, UAC elevation, WinHTTP update checks
-tests/                 Unit tests (`log`, `updater`, `actions`, `apps`, `tweak`, `cleaner`, `drivers`, `bloat`, `sysinfo`)
+tests/                 Unit tests (`common`, `log`, `updater`, `actions`, `apps`, `tweak`, `cleaner`, `drivers`, `bloat`, `sysinfo`)
 ```
 
 ## App chrome & settings

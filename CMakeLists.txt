@@ -98,13 +98,17 @@ add_library(app_platform STATIC src/platform/platform_win32.c)
 target_include_directories(app_platform PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/platform")
 target_link_libraries(app_platform PRIVATE app_common advapi32 user32 shell32 winhttp)
 
+add_library(winkit_common STATIC src/common/winkit_common.c)
+target_include_directories(winkit_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/common")
+target_link_libraries(winkit_common PUBLIC app_platform PRIVATE app_common)
+
 add_library(app_log STATIC src/log/app_log.c)
 target_include_directories(app_log PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/log")
 target_link_libraries(app_log PRIVATE app_common)
 
 add_library(app_settings STATIC src/settings/settings.c)
 target_include_directories(app_settings PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/settings")
-target_link_libraries(app_settings PUBLIC app_log app_platform cui::cui PRIVATE app_common yyjson uuid shell32 ole32)
+target_link_libraries(app_settings PUBLIC app_log winkit_common cui::cui PRIVATE app_common yyjson uuid shell32 ole32)
 
 add_library(app_chrome STATIC
     src/chrome/app_chrome.c
@@ -203,6 +207,10 @@ add_custom_target(run COMMAND $<TARGET_FILE:winkit> DEPENDS winkit
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(common_tests tests/common_tests.c)
+    target_link_libraries(common_tests PRIVATE winkit_common app_common)
+    add_test(NAME common_tests COMMAND common_tests)
+
     add_executable(log_tests tests/log_tests.c)
     target_link_libraries(log_tests PRIVATE app_log app_common)
     add_test(NAME log_tests COMMAND log_tests)

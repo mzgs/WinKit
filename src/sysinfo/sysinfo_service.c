@@ -29,6 +29,7 @@
 
 #include "sysinfo_service.h"
 #include "sysinfo_thermal.h"
+#include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -143,16 +144,6 @@ static uint32_t popcount_uintptr(ULONG_PTR mask) {
         ++c;
     }
     return c;
-}
-
-static bool is_process_elevated(void) {
-    HANDLE token = NULL;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-    TOKEN_ELEVATION elev;
-    DWORD ret_len = 0;
-    BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof elev, &ret_len);
-    CloseHandle(token);
-    return ok && elev.TokenIsElevated != 0;
 }
 
 static void format_local_time(time_t t, char *out, size_t cap, bool include_time) {
@@ -271,7 +262,7 @@ static void collect_os_info(sysinfo_os *os) {
         NetApiBufferFree(join_name);
     }
 
-    os->is_admin = is_process_elevated();
+    os->is_admin = app_is_process_elevated();
 
     wchar_t wloc[LOCALE_NAME_MAX_LENGTH] = { 0 };
     if (GetUserDefaultLocaleName(wloc, LOCALE_NAME_MAX_LENGTH) > 0) {

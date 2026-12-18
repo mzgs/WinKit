@@ -1,4 +1,5 @@
 #include "sysinfo_model.h"
+#include "winkit_common.h"
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -122,18 +123,7 @@ bool sysinfo_snapshot_copy(sysinfo_snapshot *dst, const sysinfo_snapshot *src) {
 /* ---------------- String & placeholder helpers ---------------- */
 
 bool sysinfo_str_contains_ci(const char *haystack, const char *needle) {
-    if (!needle || !needle[0]) return true;
-    if (!haystack || !haystack[0]) return false;
-    for (const char *h = haystack; *h; ++h) {
-        const char *a = h;
-        const char *b = needle;
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-            ++a;
-            ++b;
-        }
-        if (*b == '\0') return true;
-    }
-    return false;
+    return winkit_str_contains_ci(haystack, needle);
 }
 
 void sysinfo_trim_spaces(char *s) {
@@ -190,13 +180,7 @@ bool sysinfo_is_placeholder_string(const char *s) {
         "chassis serial number",
     };
     for (size_t i = 0; i < sizeof k_placeholders / sizeof k_placeholders[0]; ++i) {
-        const char *a = tmp;
-        const char *b = k_placeholders[i];
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-            ++a;
-            ++b;
-        }
-        if (*a == '\0' && *b == '\0') return true;
+        if (winkit_str_eq_ci(tmp, k_placeholders[i])) return true;
     }
     return false;
 }
@@ -216,53 +200,11 @@ void sysinfo_normalize_windows_product_name(char *product_name, size_t cap, uint
 /* ---------------- Formatting helpers ---------------- */
 
 void sysinfo_format_bytes(uint64_t bytes, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    if (bytes == 0) {
-        snprintf(out, cap, "0 B");
-        return;
-    }
-    const double kib = 1024.0;
-    const double mib = kib * 1024.0;
-    const double gib = mib * 1024.0;
-    const double tib = gib * 1024.0;
-    double b = (double)bytes;
-    if (b >= tib) {
-        snprintf(out, cap, "%.2f TB", b / tib);
-    } else if (b >= gib) {
-        snprintf(out, cap, "%.1f GB", b / gib);
-    } else if (b >= mib) {
-        if (bytes % (1024ULL * 1024ULL) == 0 && bytes < 1024ULL * 1024ULL * 1024ULL) {
-            snprintf(out, cap, "%llu MB", (unsigned long long)(bytes / (1024ULL * 1024ULL)));
-        } else {
-            snprintf(out, cap, "%.1f MB", b / mib);
-        }
-    } else if (b >= kib) {
-        if (bytes % 1024ULL == 0) {
-            snprintf(out, cap, "%llu KB", (unsigned long long)(bytes / 1024ULL));
-        } else {
-            snprintf(out, cap, "%.1f KB", b / kib);
-        }
-    } else {
-        snprintf(out, cap, "%llu B", (unsigned long long)bytes);
-    }
+    winkit_format_bytes(bytes, WINKIT_BYTES_EXACT_WHOLE, out, cap);
 }
 
 void sysinfo_format_bytes_decimal(uint64_t bytes, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    if (bytes == 0) {
-        snprintf(out, cap, "—");
-        return;
-    }
-    double b = (double)bytes;
-    if (b >= 1e12) {
-        snprintf(out, cap, "%.2f TB", b / 1e12);
-    } else if (b >= 1e9) {
-        snprintf(out, cap, "%.0f GB", b / 1e9);
-    } else if (b >= 1e6) {
-        snprintf(out, cap, "%.0f MB", b / 1e6);
-    } else {
-        sysinfo_format_bytes(bytes, out, cap);
-    }
+    winkit_format_bytes(bytes, WINKIT_BYTES_DECIMAL_DISK, out, cap);
 }
 
 void sysinfo_format_freq_mhz(uint32_t mhz, char *out, size_t cap) {

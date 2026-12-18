@@ -10,6 +10,7 @@
 #include "tweak_service.h"
 #include "app_log.h"
 #include "platform.h"
+#include "winkit_common.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -733,15 +734,14 @@ static void run_apply_batch(tweak_service *s, const bool *mask, const bool *desi
 
     if (create_rp && is_admin) {
         output_printf(s, "Creating Windows System Restore Point (WinKit System Tweaks)…\n");
-        char out[512] = { 0 };
-        DWORD code = 0;
-        if (run_hidden_capture(
-                "powershell.exe -NoProfile -NonInteractive -Command "
-                "\"Checkpoint-Computer -Description 'WinKit System Tweaks' -RestorePointType MODIFY_SETTINGS\"",
-                out, sizeof out, &code)) {
+        char rp_err[200] = "";
+        if (winkit_create_restore_point("WinKit System Tweaks",
+                                        NULL, NULL, NULL, NULL, NULL,
+                                        rp_err, sizeof rp_err)) {
             output_printf(s, "\x1b[32mSystem Restore Point created.\x1b[0m\n");
         } else {
-            output_printf(s, "\x1b[33mWarning: could not create restore point (may be disabled or created within 24h).\x1b[0m\n");
+            output_printf(s, "\x1b[33mWarning: %s\x1b[0m\n",
+                          rp_err[0] ? rp_err : "could not create restore point.");
         }
     }
 

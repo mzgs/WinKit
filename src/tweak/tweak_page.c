@@ -1,5 +1,4 @@
 #include "tweak_page.h"
-#include "platform.h"
 #include <cui/cui_app.h>
 #include <math.h>
 #include <stdio.h>
@@ -40,20 +39,6 @@ static void stage_preset(tweak_page_state *page, uint32_t preset_bit) {
         }
     }
     page->desired_initialized = true;
-}
-
-static void trigger_relaunch_admin(cui_ctx *ui, app_chrome *chrome) {
-    bool cancelled = false;
-    const char *settings_path = chrome ? chrome->cli.settings_path : NULL;
-    bool sw = chrome ? chrome->cli.software_renderer : false;
-    if (app_relaunch_as_admin("tweak", settings_path, sw, &cancelled)) {
-        cui_app_quit(NULL);
-    } else if (chrome && ui) {
-        app_chrome_notify(chrome, ui,
-                          cancelled ? "Administrator elevation cancelled."
-                                    : "Could not restart WinKit as Administrator.",
-                          cancelled ? CUI_TONE_INFO : CUI_TONE_DANGER);
-    }
 }
 
 void tweak_page_trigger_export(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome) {
@@ -464,18 +449,6 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                         }
                     }
                     cui_pop_disabled(ui);
-                    cui_separator(ui);
-                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-                        cui_text(ui, page->status.is_admin ? "Running as Administrator"
-                                                           : "Running as Standard User",
-                                 .size = 12, .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL);
-                        if (!page->status.is_admin) {
-                            if (cui_button(ui, "Elevate", .icon = CUI_ICON_SHIELD,
-                                           .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
-                                trigger_relaunch_admin(ui, chrome);
-                            }
-                        }
-                    }
                 }
 
                 if (narrow) {
@@ -561,9 +534,6 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                 cui_badge(ui, stat_badge,
                           .tone = page->status.applied_count > 0 ? CUI_TONE_ACCENT : CUI_TONE_NEUTRAL,
                           .size = CUI_SIZE_SM);
-                cui_badge(ui, page->status.is_admin ? "Admin" : "Standard",
-                          .tone = page->status.is_admin ? CUI_TONE_SUCCESS : CUI_TONE_NEUTRAL,
-                          .dot = page->status.is_admin, .size = CUI_SIZE_SM);
             }
 
             /* Explorer / Reboot banners */
@@ -608,7 +578,7 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                     if (pending_needs_admin > 0 && !page->status.is_admin) {
                         if (cui_button(ui, "Restart as Admin", .icon = CUI_ICON_SHIELD,
                                        .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
-                            trigger_relaunch_admin(ui, chrome);
+                            app_chrome_relaunch_as_admin(chrome, ui, "tweak");
                         }
                     }
                     if (cui_button(ui, "Discard", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,

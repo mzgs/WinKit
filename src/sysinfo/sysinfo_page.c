@@ -709,17 +709,7 @@ static void draw_overview(sysinfo_page_state *page, cui_ctx *ui, app_chrome *chr
                                    "Restart as Administrator##si-pio-elev", CUI_ICON_SHIELD, false,
                                    NULL, NULL, &do_elevate, NULL);
                 if (do_elevate) {
-                    bool cancelled = false;
-                    const char *spath = chrome ? chrome->cli.settings_path : NULL;
-                    bool sw = chrome ? chrome->cli.software_renderer : false;
-                    if (sysinfo_relaunch_as_admin(spath, sw, &cancelled)) {
-                        cui_app_quit(NULL);
-                    } else {
-                        notify_ui(chrome, ui,
-                                  cancelled ? "Administrator elevation cancelled."
-                                            : "Could not restart WinKit as Administrator.",
-                                  cancelled ? CUI_TONE_INFO : CUI_TONE_DANGER);
-                    }
+                    app_chrome_relaunch_as_admin(chrome, ui, "system-info");
                 }
             }
         }

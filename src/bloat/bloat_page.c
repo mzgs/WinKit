@@ -77,20 +77,6 @@ static const bloat_app *find_app_by_full_name(const bloat_page_state *page, cons
     return NULL;
 }
 
-static void trigger_relaunch_admin(cui_ctx *ui, app_chrome *chrome) {
-    bool cancelled = false;
-    const char *settings_path = chrome ? chrome->cli.settings_path : NULL;
-    bool sw = chrome ? chrome->cli.software_renderer : false;
-    if (app_relaunch_as_admin("bloat", settings_path, sw, &cancelled)) {
-        cui_app_quit(NULL);
-    } else if (chrome && ui) {
-        app_chrome_notify(chrome, ui,
-                          cancelled ? "Administrator elevation cancelled."
-                                    : "Could not restart WinKit as Administrator.",
-                          cancelled ? CUI_TONE_INFO : CUI_TONE_DANGER);
-    }
-}
-
 static void maybe_enqueue_restore_point(bloat_page_state *page) {
     if (!page || !page->service) return;
     if (page->create_restore_point && page->status.is_admin && !page->restore_point_created_session) {
@@ -422,10 +408,6 @@ static void draw_apps_tab(bloat_page_state *page, cui_ctx *ui, app_chrome *chrom
                 cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
                     cui_icon(ui, CUI_ICON_SHIELD, 15, CUI_COLOR_SUCCESS);
                     cui_text(ui, "Safety Guard", .font = CUI_FONT_MEDIUM, .size = 13, .nowrap = true);
-                    cui_spacer(ui);
-                    cui_badge(ui, page->status.is_admin ? "Admin" : "Standard",
-                              .tone = page->status.is_admin ? CUI_TONE_SUCCESS : CUI_TONE_NEUTRAL,
-                              .dot = page->status.is_admin, .size = CUI_SIZE_SM);
                 }
                 cui_text(ui, "Core runtimes guarded",
                          .font = CUI_FONT_MEDIUM, .size = 13, .nowrap = true);
@@ -680,7 +662,7 @@ static void draw_features_tab(bloat_page_state *page, cui_ctx *ui, app_chrome *c
                                 .icon = CUI_ICON_SHIELD,
                                 .description = "Inspecting and removing Windows Optional Capabilities (Steps Recorder, IE Mode, Legacy Media Player, Fax & Scan) requires running WinKit as Administrator.",
                                 .action = "Restart as Administrator")) {
-                trigger_relaunch_admin(ui, chrome);
+                app_chrome_relaunch_as_admin(chrome, ui, "bloat");
             }
         }
         return;
@@ -1219,18 +1201,6 @@ void bloat_page_draw(bloat_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                                .disabled = !page->status.is_admin);
                     cui_switch(ui, "Auto-open output log", &page->auto_open_log,
                                .description = "Show the live drawer when app removal jobs start");
-                    cui_separator(ui);
-                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-                        cui_text(ui, page->status.is_admin ? "Running as Administrator"
-                                                           : "Running as Standard User",
-                                 .size = 12, .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL);
-                        if (!page->status.is_admin) {
-                            if (cui_button(ui, "Elevate", .icon = CUI_ICON_SHIELD,
-                                           .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
-                                trigger_relaunch_admin(ui, chrome);
-                            }
-                        }
-                    }
                 }
 
                 if (narrow) {

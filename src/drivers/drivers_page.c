@@ -152,17 +152,7 @@ static void open_ms_catalog_for_hwid(const char *hwid, cui_ctx *ui, app_chrome *
 }
 
 static void trigger_relaunch_admin(cui_ctx *ui, app_chrome *chrome) {
-    bool cancelled = false;
-    const char *settings_path = chrome ? chrome->cli.settings_path : NULL;
-    bool sw = chrome ? chrome->cli.software_renderer : false;
-    if (drivers_relaunch_as_admin(settings_path, sw, &cancelled)) {
-        cui_app_quit(NULL);
-    } else if (chrome && ui) {
-        app_chrome_notify(chrome, ui,
-                          cancelled ? "Administrator elevation cancelled."
-                                    : "Could not restart WinKit as Administrator.",
-                          cancelled ? CUI_TONE_INFO : CUI_TONE_DANGER);
-    }
+    app_chrome_relaunch_as_admin(chrome, ui, "drivers");
 }
 
 static bool enqueue_driver_update(drivers_page_state *page, cui_ctx *ui, app_chrome *chrome,
@@ -506,10 +496,6 @@ static void draw_vendor_summary_strip(drivers_page_state *page, cui_ctx *ui, boo
                     snprintf(buf, sizeof buf, "%zu Devices", page->status.key_device_count);
                     cui_badge(ui, buf, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
                 }
-                cui_spacer(ui);
-                cui_badge(ui, page->status.is_admin ? "Admin" : "Standard",
-                          .tone = page->status.is_admin ? CUI_TONE_SUCCESS : CUI_TONE_NEUTRAL,
-                          .dot = page->status.is_admin, .size = CUI_SIZE_SM);
             }
             cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true, .align = CUI_ALIGN_CENTER) {
                 if (page->sys_info.gpu_support_url[0]) {
@@ -608,12 +594,6 @@ static void draw_vendor_summary_strip(drivers_page_state *page, cui_ctx *ui, boo
             cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
                 cui_icon(ui, CUI_ICON_SHIELD, 15, CUI_COLOR_TEXT_SECONDARY);
                 cui_text(ui, "System", .font = CUI_FONT_MEDIUM, .size = 13, .nowrap = true);
-                cui_spacer(ui);
-                if (page->status.is_admin) {
-                    cui_badge(ui, "Admin", .tone = CUI_TONE_SUCCESS, .dot = true, .size = CUI_SIZE_SM);
-                } else {
-                    cui_badge(ui, "Standard", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
-                }
             }
             char sys_label[192];
             if (has_oem) {
@@ -1816,18 +1796,6 @@ void drivers_page_draw(drivers_page_state *page, cui_ctx *ui, app_chrome *chrome
                                .description = "Show the live drawer when driver tasks start");
                     cui_switch(ui, "Create Restore Point first", &page->create_restore_point,
                                .description = "Create a Windows System Restore Point before installing updates");
-                    cui_separator(ui);
-                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-                        cui_text(ui, page->status.is_admin ? "Running as Administrator"
-                                                           : "Running as Standard User",
-                                 .size = 12, .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL);
-                        if (!page->status.is_admin) {
-                            if (cui_button(ui, "Elevate", .icon = CUI_ICON_SHIELD,
-                                           .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
-                                trigger_relaunch_admin(ui, chrome);
-                            }
-                        }
-                    }
                 }
 
                 char log_btn_label[32];

@@ -116,6 +116,9 @@ typedef struct {
     /* Bumped on bulk settings import/reset so pages can re-sync overrides. */
     uint64_t settings_bulk_revision;
 
+    /* Cached process elevation state (queried once at startup). */
+    bool is_admin;
+
     /* Update checker state */
     struct app_updater *updater;
     bool update_startup_checked;
@@ -177,6 +180,10 @@ bool app_palette_add(app_palette_builder *builder, const app_palette_command *cm
 void app_chrome_set_quit_guard(app_chrome *chrome, app_quit_guard_fn guard, void *user);
 bool app_chrome_has_active_jobs(const app_chrome *chrome, char *summary, size_t summary_cap);
 void app_chrome_request_quit(app_chrome *chrome, cui_ctx *ui);
+
+/* Privilege status & shared UAC elevation relaunch (guarded against active jobs). */
+bool app_chrome_is_admin(const app_chrome *chrome);
+bool app_chrome_relaunch_as_admin(app_chrome *chrome, cui_ctx *ui, const char *page_slug);
 
 /* Call at the start and end of frame() around your application UI. */
 void app_chrome_begin_frame(app_chrome *chrome, cui_ctx *ui);

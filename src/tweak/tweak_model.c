@@ -1,4 +1,5 @@
 #include "tweak_model.h"
+#include "winkit_common.h"
 #include <cui/cui.h>
 #include <yyjson.h>
 #include <ctype.h>
@@ -1367,29 +1368,11 @@ const char *tweak_state_label(tweak_state st) {
 }
 
 bool tweak_str_eq_ci(const char *a, const char *b) {
-    if (!a) a = "";
-    if (!b) b = "";
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
+    return winkit_str_eq_ci(a, b);
 }
 
 bool tweak_str_contains_ci(const char *text, const char *query) {
-    if (!query || !query[0]) return true;
-    if (!text || !text[0]) return false;
-    for (; *text; ++text) {
-        const char *a = text;
-        const char *b = query;
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-            ++a;
-            ++b;
-        }
-        if (!*b) return true;
-    }
-    return false;
+    return winkit_str_contains_ci(text, query);
 }
 
 tweak_state tweak_eval_state(size_t matched_ops, size_t total_ops) {

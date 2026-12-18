@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <cui/cui.h>
 #include "cleaner_model.h"
+#include "winkit_common.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,62 +41,19 @@ const char *cleaner_risk_label(cleaner_risk risk) {
 }
 
 bool cleaner_str_eq_ci(const char *a, const char *b) {
-    if (!a) a = "";
-    if (!b) b = "";
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
+    return winkit_str_eq_ci(a, b);
 }
 
 bool cleaner_str_contains_ci(const char *text, const char *query) {
-    if (!query || !query[0]) return true;
-    if (!text || !text[0]) return false;
-    for (; *text; ++text) {
-        const char *a = text;
-        const char *b = query;
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-            ++a;
-            ++b;
-        }
-        if (!*b) return true;
-    }
-    return false;
+    return winkit_str_contains_ci(text, query);
 }
 
 void cleaner_format_bytes(uint64_t bytes, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    static const char *const units[] = { "B", "KB", "MB", "GB", "TB" };
-    double val = (double)bytes;
-    int unit = 0;
-    while (val >= 1024.0 && unit < 4) {
-        val /= 1024.0;
-        unit++;
-    }
-    if (unit == 0) {
-        snprintf(out, cap, "%llu B", (unsigned long long)bytes);
-    } else if (val >= 100.0) {
-        snprintf(out, cap, "%.0f %s", val, units[unit]);
-    } else {
-        snprintf(out, cap, "%.1f %s", val, units[unit]);
-    }
+    winkit_format_bytes(bytes, WINKIT_BYTES_DEFAULT, out, cap);
 }
 
 bool cleaner_format_badge_bytes(uint64_t bytes, char *out, size_t cap) {
-    if (!out || cap == 0) return false;
-    out[0] = '\0';
-    if (bytes < 1024ULL * 1024ULL) return false;
-    double mb = (double)bytes / (1024.0 * 1024.0);
-    if (mb >= 1024.0) {
-        snprintf(out, cap, "%.1f GB", mb / 1024.0);
-    } else if (mb >= 100.0) {
-        snprintf(out, cap, "%.0f MB", mb);
-    } else {
-        snprintf(out, cap, "%.1f MB", mb);
-    }
-    return true;
+    return winkit_format_badge_bytes(bytes, out, cap);
 }
 
 bool cleaner_wildcard_match_ci(const char *pattern, const char *text) {

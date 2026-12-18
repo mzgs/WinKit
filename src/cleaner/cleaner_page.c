@@ -1,5 +1,4 @@
 #include "cleaner_page.h"
-#include "platform.h"
 #include <cui/cui_app.h>
 #include <math.h>
 #include <stdio.h>
@@ -17,20 +16,6 @@ static void apply_safe_selection(cleaner_page_state *page) {
         page->selected[i] = t->default_selected && (!t->needs_admin || page->status.is_admin);
     }
     page->selection_initialized = true;
-}
-
-static void trigger_relaunch_admin(cui_ctx *ui, app_chrome *chrome) {
-    bool cancelled = false;
-    const char *settings_path = chrome ? chrome->cli.settings_path : NULL;
-    bool sw = chrome ? chrome->cli.software_renderer : false;
-    if (app_relaunch_as_admin("cleaner", settings_path, sw, &cancelled)) {
-        cui_app_quit(NULL);
-    } else if (chrome && ui) {
-        app_chrome_notify(chrome, ui,
-                          cancelled ? "Administrator elevation cancelled."
-                                    : "Could not restart WinKit as Administrator.",
-                          cancelled ? CUI_TONE_INFO : CUI_TONE_DANGER);
-    }
 }
 
 static const cleaner_target *find_target_by_id(const cleaner_page_state *page, const char *id) {
@@ -280,10 +265,6 @@ static void draw_summary_strip(cleaner_page_state *page, cui_ctx *ui, bool narro
                 snprintf(drv_title, sizeof drv_title, "System Drive (%s)",
                          page->status.sys_drive.valid ? page->status.sys_drive.drive_label : "C:");
                 cui_text(ui, drv_title, .font = CUI_FONT_MEDIUM, .size = 13, .nowrap = true);
-                cui_spacer(ui);
-                cui_badge(ui, page->status.is_admin ? "Admin" : "Standard",
-                          .tone = page->status.is_admin ? CUI_TONE_SUCCESS : CUI_TONE_NEUTRAL,
-                          .dot = page->status.is_admin, .size = CUI_SIZE_SM);
             }
             if (page->status.sys_drive.valid && page->status.sys_drive.total_bytes > 0) {
                 float pct = (float)((double)page->status.sys_drive.used_bytes /
@@ -545,18 +526,6 @@ void cleaner_page_draw(cleaner_page_state *page, cui_ctx *ui, app_chrome *chrome
                     }
                     cui_switch(ui, "Auto-open output log", &page->auto_open_log,
                                .description = "Show the live output drawer when cleaning starts");
-                    cui_separator(ui);
-                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-                        cui_text(ui, page->status.is_admin ? "Running as Administrator"
-                                                           : "Running as Standard User",
-                                 .size = 12, .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL);
-                        if (!page->status.is_admin) {
-                            if (cui_button(ui, "Elevate", .icon = CUI_ICON_SHIELD,
-                                           .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
-                                trigger_relaunch_admin(ui, chrome);
-                            }
-                        }
-                    }
                 }
 
                 if (narrow) {
@@ -594,7 +563,7 @@ void cleaner_page_draw(cleaner_page_state *page, cui_ctx *ui, app_chrome *chrome
                     cui_text(ui, msg, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL);
                     if (cui_button(ui, "Restart as Administrator", .icon = CUI_ICON_SHIELD,
                                    .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM)) {
-                        trigger_relaunch_admin(ui, chrome);
+                        app_chrome_relaunch_as_admin(chrome, ui, "cleaner");
                     }
                 }
             }

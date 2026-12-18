@@ -20,6 +20,7 @@
 #include "sysinfo_pawnio.h"
 #include "pawnio_modules.h"
 #include "app_log.h"
+#include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -623,44 +624,5 @@ bool sysinfo_pawnio_install_blocking(char *err_out, size_t err_cap) {
 
 bool sysinfo_relaunch_as_admin(const char *settings_path, bool software_renderer,
                                bool *user_cancelled_out) {
-    if (user_cancelled_out) *user_cancelled_out = false;
-
-    wchar_t exe_path[MAX_PATH] = { 0 };
-    DWORD exe_len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
-    if (exe_len == 0 || exe_len >= MAX_PATH) return false;
-
-    char params_utf8[1024];
-    int pos = snprintf(params_utf8, sizeof params_utf8, "--page system-info");
-    if (software_renderer && pos > 0 && (size_t)pos < sizeof params_utf8) {
-        pos += snprintf(params_utf8 + pos, sizeof params_utf8 - (size_t)pos, " --software");
-    }
-    if (settings_path && settings_path[0] && pos > 0 && (size_t)pos < sizeof params_utf8) {
-        snprintf(params_utf8 + pos, sizeof params_utf8 - (size_t)pos, " --settings \"%s\"", settings_path);
-    }
-
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, params_utf8, -1, NULL, 0);
-    if (wlen <= 0) return false;
-    wchar_t *wparams = malloc((size_t)wlen * sizeof(wchar_t));
-    if (!wparams) return false;
-    MultiByteToWideChar(CP_UTF8, 0, params_utf8, -1, wparams, wlen);
-
-    SHELLEXECUTEINFOW sei;
-    memset(&sei, 0, sizeof sei);
-    sei.cbSize = sizeof sei;
-    sei.lpVerb = L"runas";
-    sei.lpFile = exe_path;
-    sei.lpParameters = wparams;
-    sei.nShow = SW_SHOWNORMAL;
-
-    BOOL ok = ShellExecuteExW(&sei);
-    DWORD err = ok ? 0 : GetLastError();
-    free(wparams);
-
-    if (!ok) {
-        if (err == ERROR_CANCELLED && user_cancelled_out) {
-            *user_cancelled_out = true;
-        }
-        return false;
-    }
-    return true;
+    return app_relaunch_as_admin("system-info", settings_path, software_renderer, user_cancelled_out);
 }

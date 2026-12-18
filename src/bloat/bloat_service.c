@@ -7,6 +7,7 @@
 #include "bloat_service.h"
 #include "app_log.h"
 #include "platform.h"
+#include "winkit_common.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -102,6 +103,21 @@ static void output_printf(bloat_service *s, const char *fmt, ...) {
     lock_svc(s);
     output_push_locked(s, buf, len);
     unlock_svc(s);
+}
+
+static void bloat_rp_output_cb(const char *text, size_t len, void *user) {
+    bloat_service *s = (bloat_service *)user;
+    lock_svc(s);
+    output_push_locked(s, text, len);
+    unlock_svc(s);
+}
+
+static bool bloat_rp_cancel_cb(void *user) {
+    bloat_service *s = (bloat_service *)user;
+    lock_svc(s);
+    bool stop = s->cancel_current_job || s->shutdown;
+    unlock_svc(s);
+    return stop;
 }
 
 static void event_push_locked(bloat_service *s, const bloat_job *job) {
@@ -565,18 +581,12 @@ static DWORD WINAPI queue_worker_thread(LPVOID param) {
             char cmd[1280];
 
             if (job.kind == BLOAT_JOB_CREATE_RESTORE_POINT) {
-                if (!is_admin) {
-                    snprintf(err, sizeof err, "Administrator privileges required for restore points.");
-                } else {
-                    output_printf(s, "\x1b[36m==> Creating Windows System Restore Point…\x1b[0m\n");
-                    ok = run_ps_command(
-                        s,
-                        "Checkpoint-Computer -Description 'WinKit Remove Bloat' -RestorePointType MODIFY_SETTINGS",
-                        true, true, NULL, &code, &cancelled);
-                    if (!ok && !cancelled) {
-                        snprintf(err, sizeof err, "Could not create restore point (may be disabled or created recently).");
-                    }
-                }
+                output_printf(s, "\x1b[36m==> Creating Windows System Restore Point…\x1b[0m\n");
+                int rp_code = -1;
+                ok = winkit_create_restore_point("WinKit Remove Bloat",
+                                                 bloat_rp_output_cb, bloat_rp_cancel_cb, s,
+                                                 &cancelled, &rp_code, err, sizeof err);
+                code = (DWORD)rp_code;
             } else if (job.kind == BLOAT_JOB_REMOVE_APP) {
                 if (!bloat_is_safe_identifier(job.target_id)) {
                     snprintf(err, sizeof err, "Rejected unsafe package identifier.");

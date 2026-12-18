@@ -1,5 +1,6 @@
 #include "chrome_internal.h"
 #include "platform.h"
+#include "winkit_common.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -67,15 +68,7 @@ void chrome_reset_settings(app_chrome *chrome) {
 }
 
 bool app_contains_ignore_case(const char *text, const char *query) {
-    for (; *text; ++text) {
-        const char *a = text, *b = query;
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-            ++a;
-            ++b;
-        }
-        if (!*b) return true;
-    }
-    return !*query;
+    return winkit_str_contains_ci(text, query);
 }
 
 static cui_theme_mode resolve_theme_mode(app_chrome *chrome, cui_ctx *ui,
@@ -658,6 +651,40 @@ void app_chrome_set_quit_guard(app_chrome *chrome, app_quit_guard_fn guard, void
     chrome->quit_guard_user = user;
 }
 
+bool app_chrome_is_admin(const app_chrome *chrome) {
+    return chrome ? chrome->is_admin : app_is_process_elevated();
+}
+
+bool app_chrome_relaunch_as_admin(app_chrome *chrome, cui_ctx *ui, const char *page_slug) {
+    if (chrome && app_chrome_has_active_jobs(chrome, NULL, 0)) {
+        if (ui) {
+            app_chrome_notify(chrome, ui,
+                              "Wait for active tasks to finish before restarting as Administrator.",
+                              CUI_TONE_WARNING);
+        }
+        return false;
+    }
+    if (chrome) {
+        capture_live_window_bounds(chrome);
+        save_if_dirty(chrome);
+    }
+    bool cancelled = false;
+    const char *settings_path = chrome ? chrome->cli.settings_path : NULL;
+    bool sw = chrome ? chrome->cli.software_renderer : false;
+    if (app_relaunch_as_admin(page_slug, settings_path, sw, &cancelled)) {
+        if (chrome) chrome->quit_confirmed = true;
+        cui_app_quit(NULL);
+        return true;
+    }
+    if (chrome && ui) {
+        app_chrome_notify(chrome, ui,
+                          cancelled ? "Administrator elevation cancelled."
+                                    : "Could not restart WinKit as Administrator.",
+                          cancelled ? CUI_TONE_INFO : CUI_TONE_DANGER);
+    }
+    return false;
+}
+
 bool app_chrome_has_active_jobs(const app_chrome *chrome, char *summary, size_t summary_cap) {
     if (summary && summary_cap > 0) summary[0] = '\0';
     if (!chrome) return false;
@@ -1065,6 +1092,7 @@ bool app_chrome_init(app_chrome *chrome, int argc, char **argv, int *exit_code) 
 
     memset(chrome, 0, sizeof *chrome);
     chrome->settings = chrome_default_settings();
+    chrome->is_admin = app_is_process_elevated();
     chrome->command_palette_kb =
         app_settings_find_keybinding(&chrome->settings, APP_KEYBINDING_COMMAND_PALETTE);
     chrome->cli = cli;

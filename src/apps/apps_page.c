@@ -1,5 +1,6 @@
 #include "apps_page.h"
 #include "apps_popular.h"
+#include "winkit_common.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -11,31 +12,11 @@
 #define APPS_STORE_URL      "https://apps.microsoft.com/detail/9NBLGGH4NNS1"
 
 static bool str_contains_ci(const char *text, const char *query) {
-    if (!query || !query[0]) return true;
-    if (!text || !text[0]) return false;
-    for (; *text; ++text) {
-        const char *a = text;
-        const char *b = query;
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-            ++a;
-            ++b;
-        }
-        if (!*b) return true;
-    }
-    return false;
+    return winkit_str_contains_ci(text, query);
 }
 
 static int str_cmp_ci(const char *a, const char *b) {
-    if (!a) a = "";
-    if (!b) b = "";
-    while (*a && *b) {
-        int ca = tolower((unsigned char)*a);
-        int cb = tolower((unsigned char)*b);
-        if (ca != cb) return ca - cb;
-        ++a;
-        ++b;
-    }
-    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+    return winkit_str_cmp_ci(a, b);
 }
 
 static bool ensure_bool_array(bool **arr, size_t *cap, size_t needed) {

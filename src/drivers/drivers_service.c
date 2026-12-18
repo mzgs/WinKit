@@ -17,6 +17,7 @@
 #include "drivers_service.h"
 #include "app_log.h"
 #include "platform.h"
+#include "winkit_common.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,6 +124,18 @@ static void output_printf(drivers_service *s, const char *fmt, ...) {
     size_t len = (size_t)n;
     if (len >= sizeof buf) len = sizeof buf - 1;
     output_push(s, buf, len);
+}
+
+static void drivers_rp_output_cb(const char *text, size_t len, void *user) {
+    output_push((drivers_service *)user, text, len);
+}
+
+static bool drivers_rp_cancel_cb(void *user) {
+    drivers_service *s = (drivers_service *)user;
+    lock_svc(s);
+    bool stop = s->cancel_current_job || s->shutdown;
+    unlock_svc(s);
+    return stop;
 }
 
 static void event_push_locked(drivers_service *s, const driver_job *job) {
@@ -1267,15 +1280,10 @@ static DWORD WINAPI queue_worker_thread(LPVOID param) {
                 }
                 break;
             case DRIVER_JOB_CREATE_RESTORE_POINT:
-                if (!s->is_admin) {
-                    snprintf(err, sizeof err, "Administrator privileges required to create a restore point.");
-                } else {
-                    snprintf(cmd, sizeof cmd,
-                             "powershell.exe -NoProfile -NonInteractive -Command "
-                             "\"Checkpoint-Computer -Description 'WinKit Driver Update' -RestorePointType MODIFY_SETTINGS\"");
-                    ok = run_pnputil_job(s, cmd, "Creating Windows System Restore Point",
-                                         &cancelled, &exit_code, err, sizeof err);
-                }
+                output_printf(s, "\x1b[36m==> Creating Windows System Restore Point…\x1b[0m\n");
+                ok = winkit_create_restore_point("WinKit Driver Update",
+                                                 drivers_rp_output_cb, drivers_rp_cancel_cb, s,
+                                                 &cancelled, &exit_code, err, sizeof err);
                 break;
             }
 

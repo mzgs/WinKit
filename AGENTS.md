@@ -16,6 +16,7 @@ or dependencies.
 - `src/bloat/`: Appx/Provisioned/Capabilities/Startup model, curated safety-tier catalog, async removal service, and Remove Bloat page (`bloat_model.*`, `bloat_service.*`, `bloat_page.*`).
 - `src/sysinfo/`: hardware/OS snapshot, PawnIO & thermal sensor readers, live telemetry, report export, and System Info page (`sysinfo_model.*`, `sysinfo_pawnio.*`, `sysinfo_thermal.*`, `sysinfo_service.*`, `sysinfo_page.*`).
 - `src/chrome/`: app chrome (`app_chrome.{h,c}`, `settings_dialog.c`, `command_palette.c`, `updater.{h,c}`).
+- `src/common/`: shared case-insensitive string helpers, byte formatters, and Windows System Restore Point runner (`winkit_common.{h,c}`).
 - `src/log/`: thread-safe, size-capped file logging and Windows crash handlers (`app_log.{h,c}`).
 - `src/settings/`: JSON persistence, atomic writes, and keybinding helpers (`settings.{h,c}`).
 - `src/platform/`: Windows dark mode (DWM), window positioning, UAC elevation (`app_is_process_elevated`, `app_relaunch_as_admin`), and WinHTTP update checks (`platform.h`, `platform_win32.c`).
@@ -66,5 +67,5 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-CTest runs `log_tests`, `updater_tests`, `actions_tests`, `apps_tests`, `drivers_tests`, `sysinfo_tests`, `cleaner_tests`, `bloat_tests`, `tweak_tests`, `window_smoke`, and `run_script_smoke`. The smoke tests need a graphical Windows desktop, save `build\window-smoke.png` and `build\run-smoke.png`, and check startup, rendering, and exit.
+CTest runs `common_tests`, `log_tests`, `updater_tests`, `actions_tests`, `apps_tests`, `drivers_tests`, `sysinfo_tests`, `cleaner_tests`, `bloat_tests`, `tweak_tests`, `window_smoke`, and `run_script_smoke`. The smoke tests need a graphical Windows desktop, save `build\window-smoke.png` and `build\run-smoke.png`, and check startup, rendering, and exit.
 For UI changes, also run `.\run.ps1` and exercise the changed interactions, keyboard navigation, resizing, and light/dark themes. Report checks performed and any interaction left untested.

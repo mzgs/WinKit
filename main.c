@@ -2,13 +2,13 @@
 #include <cui/cui.h>
 #include <stdio.h>
 #include "app_chrome.h"
+#include "winkit_common.h"
 #include "apps_page.h"
 #include "tweak_page.h"
 #include "cleaner_page.h"
 #include "drivers_page.h"
 #include "bloat_page.h"
 #include "sysinfo_page.h"
-#include <ctype.h>
 
 #define SIDEBAR_NARROW_BREAKPOINT 640.0f
 
@@ -24,6 +24,7 @@ typedef enum {
 
 typedef struct {
     const char *label;
+    const char *slug;
     const char *icon;
     const char *description;
 } app_page_info;
@@ -31,31 +32,37 @@ typedef struct {
 static const app_page_info k_pages[APP_PAGE_COUNT] = {
     {
         .label = "Apps",
+        .slug = "apps",
         .icon = CUI_ICON_PACKAGE,
         .description = "Install, update, and manage Windows applications.",
     },
     {
         .label = "Tweak",
+        .slug = "tweak",
         .icon = CUI_ICON_SLIDERS_HORIZONTAL,
         .description = "Configure Windows system and performance tweaks.",
     },
     {
         .label = "Cleaner",
+        .slug = "cleaner",
         .icon = CUI_ICON_SPARKLES,
         .description = "Clean temporary files, caches, and system clutter.",
     },
     {
         .label = "Drivers",
+        .slug = "drivers",
         .icon = CUI_ICON_CPU,
         .description = "Inspect, back up, and update hardware drivers.",
     },
     {
         .label = "Remove Bloat",
+        .slug = "bloat",
         .icon = CUI_ICON_TRASH_2,
         .description = "Remove preinstalled apps and unwanted components.",
     },
     {
         .label = "System Info",
+        .slug = "system-info",
         .icon = CUI_ICON_MONITOR,
         .description = "Inspect hardware specs, storage, network, and Windows details.",
     },
@@ -89,26 +96,16 @@ struct app_state {
     uint64_t synced_bulk_revision;
 };
 
-static bool page_name_eq_ci(const char *a, const char *b) {
-    if (!a || !b) return false;
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 static app_page resolve_initial_page(const char *name) {
     if (!name || !name[0]) return APP_PAGE_APPS;
-    if (page_name_eq_ci(name, "apps")) return APP_PAGE_APPS;
-    if (page_name_eq_ci(name, "tweak")) return APP_PAGE_TWEAK;
-    if (page_name_eq_ci(name, "cleaner")) return APP_PAGE_CLEANER;
-    if (page_name_eq_ci(name, "drivers")) return APP_PAGE_DRIVERS;
-    if (page_name_eq_ci(name, "bloat") || page_name_eq_ci(name, "remove-bloat"))
+    if (winkit_str_eq_ci(name, "apps")) return APP_PAGE_APPS;
+    if (winkit_str_eq_ci(name, "tweak")) return APP_PAGE_TWEAK;
+    if (winkit_str_eq_ci(name, "cleaner")) return APP_PAGE_CLEANER;
+    if (winkit_str_eq_ci(name, "drivers")) return APP_PAGE_DRIVERS;
+    if (winkit_str_eq_ci(name, "bloat") || winkit_str_eq_ci(name, "remove-bloat"))
         return APP_PAGE_REMOVE_BLOAT;
-    if (page_name_eq_ci(name, "sysinfo") || page_name_eq_ci(name, "system-info") ||
-        page_name_eq_ci(name, "system_info") || page_name_eq_ci(name, "system"))
+    if (winkit_str_eq_ci(name, "sysinfo") || winkit_str_eq_ci(name, "system-info") ||
+        winkit_str_eq_ci(name, "system_info") || winkit_str_eq_ci(name, "system"))
         return APP_PAGE_SYSTEM_INFO;
     return APP_PAGE_APPS;
 }
@@ -183,8 +180,26 @@ static void on_select_page_command(cui_ctx *ui, void *user) {
     select_page(nav->app, ui, nav->page);
 }
 
+static void on_elevate_command(cui_ctx *ui, void *user) {
+    app_state *app = user;
+    if (!app) return;
+    const char *slug = (app->active_page >= 0 && app->active_page < APP_PAGE_COUNT)
+        ? k_pages[app->active_page].slug
+        : "apps";
+    app_chrome_relaunch_as_admin(&app->chrome, ui, slug);
+}
+
 static void provide_palette_commands(app_palette_builder *builder, void *user) {
     app_state *app = user;
+    if (!app_chrome_is_admin(&app->chrome)) {
+        app_palette_add(builder, &(app_palette_command){
+            .title = "Restart as Administrator",
+            .icon = CUI_ICON_SHIELD,
+            .group = "System",
+            .on_trigger = on_elevate_command,
+            .user = app,
+        });
+    }
     for (int i = 0; i < APP_PAGE_COUNT; ++i) {
         char title[64];
         snprintf(title, sizeof title, "Go to %s", k_pages[i].label);
@@ -231,13 +246,35 @@ static void draw_sidebar_items(cui_ctx *ui, app_state *app, const char *group) {
     }
 }
 
+static void draw_sidebar_footer(cui_ctx *ui, app_state *app) {
+    cui_separator(ui);
+    cui_row(ui, .width = CUI_FILL, .pad_top = 8, .gap = 8, .align = CUI_ALIGN_CENTER) {
+        if (app_chrome_is_admin(&app->chrome)) {
+            cui_badge(ui, "Admin", .icon = CUI_ICON_SHIELD,
+                      .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+        } else {
+            cui_badge(ui, "Standard", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+            cui_spacer(ui);
+            if (cui_button(ui, "Elevate", .icon = CUI_ICON_SHIELD,
+                           .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                           .tooltip = "Restart WinKit as Administrator")) {
+                const char *slug = (app->active_page >= 0 && app->active_page < APP_PAGE_COUNT)
+                    ? k_pages[app->active_page].slug
+                    : "apps";
+                app_chrome_relaunch_as_admin(&app->chrome, ui, slug);
+            }
+        }
+    }
+}
+
 static void draw_sidebar(cui_ctx *ui, app_state *app) {
     cui_column(ui, .width = CUI_PX(220), .height = CUI_FILL,
                .bg = CUI_COLOR_SURFACE_MUTED,
                .pad_x = 12, .pad_top = 4, .pad_bottom = 12) {
-        cui_scroll(ui, .id = "sidebar-nav", .gap = 2) {
+        cui_scroll(ui, .id = "sidebar-nav", .height = CUI_FILL, .gap = 2) {
             draw_sidebar_items(ui, app, "sidebar");
         }
+        draw_sidebar_footer(ui, app);
     }
 }
 
@@ -436,8 +473,11 @@ static void frame(cui_ctx *ui, void *user) {
 
     cui_sheet(ui, APP_NAME, &app->drawer_open, .side = CUI_SIDE_LEFT, .size = 260) {
         cui_id_scope(ui, "sidebar-drawer") {
-            cui_column(ui, .width = CUI_FILL, .gap = 2) {
-                draw_sidebar_items(ui, app, "sidebar-drawer");
+            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 2) {
+                cui_scroll(ui, .id = "sidebar-drawer-nav", .height = CUI_FILL, .gap = 2) {
+                    draw_sidebar_items(ui, app, "sidebar-drawer");
+                }
+                draw_sidebar_footer(ui, app);
             }
         }
     }

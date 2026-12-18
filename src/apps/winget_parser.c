@@ -1,4 +1,5 @@
 #include "winget_parser.h"
+#include "winkit_common.h"
 #include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,22 +39,11 @@ bool winget_package_list_push(winget_package_list *list, const winget_package *p
 
 bool winget_str_eq_ci(const char *a, const char *b) {
     if (!a || !b) return false;
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
+    return winkit_str_eq_ci(a, b);
 }
 
 static bool starts_with_ci(const char *text, const char *prefix) {
-    if (!text || !prefix) return false;
-    while (*prefix) {
-        if (tolower((unsigned char)*text) != tolower((unsigned char)*prefix)) return false;
-        ++text;
-        ++prefix;
-    }
-    return true;
+    return winkit_str_starts_with_ci(text, prefix);
 }
 
 /* Decode one UTF-8 codepoint starting at p (bounded by end). Returns byte count (>= 1). */

@@ -1,4 +1,5 @@
 #include "drivers_model.h"
+#include "winkit_common.h"
 #include <cui/cui_icons.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -8,60 +9,23 @@
 /* ---------------- String helpers ---------------- */
 
 bool drivers_str_eq_ci(const char *a, const char *b) {
-    if (!a) a = "";
-    if (!b) b = "";
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
+    return winkit_str_eq_ci(a, b);
 }
 
 bool drivers_str_contains_ci(const char *haystack, const char *needle) {
-    if (!needle || !needle[0]) return true;
-    if (!haystack || !haystack[0]) return false;
-    for (; *haystack; ++haystack) {
-        const char *a = haystack;
-        const char *b = needle;
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-            ++a;
-            ++b;
-        }
-        if (!*b) return true;
-    }
-    return false;
+    return winkit_str_contains_ci(haystack, needle);
 }
 
 int drivers_str_cmp_ci(const char *a, const char *b) {
-    if (!a) a = "";
-    if (!b) b = "";
-    while (*a && *b) {
-        int ca = tolower((unsigned char)*a);
-        int cb = tolower((unsigned char)*b);
-        if (ca != cb) return ca - cb;
-        ++a;
-        ++b;
-    }
-    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+    return winkit_str_cmp_ci(a, b);
 }
 
 static bool str_starts_with_ci(const char *s, const char *prefix) {
-    if (!s || !prefix) return false;
-    while (*prefix) {
-        if (!*s || tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) return false;
-        ++s;
-        ++prefix;
-    }
-    return true;
+    return winkit_str_starts_with_ci(s, prefix);
 }
 
 static bool str_ends_with_ci(const char *s, const char *suffix) {
-    if (!s || !suffix) return false;
-    size_t sl = strlen(s);
-    size_t pl = strlen(suffix);
-    if (pl > sl) return false;
-    return drivers_str_eq_ci(s + (sl - pl), suffix);
+    return winkit_str_ends_with_ci(s, suffix);
 }
 
 static void trim_inplace(char *s) {
@@ -810,18 +774,7 @@ bool drivers_vendor_support_url(const char *hardware_id, const char *manufacture
 }
 
 void drivers_format_bytes(uint64_t bytes, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    if (bytes == 0) {
-        snprintf(out, cap, "—");
-    } else if (bytes < 1024ULL) {
-        snprintf(out, cap, "%llu B", (unsigned long long)bytes);
-    } else if (bytes < 1024ULL * 1024ULL) {
-        snprintf(out, cap, "%.1f KB", (double)bytes / 1024.0);
-    } else if (bytes < 1024ULL * 1024ULL * 1024ULL) {
-        snprintf(out, cap, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
-    } else {
-        snprintf(out, cap, "%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
-    }
+    winkit_format_bytes(bytes, WINKIT_BYTES_DASH_ZERO, out, cap);
 }
 
 void drivers_populate_system_urls(driver_system_info *info, const driver_device_list *devices) {
