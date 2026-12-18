@@ -13,16 +13,14 @@ typedef struct {
     bool screenshot_mode;
     bool initial_scan_started;
 
-    /* Filters */
-    int active_category; /* 0 = All, 1..TWEAK_CAT_COUNT */
-    int state_filter;    /* 0 = All, 1 = Applied, 2 = Pending, 3 = Safe Only */
+    /* Search */
     char filter[128];
     bool focus_search_pending;
 
     /* Options */
     bool create_restore_point;
-    bool auto_open_log;
     bool restore_point_created_session;
+    bool admin_banner_dismissed;
     bool explorer_banner_dismissed;
     bool reboot_banner_dismissed;
 
@@ -37,13 +35,6 @@ typedef struct {
     /* Inspector sheet */
     bool inspector_open;
     int inspector_index;
-
-    /* Output log drawer */
-    bool drawer_open;
-    char *term_text;
-    cui_terminal_line *term_lines;
-    cui_terminal_buffer term;
-    bool has_term_output;
 
     /* Sidebar badge text cache */
     char badge_buf[16];

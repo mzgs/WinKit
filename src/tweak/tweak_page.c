@@ -1,14 +1,41 @@
 #include "tweak_page.h"
 #include <cui/cui_app.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define TWEAK_TERM_TEXT_CAP  (192 * 1024)
-#define TWEAK_TERM_LINE_CAP  4096
-
 /* ---------------- Helpers ---------------- */
+
+static const char *category_card_title(tweak_category cat) {
+    switch (cat) {
+    case TWEAK_CAT_PRIVACY:     return "Privacy & Telemetry";
+    case TWEAK_CAT_AI:          return "AI Features";
+    case TWEAK_CAT_UI:          return "UI & Explorer";
+    case TWEAK_CAT_PERFORMANCE: return "Performance & System";
+    case TWEAK_CAT_GAMING:      return "Gaming & Input";
+    case TWEAK_CAT_NETWORK:     return "Network & Updates";
+    default:                    return tweak_category_label(cat);
+    }
+}
+
+static const char *category_description(tweak_category cat) {
+    switch (cat) {
+    case TWEAK_CAT_PRIVACY:
+        return "Telemetry, diagnostic services, advertising IDs, suggested content, and app/browser tracking controls.";
+    case TWEAK_CAT_AI:
+        return "Windows Copilot, Recall, Click to Do, AI Fabric service, and built-in Edge, Paint, and Notepad AI.";
+    case TWEAK_CAT_UI:
+        return "File Explorer layout, classic context menus, taskbar icons, Snap Assist, and visual UI tweaks.";
+    case TWEAK_CAT_PERFORMANCE:
+        return "Menu delays, startup and shutdown responsiveness, power plan, NTFS timestamps, and background services.";
+    case TWEAK_CAT_GAMING:
+        return "Game Mode, MMCSS GPU priority, Game DVR capture, pointer precision, HAGS, and VBS settings.";
+    case TWEAK_CAT_NETWORK:
+        return "Windows Update reboot & driver policies, Store auto-updates, Delivery Optimization, and SMBv1.";
+    default:
+        return "Windows system and registry tweaks.";
+    }
+}
 
 static bool is_item_pending(const tweak_page_state *page, size_t i) {
     if (!page || !page->desired_initialized || i >= page->item_count) return false;
@@ -22,6 +49,62 @@ static void reset_desired_to_live(tweak_page_state *page) {
         page->desired[i] = (page->live_states[i] == TWEAK_STATE_APPLIED);
     }
     page->desired_initialized = true;
+}
+
+static bool tweak_matches_query(const tweak_def *def, const char *query) {
+    if (!def) return false;
+    if (!query || !query[0]) return true;
+    if (tweak_str_contains_ci(def->name, query) ||
+        tweak_str_contains_ci(def->description, query) ||
+        tweak_str_contains_ci(tweak_category_label(def->category), query) ||
+        tweak_str_contains_ci(category_card_title(def->category), query)) {
+        return true;
+    }
+    for (size_t k = 0; k < def->op_count; ++k) {
+        if (tweak_str_contains_ci(def->ops[k].subkey, query) ||
+            tweak_str_contains_ci(def->ops[k].value_name, query)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void format_tweak_tooltip(const tweak_page_state *page, size_t idx,
+                                 const tweak_def *def, bool pending, bool locked,
+                                 char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!def) return;
+
+    const char *prefix = "";
+    if (locked) {
+        prefix = "[Requires Admin] ";
+    } else if (pending) {
+        prefix = page->desired[idx] ? "[Will Apply] " : "[Will Revert] ";
+    } else if (page->live_states[idx] == TWEAK_STATE_PARTIAL) {
+        prefix = "[Partially Applied] ";
+    }
+
+    char tags[96] = { 0 };
+    size_t tpos = 0;
+    if (def->risk == TWEAK_RISK_ADVANCED) {
+        tpos += (size_t)snprintf(tags + tpos, sizeof tags - tpos, "%sAdvanced", tpos ? " · " : "");
+    }
+    if (def->needs_admin && !locked) {
+        tpos += (size_t)snprintf(tags + tpos, sizeof tags - tpos, "%sAdmin", tpos ? " · " : "");
+    }
+    if (def->needs_explorer_restart) {
+        tpos += (size_t)snprintf(tags + tpos, sizeof tags - tpos, "%sExplorer restart", tpos ? " · " : "");
+    }
+    if (def->needs_reboot) {
+        tpos += (size_t)snprintf(tags + tpos, sizeof tags - tpos, "%sReboot", tpos ? " · " : "");
+    }
+
+    if (tpos > 0) {
+        snprintf(out, cap, "%s%s (%s · Right-click for keys)", prefix, def->description, tags);
+    } else {
+        snprintf(out, cap, "%s%s (Right-click for keys)", prefix, def->description);
+    }
 }
 
 void tweak_page_trigger_export(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome) {
@@ -103,7 +186,6 @@ static void apply_staged_changes(tweak_page_state *page) {
     bool do_rp = page->create_restore_point && page->status.is_admin && !page->restore_point_created_session;
     if (tweak_service_request_apply(page->service, mask, page->desired, page->item_count, do_rp)) {
         if (do_rp) page->restore_point_created_session = true;
-        if (page->auto_open_log) page->drawer_open = true;
     }
 }
 
@@ -128,12 +210,7 @@ static void sync_service_state(tweak_page_state *page, cui_ctx *ui, app_chrome *
 
     char chunk[4096];
     for (int iter = 0; iter < 16; ++iter) {
-        size_t got = tweak_service_drain_output(page->service, chunk, sizeof chunk);
-        if (got == 0) break;
-        if (page->term_text && page->term_lines) {
-            cui_terminal_write(&page->term, chunk, (int)got);
-            page->has_term_output = true;
-        }
+        if (tweak_service_drain_output(page->service, chunk, sizeof chunk) == 0) break;
     }
 
     tweak_event ev;
@@ -158,19 +235,9 @@ void tweak_page_init(tweak_page_state *page, bool screenshot_mode, const char *b
     memset(page, 0, sizeof *page);
     page->screenshot_mode = screenshot_mode;
     page->create_restore_point = true;
-    page->auto_open_log = true;
     page->inspector_index = -1;
     page->item_count = tweak_catalog_count();
     if (page->item_count > TWEAK_MAX_ITEMS) page->item_count = TWEAK_MAX_ITEMS;
-
-    page->term_text = malloc(TWEAK_TERM_TEXT_CAP);
-    page->term_lines = malloc(TWEAK_TERM_LINE_CAP * sizeof *page->term_lines);
-    if (page->term_text && page->term_lines) {
-        cui_terminal_init(&page->term, page->term_text, TWEAK_TERM_TEXT_CAP,
-                          page->term_lines, TWEAK_TERM_LINE_CAP);
-        cui_terminal_printf(&page->term,
-                            "\x1b[2mReady. Registry changes, power plan updates, and backup snapshots log here.\x1b[0m\n");
-    }
 
     page->service = tweak_service_create(backup_dir);
     if (page->service) {
@@ -184,10 +251,6 @@ void tweak_page_shutdown(tweak_page_state *page) {
         tweak_service_destroy(page->service);
         page->service = NULL;
     }
-    free(page->term_text);
-    free(page->term_lines);
-    page->term_text = NULL;
-    page->term_lines = NULL;
 }
 
 void tweak_page_tick_background(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome) {
@@ -279,10 +342,7 @@ static void draw_inspector_sheet(tweak_page_state *page, cui_ctx *ui, bool narro
                             bool vals[TWEAK_MAX_ITEMS] = { 0 };
                             mask[page->inspector_index] = true;
                             vals[page->inspector_index] = false;
-                            if (tweak_service_request_apply(page->service, mask, vals, page->item_count, false) &&
-                                page->auto_open_log) {
-                                page->drawer_open = true;
-                            }
+                            tweak_service_request_apply(page->service, mask, vals, page->item_count, false);
                         }
                         cui_pop_disabled(ui);
                     }
@@ -292,49 +352,147 @@ static void draw_inspector_sheet(tweak_page_state *page, cui_ctx *ui, bool narro
     }
 }
 
-static void draw_output_drawer(tweak_page_state *page, cui_ctx *ui) {
-    if (!page->drawer_open) return;
-    bool busy = page->status.scan_busy || page->status.apply_busy;
+/* ---------------- Category Card ---------------- */
 
-    cui_vec2 vp = cui_viewport_size(ui);
-    cui_separator(ui);
-    cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED) {
-        cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 6,
-                .gap = 8, .align = CUI_ALIGN_CENTER) {
-            if (cui_icon_button(ui, CUI_ICON_X,
-                                .size = CUI_SIZE_SM,
-                                .tooltip = "Close activity log")) {
-                page->drawer_open = false;
-            }
-            if (busy) {
-                cui_spinner(ui, 14);
-                cui_text(ui, page->status.apply_busy ? "Applying registry & system tweaks…"
-                                                     : "Scanning current Windows settings…",
-                         .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
-            } else {
-                cui_icon(ui, CUI_ICON_TERMINAL, 14, CUI_COLOR_TEXT_SECONDARY);
-                cui_text(ui, "Tweak activity log", .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
-            }
-            cui_spacer(ui);
-            if (page->drawer_open && page->has_term_output) {
-                if (cui_button(ui, "Clear Log", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
-                               .icon = CUI_ICON_TRASH_2)) {
-                    cui_terminal_clear(&page->term);
-                    page->has_term_output = false;
+static void draw_category_card(tweak_page_state *page, cui_ctx *ui,
+                               tweak_category cat, const size_t *items, size_t count,
+                               bool busy) {
+    if (!page || !ui || !items || count == 0) return;
+
+    size_t applied_in_cat = 0;
+    size_t pending_in_cat = 0;
+    size_t admin_in_cat = 0;
+    for (size_t k = 0; k < count; ++k) {
+        size_t idx = items[k];
+        const tweak_def *def = tweak_catalog_get(idx);
+        if (!def) continue;
+        if (page->live_states[idx] == TWEAK_STATE_APPLIED) applied_in_cat++;
+        if (is_item_pending(page, idx)) pending_in_cat++;
+        if (def->needs_admin) admin_in_cat++;
+    }
+
+    cui_push_id_int(ui, (int)cat);
+    cui_card(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 14, .gap = 8, .radius = 10,
+             .border_color = pending_in_cat > 0 ? CUI_COLOR_ACCENT : CUI_TRANSPARENT) {
+        /* Card header: [Icon] Title [(?)] */
+        cui_row(ui, .width = CUI_FILL, .pad_x = 6, .gap = 6,
+                .align = CUI_ALIGN_CENTER, .wrap = true) {
+            cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_icon(ui, tweak_category_icon(cat), 17, CUI_COLOR_FOREGROUND);
+                cui_row(ui, .gap = 2, .align = CUI_ALIGN_CENTER) {
+                    cui_text(ui, category_card_title(cat), .font = CUI_FONT_MEDIUM, .size = 15.0f);
+                    if (cui_icon_button(ui, CUI_ICON_CIRCLE_HELP, .variant = CUI_BUTTON_GHOST,
+                                        .size = CUI_SIZE_SM, .color = CUI_COLOR_TEXT_MUTED,
+                                        .tooltip = category_description(cat))) {
+                        cui_popover_toggle(ui, "cat-help-pop");
+                    }
+                    cui_popover(ui, "cat-help-pop", .placement = CUI_PLACE_BOTTOM_START,
+                                .width = 290, .pad = 12, .gap = 8) {
+                        cui_label(ui, category_card_title(cat));
+                        cui_text(ui, category_description(cat), .size = 12,
+                                 .color = CUI_COLOR_TEXT_SECONDARY);
+                        char summary[128];
+                        if (pending_in_cat > 0) {
+                            snprintf(summary, sizeof summary,
+                                     "%zu / %zu applied · %zu staged · %zu require Admin",
+                                     applied_in_cat, count, pending_in_cat, admin_in_cat);
+                        } else {
+                            snprintf(summary, sizeof summary,
+                                     "%zu / %zu applied · %zu require Admin",
+                                     applied_in_cat, count, admin_in_cat);
+                        }
+                        cui_text(ui, summary, .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED);
+                        cui_separator(ui);
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true) {
+                            if (cui_button(ui, "Check Recommended", .variant = CUI_BUTTON_SECONDARY,
+                                           .size = CUI_SIZE_SM, .disabled = busy)) {
+                                for (size_t k = 0; k < count; ++k) {
+                                    size_t idx = items[k];
+                                    const tweak_def *def = tweak_catalog_get(idx);
+                                    if (!def) continue;
+                                    if (def->needs_admin && !page->status.is_admin) continue;
+                                    if (def->presets & TWEAK_PRESET_RECOMMENDED) {
+                                        page->desired[idx] = true;
+                                        page->desired_initialized = true;
+                                    }
+                                }
+                                cui_popover_close(ui, "cat-help-pop");
+                            }
+                            if (cui_button(ui, "Uncheck All", .variant = CUI_BUTTON_GHOST,
+                                           .size = CUI_SIZE_SM, .disabled = busy)) {
+                                for (size_t k = 0; k < count; ++k) {
+                                    size_t idx = items[k];
+                                    const tweak_def *def = tweak_catalog_get(idx);
+                                    if (!def) continue;
+                                    if (def->needs_admin && !page->status.is_admin) continue;
+                                    page->desired[idx] = false;
+                                    page->desired_initialized = true;
+                                }
+                                cui_popover_close(ui, "cat-help-pop");
+                            }
+                            if (pending_in_cat > 0) {
+                                if (cui_button(ui, "Discard Category", .variant = CUI_BUTTON_GHOST,
+                                               .size = CUI_SIZE_SM, .disabled = busy)) {
+                                    for (size_t k = 0; k < count; ++k) {
+                                        size_t idx = items[k];
+                                        page->desired[idx] = (page->live_states[idx] == TWEAK_STATE_APPLIED);
+                                    }
+                                    cui_popover_close(ui, "cat-help-pop");
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            if (pending_in_cat > 0) {
+                cui_spacer(ui);
+                char pbuf[24];
+                snprintf(pbuf, sizeof pbuf, "%zu staged", pending_in_cat);
+                cui_badge(ui, pbuf, .tone = CUI_TONE_ACCENT, .size = CUI_SIZE_SM);
+            }
         }
-        if (page->drawer_open && page->term_text && page->term_lines) {
-            cui_separator(ui);
-            float body_h = fmaxf(140.0f, fminf(vp.y * 0.28f, 230.0f));
-            cui_box(ui, .width = CUI_FILL, .height = CUI_PX(body_h), .pad = 6) {
-                cui_terminal_result tr = cui_terminal(ui, "tweak-terminal",
-                                                      &page->term, .height = -1,
-                                                      .size = 12, .no_input = true);
-                if (tr.link) cui_app_open_url(tr.link);
+
+        /* Compact checkbox list */
+        cui_column(ui, .width = CUI_FILL, .gap = 3) {
+            for (size_t k = 0; k < count; ++k) {
+                size_t idx = items[k];
+                const tweak_def *def = tweak_catalog_get(idx);
+                if (!def) continue;
+                bool pending = is_item_pending(page, idx);
+                bool locked = def->needs_admin && !page->status.is_admin;
+                tweak_state st = page->live_states[idx];
+
+                cui_push_id(ui, def->id);
+                cui_box(ui, .width = CUI_FILL, .pad_x = 6, .pad_y = 4, .radius = 6,
+                        .bg = pending ? CUI_COLOR_ACCENT_SUBTLE : CUI_TRANSPARENT) {
+                    cui_checkbox(ui, def->name, &page->desired[idx], .disabled = busy || locked);
+                    char tip[256];
+                    format_tweak_tooltip(page, idx, def, pending, locked, tip, sizeof tip);
+                    cui_tooltip(ui, tip);
+                    cui_context_menu(ui, "tweak-ctx") {
+                        if (cui_menu_item(ui, "Inspect Registry Keys…", .icon = CUI_ICON_INFO)) {
+                            page->inspector_index = (int)idx;
+                            page->inspector_open = true;
+                        }
+                        if (st == TWEAK_STATE_APPLIED || st == TWEAK_STATE_PARTIAL) {
+                            if (cui_menu_item(ui, "Revert to Windows Default",
+                                              .icon = CUI_ICON_ROTATE_CCW,
+                                              .disabled = busy || locked)) {
+                                bool mask[TWEAK_MAX_ITEMS] = { 0 };
+                                bool vals[TWEAK_MAX_ITEMS] = { 0 };
+                                mask[idx] = true;
+                                vals[idx] = false;
+                                tweak_service_request_apply(page->service, mask, vals,
+                                                            page->item_count, false);
+                            }
+                        }
+                    }
+                }
+                cui_pop_id(ui);
             }
         }
     }
+    cui_pop_id(ui);
 }
 
 /* ---------------- Main Entry Point ---------------- */
@@ -360,42 +518,26 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
     size_t pending_total = pending_apply + pending_revert;
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL) {
-        /* Top Category Pill Tabs + Refresh + Options + Log */
-        cui_row(ui, .width = CUI_FILL, .pad_x = pad_x, .pad_y = 8,
+        /* Single compact toolbar: Search + Status + Actions (no category filters) */
+        cui_row(ui, .width = CUI_FILL, .pad_x = pad_x, .pad_y = 10,
                 .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
-            static const char *const cat_tabs[TWEAK_CAT_COUNT + 1] = {
-                "All", "Privacy", "AI", "UI & Explorer", "Performance", "Gaming", "Network"
-            };
-            static const char *const cat_icons[TWEAK_CAT_COUNT + 1] = {
-                CUI_ICON_SLIDERS_HORIZONTAL, CUI_ICON_SHIELD, CUI_ICON_SPARKLES,
-                CUI_ICON_LAYOUT_DASHBOARD, CUI_ICON_ZAP, CUI_ICON_ROCKET, CUI_ICON_WIFI
-            };
-            cui_box(ui, .width = CUI_FILL, .min_width = narrow ? 150.0f : 240.0f) {
-                if (narrow) {
-                    cui_select(ui, "tweak-cat-select", cat_tabs, TWEAK_CAT_COUNT + 1,
-                               &page->active_category, .icons = cat_icons, .width = CUI_FILL);
-                } else {
-                    cui_tabs(ui, "tweak-cat-tabs", cat_tabs, TWEAK_CAT_COUNT + 1,
-                             &page->active_category, .variant = CUI_TABS_PILL, .icons = cat_icons);
+            cui_box(ui, .width = CUI_FILL, .min_width = narrow ? 150.0f : 220.0f) {
+                cui_search(ui, "tweak-search", page->filter, sizeof page->filter,
+                           .placeholder = "Search tweaks by name, description, or registry key…",
+                           .width = CUI_FILL);
+                if (page->focus_search_pending) {
+                    cui_set_focus(ui, cui_last_id(ui));
+                    page->focus_search_pending = false;
                 }
             }
 
-            cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER) {
-                if (narrow) {
-                    if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
-                                        .loading = page->status.scan_busy,
-                                        .disabled = page->status.apply_busy,
-                                        .tooltip = "Re-read live Windows registry states")) {
-                        tweak_service_request_scan(page->service);
-                    }
-                } else {
-                    if (cui_button(ui, "Rescan", .icon = CUI_ICON_REFRESH_CW,
-                                   .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
-                                   .loading = page->status.scan_busy,
-                                   .disabled = page->status.apply_busy)) {
-                        tweak_service_request_scan(page->service);
-                    }
-                }
+            cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER, .wrap = true) {
+                char stat_badge[48];
+                snprintf(stat_badge, sizeof stat_badge, "%zu / %zu Applied",
+                         page->status.applied_count, page->item_count);
+                cui_badge(ui, stat_badge,
+                          .tone = page->status.applied_count > 0 ? CUI_TONE_ACCENT : CUI_TONE_NEUTRAL,
+                          .size = CUI_SIZE_SM);
 
                 if (cui_icon_button(ui, CUI_ICON_SLIDERS_HORIZONTAL, .size = CUI_SIZE_SM,
                                     .tooltip = "Tweak safety options & profile tools")) {
@@ -407,8 +549,6 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                     cui_switch(ui, "Create Restore Point first", &page->create_restore_point,
                                .description = "Create a System Restore Point before applying tweaks (Admin)",
                                .disabled = !page->status.is_admin);
-                    cui_switch(ui, "Auto-open output log", &page->auto_open_log,
-                               .description = "Show the activity log automatically when applying tweaks");
                     cui_separator(ui);
                     cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true) {
                         if (cui_button(ui, "Export…", .icon = CUI_ICON_DOWNLOAD,
@@ -423,28 +563,30 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                         }
                     }
                     cui_push_disabled(ui, busy || (page->status.applied_count + page->status.partial_count == 0));
-                    if (cui_confirm_button(ui, "Reinforce Active Policies", .confirm_label = "Confirm Reinforce",
+                    char rf_opt_lbl[72];
+                    if (page->status.partial_count > 0) {
+                        snprintf(rf_opt_lbl, sizeof rf_opt_lbl,
+                                 "Reinforce Active Policies (%zu partial)###twk-reinforce-opt",
+                                 page->status.partial_count);
+                    } else {
+                        snprintf(rf_opt_lbl, sizeof rf_opt_lbl,
+                                 "Reinforce Active Policies###twk-reinforce-opt");
+                    }
+                    if (cui_confirm_button(ui, rf_opt_lbl, .confirm_label = "Confirm Reinforce",
                                            .icon = CUI_ICON_SHIELD, .variant = CUI_BUTTON_SECONDARY,
                                            .size = CUI_SIZE_SM)) {
                         cui_popover_close(ui, "tweak-options-popover");
-                        if (tweak_service_request_reinforce(page->service) && page->auto_open_log) {
-                            page->drawer_open = true;
-                        }
+                        tweak_service_request_reinforce(page->service);
                     }
                     cui_pop_disabled(ui);
-                }
-
-                if (narrow) {
-                    if (cui_icon_button(ui, CUI_ICON_TERMINAL, .size = CUI_SIZE_SM,
-                                        .selected = page->drawer_open, .tooltip = "Toggle activity log")) {
-                        page->drawer_open = !page->drawer_open;
+                    cui_push_disabled(ui, busy || !page->status.has_backup);
+                    if (cui_confirm_button(ui, "Restore Backup", .confirm_label = "Confirm Restore",
+                                           .icon = CUI_ICON_HISTORY, .variant = CUI_BUTTON_SECONDARY,
+                                           .size = CUI_SIZE_SM)) {
+                        cui_popover_close(ui, "tweak-options-popover");
+                        tweak_service_request_restore_backup(page->service);
                     }
-                } else {
-                    if (cui_button(ui, "Log###twk-log-btn", .icon = CUI_ICON_TERMINAL,
-                                   .variant = page->drawer_open ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST,
-                                   .size = CUI_SIZE_SM, .selected = page->drawer_open)) {
-                        page->drawer_open = !page->drawer_open;
-                    }
+                    cui_pop_disabled(ui);
                 }
             }
         }
@@ -453,6 +595,24 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
         /* Body */
         cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
                    .pad_x = pad_x, .pad_top = 12, .pad_bottom = 12, .gap = 10) {
+            /* Standard-user elevation banner */
+            if (!page->status.is_admin && !page->admin_banner_dismissed) {
+                cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 7, .gap = 10, .radius = 8,
+                        .bg = CUI_COLOR_SURFACE_MUTED, .border = 1,
+                        .border_color = CUI_COLOR_BORDER_SUBTLE, .align = CUI_ALIGN_CENTER, .wrap = true) {
+                    cui_icon(ui, CUI_ICON_SHIELD, 15, CUI_COLOR_WARNING);
+                    cui_text(ui, "Running as Standard User — system-wide tweaks are locked until elevated.",
+                             .size = 12, .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL);
+                    if (cui_button(ui, "Elevate", .icon = CUI_ICON_SHIELD,
+                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
+                        app_chrome_relaunch_as_admin(chrome, ui, "tweak");
+                    }
+                    if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Dismiss")) {
+                        page->admin_banner_dismissed = true;
+                    }
+                }
+            }
+
             /* Explorer / Reboot banners */
             if (page->status.explorer_restart_recommended && !page->explorer_banner_dismissed) {
                 cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 8, .gap = 10, .radius = 8,
@@ -520,53 +680,7 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                 }
             }
 
-            /* Search, Filter & Status Toolbar */
-            cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
-                cui_box(ui, .width = CUI_FILL, .min_width = narrow ? 160.0f : 200.0f) {
-                    cui_search(ui, "tweak-search", page->filter, sizeof page->filter,
-                               .placeholder = "Search tweaks by name, description, or registry key…",
-                               .width = CUI_FILL);
-                    if (page->focus_search_pending) {
-                        cui_set_focus(ui, cui_last_id(ui));
-                        page->focus_search_pending = false;
-                    }
-                }
-                static const char *const st_filters[] = { "All", "Applied", "Pending", "Safe Only" };
-                cui_segmented(ui, "tweak-state-filter", st_filters, 4, &page->state_filter, .size = CUI_SIZE_SM);
-                if (page->status.partial_count > 0) {
-                    char rf_lbl[48];
-                    snprintf(rf_lbl, sizeof rf_lbl, "Reinforce (%zu)###twk-reinforce",
-                             page->status.partial_count);
-                    cui_push_disabled(ui, busy);
-                    if (cui_confirm_button(ui, rf_lbl, .confirm_label = "Confirm Reinforce",
-                                           .icon = CUI_ICON_SHIELD, .variant = CUI_BUTTON_SECONDARY,
-                                           .size = CUI_SIZE_SM)) {
-                        if (tweak_service_request_reinforce(page->service) && page->auto_open_log) {
-                            page->drawer_open = true;
-                        }
-                    }
-                    cui_pop_disabled(ui);
-                }
-                if (page->status.has_backup) {
-                    cui_push_disabled(ui, busy);
-                    if (cui_confirm_button(ui, "Restore Backup", .confirm_label = "Confirm Restore",
-                                           .icon = CUI_ICON_HISTORY, .variant = CUI_BUTTON_GHOST,
-                                           .size = CUI_SIZE_SM)) {
-                        if (tweak_service_request_restore_backup(page->service) && page->auto_open_log) {
-                            page->drawer_open = true;
-                        }
-                    }
-                    cui_pop_disabled(ui);
-                }
-                char stat_badge[48];
-                snprintf(stat_badge, sizeof stat_badge, "%zu / %zu Applied",
-                         page->status.applied_count, page->item_count);
-                cui_badge(ui, stat_badge,
-                          .tone = page->status.applied_count > 0 ? CUI_TONE_ACCENT : CUI_TONE_NEUTRAL,
-                          .size = CUI_SIZE_SM);
-            }
-
-            /* Tweak list */
+            /* Category cards masonry grid */
             if (page->status.scan_busy && !page->status.scan_loaded) {
                 cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 10,
                            .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
@@ -574,106 +688,93 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                     cui_secondary(ui, "Detecting live Windows registry & power settings…");
                 }
             } else {
-                size_t shown = 0;
-                cui_scroll(ui, .id = "tweak-list-scroll", .width = CUI_FILL, .height = CUI_FILL,
-                           .gap = 8, .fade_edges = true) {
-                    for (size_t i = 0; i < page->item_count; ++i) {
-                        const tweak_def *def = tweak_catalog_get(i);
-                        if (!def) continue;
-                        if (page->active_category > 0 &&
-                            def->category != (tweak_category)(page->active_category - 1)) {
-                            continue;
-                        }
-                        bool pending = is_item_pending(page, i);
-                        tweak_state st = page->live_states[i];
-                        if (page->state_filter == 1 && st != TWEAK_STATE_APPLIED) continue;
-                        if (page->state_filter == 2 && !pending) continue;
-                        if (page->state_filter == 3 && def->risk != TWEAK_RISK_SAFE) continue;
+                size_t cat_items[TWEAK_CAT_COUNT][TWEAK_MAX_ITEMS];
+                size_t cat_counts[TWEAK_CAT_COUNT] = { 0 };
+                size_t total_shown = 0;
 
-                        if (page->filter[0]) {
-                            bool match = tweak_str_contains_ci(def->name, page->filter) ||
-                                         tweak_str_contains_ci(def->description, page->filter) ||
-                                         tweak_str_contains_ci(tweak_category_label(def->category), page->filter);
-                            for (size_t k = 0; !match && k < def->op_count; ++k) {
-                                if (tweak_str_contains_ci(def->ops[k].subkey, page->filter) ||
-                                    tweak_str_contains_ci(def->ops[k].value_name, page->filter)) {
-                                    match = true;
+                for (size_t i = 0; i < page->item_count; ++i) {
+                    const tweak_def *def = tweak_catalog_get(i);
+                    if (!def || def->category < 0 || def->category >= TWEAK_CAT_COUNT) continue;
+                    if (!tweak_matches_query(def, page->filter)) continue;
+                    size_t c = (size_t)def->category;
+                    cat_items[c][cat_counts[c]++] = i;
+                    total_shown++;
+                }
+
+                size_t visible_cats = 0;
+                for (int c = 0; c < TWEAK_CAT_COUNT; ++c) {
+                    if (cat_counts[c] > 0) visible_cats++;
+                }
+
+                cui_id wrap_id = cui_make_id(ui, "tweak-grid-wrap");
+                float avail_w = cui_get_rect(ui, wrap_id).w;
+                if (avail_w < 1.0f) {
+                    avail_w = cui_viewport_size(ui).x - (narrow ? 0.0f : 220.0f) - pad_x * 2.0f;
+                }
+                int num_cols = 1;
+                if (avail_w >= 820.0f) num_cols = 3;
+                else if (avail_w >= 580.0f) num_cols = 2;
+                if (visible_cats > 0 && (int)visible_cats < num_cols) {
+                    num_cols = (int)visible_cats;
+                }
+
+                /* Balanced staggered masonry distribution across columns */
+                static const tweak_category k_cat_order[TWEAK_CAT_COUNT] = {
+                    TWEAK_CAT_PRIVACY,
+                    TWEAK_CAT_AI,
+                    TWEAK_CAT_GAMING,
+                    TWEAK_CAT_PERFORMANCE,
+                    TWEAK_CAT_UI,
+                    TWEAK_CAT_NETWORK,
+                };
+                tweak_category col_cats[3][TWEAK_CAT_COUNT];
+                size_t col_cat_counts[3] = { 0 };
+                size_t col_weights[3] = { 0 };
+
+                for (int oi = 0; oi < TWEAK_CAT_COUNT; ++oi) {
+                    tweak_category cat = k_cat_order[oi];
+                    if (cat_counts[cat] == 0) continue;
+                    int best_col = 0;
+                    for (int col = 1; col < num_cols; ++col) {
+                        if (col_weights[col] < col_weights[best_col]) {
+                            best_col = col;
+                        }
+                    }
+                    col_cats[best_col][col_cat_counts[best_col]++] = cat;
+                    col_weights[best_col] += cat_counts[cat] + 3;
+                }
+
+                cui_box(ui, .id = "tweak-grid-wrap", .width = CUI_FILL, .height = CUI_FILL) {
+                    cui_scroll(ui, .id = "tweak-list-scroll", .width = CUI_FILL, .height = CUI_FILL,
+                               .gap = 12, .fade_edges = true) {
+                        if (total_shown == 0) {
+                            cui_column(ui, .width = CUI_FILL, .pad = 32,
+                                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                                if (cui_empty_state(ui, "No matching tweaks",
+                                                    .icon = CUI_ICON_SEARCH,
+                                                    .description = "No tweaks matched your search query.",
+                                                    .action = page->filter[0] ? "Clear Search" : NULL)) {
+                                    page->filter[0] = '\0';
                                 }
                             }
-                            if (!match) continue;
-                        }
-
-                        shown++;
-                        cui_push_id(ui, def->id);
-                        cui_card(ui, .pad = 12, .gap = 6,
-                                 .border_color = pending ? CUI_COLOR_ACCENT : CUI_TRANSPARENT) {
-                            cui_row(ui, .width = CUI_FILL, .gap = 10, .align = CUI_ALIGN_CENTER) {
-                                cui_box(ui, .width = CUI_PX(28), .height = CUI_PX(28), .radius = 7,
-                                        .bg = CUI_COLOR_SURFACE_MUTED,
-                                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-                                    cui_icon(ui, tweak_category_icon(def->category), 14,
-                                             pending ? CUI_COLOR_ACCENT : CUI_COLOR_TEXT_SECONDARY);
-                                }
-
-                                cui_column(ui, .width = CUI_FILL, .gap = 3) {
-                                    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER, .wrap = true) {
-                                        cui_text(ui, def->name, .font = CUI_FONT_MEDIUM, .size = 13);
-                                        if (pending) {
-                                            cui_badge(ui, page->desired[i] ? "Will Apply" : "Will Revert",
-                                                      .tone = CUI_TONE_ACCENT, .size = CUI_SIZE_SM);
-                                        } else if (st == TWEAK_STATE_APPLIED) {
-                                            cui_badge(ui, "Applied", .tone = CUI_TONE_SUCCESS,
-                                                      .dot = true, .size = CUI_SIZE_SM);
-                                        } else if (st == TWEAK_STATE_PARTIAL) {
-                                            cui_badge(ui, "Partial", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
-                                        }
-                                        if (def->risk == TWEAK_RISK_ADVANCED) {
-                                            cui_badge(ui, "Advanced", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
-                                        }
-                                        if (def->needs_admin) {
-                                            cui_badge(ui, "Admin",
-                                                      .tone = page->status.is_admin ? CUI_TONE_NEUTRAL : CUI_TONE_INFO,
-                                                      .size = CUI_SIZE_SM);
-                                        }
-                                        if (def->needs_explorer_restart) {
-                                            cui_badge(ui, "Explorer", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
-                                        }
-                                        if (def->needs_reboot) {
-                                            cui_badge(ui, "Reboot", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+                        } else {
+                            cui_row(ui, .width = CUI_FILL, .gap = 14, .align = CUI_ALIGN_START) {
+                                for (int col = 0; col < num_cols; ++col) {
+                                    cui_column(ui, .width = CUI_FILL, .gap = 14) {
+                                        for (size_t ci = 0; ci < col_cat_counts[col]; ++ci) {
+                                            tweak_category cat = col_cats[col][ci];
+                                            draw_category_card(page, ui, cat,
+                                                               cat_items[cat], cat_counts[cat],
+                                                               busy);
                                         }
                                     }
-                                    cui_text(ui, def->description, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
-                                }
-
-                                if (cui_icon_button(ui, CUI_ICON_INFO, .size = CUI_SIZE_SM,
-                                                    .tooltip = "Inspect exact Registry keys and revert steps")) {
-                                    page->inspector_index = (int)i;
-                                    page->inspector_open = true;
-                                }
-
-                                bool locked = def->needs_admin && !page->status.is_admin;
-                                cui_switch(ui, "##twk-sw", &page->desired[i], .disabled = busy || locked);
-                                if (locked) {
-                                    cui_tooltip(ui, "Requires running WinKit as Administrator.");
                                 }
                             }
-                        }
-                        cui_pop_id(ui);
-                    }
-
-                    if (shown == 0) {
-                        cui_column(ui, .width = CUI_FILL, .pad = 32,
-                                   .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-                            cui_empty_state(ui, "No matching tweaks",
-                                            .icon = CUI_ICON_FILTER,
-                                            .description = "Clear the search bar or switch category/status filters.");
                         }
                     }
                 }
             }
         }
-
-        draw_output_drawer(page, ui);
     }
 
     draw_inspector_sheet(page, ui, narrow);
@@ -700,16 +801,9 @@ static void cmd_tweak_import(cui_ctx *ui, void *user) {
 static void cmd_tweak_reinforce(cui_ctx *ui, void *user) {
     (void)ui;
     tweak_page_state *page = user;
-    if (page && page->service &&
-        tweak_service_request_reinforce(page->service) && page->auto_open_log) {
-        page->drawer_open = true;
+    if (page && page->service) {
+        tweak_service_request_reinforce(page->service);
     }
-}
-
-static void cmd_tweak_toggle_log(cui_ctx *ui, void *user) {
-    (void)ui;
-    tweak_page_state *page = user;
-    if (page) page->drawer_open = !page->drawer_open;
 }
 
 void tweak_page_provide_palette_commands(tweak_page_state *page, app_palette_builder *builder) {
@@ -740,13 +834,6 @@ void tweak_page_provide_palette_commands(tweak_page_state *page, app_palette_bui
         .icon = CUI_ICON_UPLOAD,
         .group = "Tweak",
         .on_trigger = cmd_tweak_import,
-        .user = page,
-    });
-    app_palette_add(builder, &(app_palette_command){
-        .title = "Tweak: Toggle Activity Log",
-        .icon = CUI_ICON_TERMINAL,
-        .group = "Tweak",
-        .on_trigger = cmd_tweak_toggle_log,
         .user = page,
     });
 }
