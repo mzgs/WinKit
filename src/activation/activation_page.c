@@ -1,0 +1,597 @@
+#include "activation_page.h"
+#include "winkit_common.h"
+#include <cui/cui_app.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ACTIVATION_TERM_TEXT_CAP (256 * 1024)
+#define ACTIVATION_TERM_LINE_CAP 4096
+
+/* ---------------- Helpers ---------------- */
+
+static cui_tone license_status_tone(activation_license_status st) {
+    switch (st) {
+    case ACTIVATION_LICENSE_LICENSED:       return CUI_TONE_SUCCESS;
+    case ACTIVATION_LICENSE_UNLICENSED:
+    case ACTIVATION_LICENSE_NON_GENUINE:    return CUI_TONE_DANGER;
+    case ACTIVATION_LICENSE_OOB_GRACE:
+    case ACTIVATION_LICENSE_OOT_GRACE:
+    case ACTIVATION_LICENSE_NOTIFICATION:
+    case ACTIVATION_LICENSE_EXTENDED_GRACE: return CUI_TONE_WARNING;
+    default:                                return CUI_TONE_NEUTRAL;
+    }
+}
+
+static void write_terminal_banner(activation_page_state *page) {
+    if (!page || !page->term_text || !page->term_lines) return;
+    cui_terminal_printf(&page->term,
+                        "\x1b[2mReady. Select a local script (.ps1, .cmd, .bat, .vbs) or run a licensing command.\x1b[0m\n");
+}
+
+static void trigger_run_script(activation_page_state *page, cui_ctx *ui, app_chrome *chrome) {
+    if (!page || !page->service) return;
+    page->script_error[0] = '\0';
+
+    if (!page->script_path[0]) {
+        /* Prompt to pick a script file if none is entered yet. */
+        char chosen[1024] = { 0 };
+        if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+                .kind = CUI_FILE_OPEN,
+                .title = "Select Local Script",
+                .filter_name = "Scripts (*.ps1, *.cmd, *.bat, *.vbs)",
+                .filter = "ps1;cmd;bat;vbs",
+            }, chosen, sizeof chosen)) {
+            snprintf(page->script_path, sizeof page->script_path, "%s", chosen);
+        } else {
+            snprintf(page->script_error, sizeof page->script_error,
+                     "Select a local .ps1, .cmd, .bat, or .vbs script file to run.");
+            return;
+        }
+    }
+
+    char err[160] = { 0 };
+    if (!activation_service_run_script(page->service, page->script_path, err, sizeof err)) {
+        snprintf(page->script_error, sizeof page->script_error, "%s",
+                 err[0] ? err : "Could not start script.");
+        if (chrome && ui) {
+            app_chrome_notify(chrome, ui, page->script_error, CUI_TONE_DANGER);
+        }
+    }
+}
+
+static void trigger_run_slmgr(activation_page_state *page, const char *label,
+                              const char *args, bool refresh_after,
+                              cui_ctx *ui, app_chrome *chrome) {
+    if (!page || !page->service) return;
+    char err[160] = { 0 };
+    if (!activation_service_run_slmgr(page->service, label, args, refresh_after, err, sizeof err)) {
+        if (chrome && ui) {
+            app_chrome_notify(chrome, ui, err[0] ? err : "Could not start command.", CUI_TONE_WARNING);
+        }
+    }
+}
+
+/* ---------------- Service sync ---------------- */
+
+static void sync_service_state(activation_page_state *page, cui_ctx *ui, app_chrome *chrome,
+                               bool start_status_if_needed) {
+    if (!page || !page->service) return;
+
+    if (start_status_if_needed && !page->initial_status_started && !page->screenshot_mode) {
+        page->initial_status_started = true;
+        activation_service_request_status_scan(page->service);
+    }
+
+    activation_service_get_status(page->service, &page->status);
+
+    char chunk[4096];
+    for (int iter = 0; iter < 16; ++iter) {
+        size_t got = activation_service_drain_output(page->service, chunk, sizeof chunk);
+        if (got == 0) break;
+        if (page->term_text && page->term_lines) {
+            cui_terminal_write(&page->term, chunk, (int)got);
+            page->has_term_output = true;
+        }
+    }
+
+    activation_event ev;
+    while (activation_service_pop_event(page->service, &ev)) {
+        if (chrome && ui) {
+            char msg[240];
+            cui_tone tone = CUI_TONE_SUCCESS;
+            if (ev.kind == ACTIVATION_EVENT_SUCCEEDED) {
+                snprintf(msg, sizeof msg, "%s completed.", ev.label);
+            } else if (ev.kind == ACTIVATION_EVENT_CANCELLED) {
+                snprintf(msg, sizeof msg, "%s stopped.", ev.label);
+                tone = CUI_TONE_WARNING;
+            } else {
+                snprintf(msg, sizeof msg, "%s failed: %s",
+                         ev.label, ev.error[0] ? ev.error : "See terminal output.");
+                tone = CUI_TONE_DANGER;
+            }
+            app_chrome_notify(chrome, ui, msg, tone);
+        }
+    }
+
+    if (ui && activation_service_is_busy(page->service)) {
+        cui_request_wakeup(ui, 0.06f);
+    }
+}
+
+/* ---------------- Lifecycle ---------------- */
+
+void activation_page_init(activation_page_state *page, bool screenshot_mode) {
+    if (!page) return;
+    memset(page, 0, sizeof *page);
+    page->screenshot_mode = screenshot_mode;
+
+    page->term_text = malloc(ACTIVATION_TERM_TEXT_CAP);
+    page->term_lines = malloc(ACTIVATION_TERM_LINE_CAP * sizeof *page->term_lines);
+    if (page->term_text && page->term_lines) {
+        cui_terminal_init(&page->term, page->term_text, ACTIVATION_TERM_TEXT_CAP,
+                          page->term_lines, ACTIVATION_TERM_LINE_CAP);
+        write_terminal_banner(page);
+    }
+
+    page->service = activation_service_create();
+    if (page->service) {
+        activation_service_get_status(page->service, &page->status);
+    }
+}
+
+void activation_page_shutdown(activation_page_state *page) {
+    if (!page) return;
+    if (page->service) {
+        activation_service_destroy(page->service);
+        page->service = NULL;
+    }
+    free(page->term_text);
+    free(page->term_lines);
+    page->term_text = NULL;
+    page->term_lines = NULL;
+}
+
+void activation_page_tick_background(activation_page_state *page, cui_ctx *ui, app_chrome *chrome) {
+    sync_service_state(page, ui, chrome, false);
+}
+
+void activation_page_focus_search(activation_page_state *page) {
+    if (page) page->focus_script_pending = true;
+}
+
+const char *activation_page_sidebar_badge(activation_page_state *page) {
+    if (!page) return NULL;
+    if (page->status.script_running) {
+        snprintf(page->badge_buf, sizeof page->badge_buf, "Run");
+        return page->badge_buf;
+    }
+    return NULL;
+}
+
+/* ---------------- Sub-sections ---------------- */
+
+static void draw_license_card(activation_page_state *page, cui_ctx *ui,
+                              app_chrome *chrome, bool narrow) {
+    const activation_status_info *lic = &page->status.license;
+    bool busy = page->status.script_running;
+
+    cui_card(ui, .pad = 12, .gap = 10) {
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+            cui_icon(ui, CUI_ICON_KEY_ROUND, 16, CUI_COLOR_ACCENT);
+            cui_text(ui, "Windows License Status", .font = CUI_FONT_MEDIUM, .size = 13.5f);
+
+            if (page->status.status_busy) {
+                cui_spinner(ui, 13);
+                cui_text(ui, "Checking…", .size = 12, .color = CUI_COLOR_TEXT_MUTED);
+            } else if (lic->found) {
+                const char *st_lbl = lic->status_text[0]
+                    ? lic->status_text
+                    : activation_license_status_label(lic->status);
+                cui_badge(ui, st_lbl, .tone = license_status_tone(lic->status),
+                          .dot = true, .size = CUI_SIZE_SM);
+            } else if (page->status.status_loaded) {
+                cui_badge(ui, "Unavailable", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+            }
+
+            cui_spacer(ui);
+
+            if (cui_button(ui, narrow ? "Status" : "Detailed Info",
+                           .icon = CUI_ICON_TERMINAL,
+                           .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                           .disabled = busy,
+                           .tooltip = "Run cscript slmgr.vbs /dlv in the terminal")) {
+                trigger_run_slmgr(page, "License Details (slmgr /dlv)", "/dlv", false, ui, chrome);
+            }
+
+            if (cui_button(ui, "Activate",
+                           .icon = CUI_ICON_BADGE_CHECK,
+                           .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                           .disabled = busy,
+                           .tooltip = "Attempt online activation with the installed product key (slmgr /ato)")) {
+                trigger_run_slmgr(page, "Activate Windows (slmgr /ato)", "/ato", true, ui, chrome);
+            }
+
+            if (cui_button(ui, "Product Key",
+                           .icon = CUI_ICON_KEY_ROUND,
+                           .variant = page->key_panel_open ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST,
+                           .size = CUI_SIZE_SM, .selected = page->key_panel_open,
+                           .tooltip = "Install a genuine 25-character Windows product key")) {
+                page->key_panel_open = !page->key_panel_open;
+                page->product_key_error[0] = '\0';
+            }
+        }
+
+        if (lic->found) {
+            cui_row(ui, .width = CUI_FILL, .gap = 16, .wrap = true, .align = CUI_ALIGN_CENTER) {
+                if (lic->product_name[0]) {
+                    cui_row(ui, .gap = 5, .align = CUI_ALIGN_CENTER) {
+                        cui_text(ui, "Edition:", .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED);
+                        cui_text(ui, lic->product_name, .font = CUI_FONT_MEDIUM, .size = 12);
+                    }
+                }
+                if (lic->channel[0]) {
+                    cui_row(ui, .gap = 5, .align = CUI_ALIGN_CENTER) {
+                        cui_text(ui, "Channel:", .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED);
+                        cui_badge(ui, lic->channel, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+                    }
+                }
+                if (lic->partial_key[0]) {
+                    char key_mask[32];
+                    snprintf(key_mask, sizeof key_mask, "XXXXX-%s", lic->partial_key);
+                    cui_row(ui, .gap = 5, .align = CUI_ALIGN_CENTER) {
+                        cui_text(ui, "Partial Key:", .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED);
+                        cui_text(ui, key_mask, .font = CUI_FONT_MONO, .size = 11.5f);
+                    }
+                }
+            }
+            if (lic->expiration_text[0]) {
+                cui_text(ui, lic->expiration_text, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
+            }
+        } else if (page->status.status_loaded && lic->error[0]) {
+            cui_text(ui, lic->error, .size = 12, .color = CUI_COLOR_TEXT_MUTED);
+        } else if (!page->status.status_busy) {
+            cui_text(ui, "Click Refresh to inspect Windows Software Licensing status.",
+                     .size = 12, .color = CUI_COLOR_TEXT_MUTED);
+        }
+
+        if (page->key_panel_open) {
+            cui_separator(ui);
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+                cui_box(ui, .width = CUI_FILL, .min_width = narrow ? 180.0f : 280.0f) {
+                    int flags = cui_input(ui, "activation-product-key",
+                                          page->product_key, sizeof page->product_key,
+                                          .placeholder = "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX",
+                                          .icon = CUI_ICON_KEY_ROUND,
+                                          .clearable = true,
+                                          .error = page->product_key_error[0] ? page->product_key_error : NULL,
+                                          .width = CUI_FILL);
+                    if (flags & CUI_CHANGED) {
+                        page->product_key_error[0] = '\0';
+                    }
+                    if ((flags & CUI_SUBMITTED) && !busy && page->status.is_admin) {
+                        char norm[32];
+                        if (activation_validate_product_key(page->product_key, norm, sizeof norm)) {
+                            char args[64];
+                            snprintf(args, sizeof args, "/ipk %s", norm);
+                            trigger_run_slmgr(page, "Install Product Key (slmgr /ipk)", args, true, ui, chrome);
+                        } else {
+                            snprintf(page->product_key_error, sizeof page->product_key_error,
+                                     "Enter a valid 25-character Windows product key.");
+                        }
+                    }
+                }
+
+                if (!page->status.is_admin) {
+                    if (cui_button(ui, "Elevate to Install", .icon = CUI_ICON_SHIELD,
+                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
+                        app_chrome_relaunch_as_admin(chrome, ui, "activation");
+                    }
+                } else {
+                    if (cui_button(ui, "Install Key", .icon = CUI_ICON_CHECK,
+                                   .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
+                                   .disabled = busy)) {
+                        char norm[32];
+                        if (activation_validate_product_key(page->product_key, norm, sizeof norm)) {
+                            page->product_key_error[0] = '\0';
+                            char args[64];
+                            snprintf(args, sizeof args, "/ipk %s", norm);
+                            trigger_run_slmgr(page, "Install Product Key (slmgr /ipk)", args, true, ui, chrome);
+                        } else {
+                            snprintf(page->product_key_error, sizeof page->product_key_error,
+                                     "Enter a valid 25-character Windows product key.");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void draw_script_runner_card(activation_page_state *page, cui_ctx *ui,
+                                    app_chrome *chrome, bool narrow) {
+    bool running = page->status.script_running;
+    activation_script_kind kind = activation_detect_script_kind(page->script_path);
+
+    cui_card(ui, .pad = 12, .gap = 10) {
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+            cui_icon(ui, CUI_ICON_SQUARE_TERMINAL, 16, CUI_COLOR_ACCENT);
+            cui_text(ui, "Script Runner", .font = CUI_FONT_MEDIUM, .size = 13.5f);
+            if (kind != ACTIVATION_SCRIPT_NONE) {
+                cui_badge(ui, activation_script_kind_label(kind),
+                          .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+            }
+            cui_spacer(ui);
+            if (page->status.is_admin) {
+                cui_badge(ui, "Admin", .icon = CUI_ICON_SHIELD,
+                          .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+            } else {
+                cui_badge(ui, "Standard", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+                if (cui_button(ui, "Elevate", .icon = CUI_ICON_SHIELD,
+                               .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                               .tooltip = "Restart WinKit as Administrator for elevated scripts")) {
+                    app_chrome_relaunch_as_admin(chrome, ui, "activation");
+                }
+            }
+        }
+
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = narrow) {
+            cui_box(ui, .width = CUI_FILL, .min_width = narrow ? 180.0f : 260.0f) {
+                int flags = cui_input(ui, "activation-script-path",
+                                      page->script_path, sizeof page->script_path,
+                                      .placeholder = "Path to local script (.ps1, .cmd, .bat, .vbs)…",
+                                      .icon = CUI_ICON_FILE_TEXT,
+                                      .clearable = true,
+                                      .disabled = running,
+                                      .error = page->script_error[0] ? page->script_error : NULL,
+                                      .width = CUI_FILL);
+                if (page->focus_script_pending) {
+                    cui_set_focus(ui, cui_last_id(ui));
+                    page->focus_script_pending = false;
+                }
+                if (flags & CUI_CHANGED) {
+                    page->script_error[0] = '\0';
+                }
+                if ((flags & CUI_SUBMITTED) && !running) {
+                    trigger_run_script(page, ui, chrome);
+                }
+            }
+
+            cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                if (cui_button(ui, "Browse…", .icon = CUI_ICON_FOLDER_OPEN,
+                               .variant = CUI_BUTTON_SECONDARY,
+                               .disabled = running,
+                               .tooltip = "Choose a local .ps1, .cmd, .bat, or .vbs script")) {
+                    char chosen[1024] = { 0 };
+                    if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+                            .kind = CUI_FILE_OPEN,
+                            .title = "Select Local Script",
+                            .filter_name = "Scripts (*.ps1, *.cmd, *.bat, *.vbs)",
+                            .filter = "ps1;cmd;bat;vbs",
+                        }, chosen, sizeof chosen)) {
+                        snprintf(page->script_path, sizeof page->script_path, "%s", chosen);
+                        page->script_error[0] = '\0';
+                    }
+                }
+
+                if (running) {
+                    if (cui_button(ui, "Stop", .icon = CUI_ICON_SQUARE,
+                                   .variant = CUI_BUTTON_DANGER,
+                                   .disabled = page->status.script_cancelling,
+                                   .tooltip = "Stop the running script process")) {
+                        activation_service_cancel(page->service);
+                    }
+                } else {
+                    if (cui_button(ui, "Run Script", .icon = CUI_ICON_PLAY,
+                                   .variant = CUI_BUTTON_PRIMARY,
+                                   .tooltip = "Run the selected local script and stream output below")) {
+                        trigger_run_script(page, ui, chrome);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void draw_terminal_panel(activation_page_state *page, cui_ctx *ui,
+                                bool narrow, float fixed_height) {
+    bool running = page->status.script_running;
+
+    cui_box(ui, .dir = CUI_COLUMN, .width = CUI_FILL,
+            .height = fixed_height > 0.0f ? CUI_PX(fixed_height) : CUI_FILL,
+            .min_height = 200.0f, .gap = 6) {
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+            if (running) {
+                cui_spinner(ui, 14);
+                char heading[200];
+                snprintf(heading, sizeof heading, "Running: %s…",
+                         page->status.active_label[0] ? page->status.active_label : "Script");
+                cui_text(ui, heading, .font = CUI_FONT_MEDIUM, .size = 12.5f);
+                if (!narrow) {
+                    cui_progress(ui, 0.0f, .indeterminate = true, .width = CUI_PX(84), .height = 5);
+                }
+            } else {
+                cui_icon(ui, CUI_ICON_TERMINAL, 14, CUI_COLOR_TEXT_SECONDARY);
+                cui_text(ui, "Process Terminal", .font = CUI_FONT_MEDIUM, .size = 12.5f);
+                if (page->status.has_exit_code) {
+                    if (page->status.last_cancelled) {
+                        cui_badge(ui, "Stopped", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                    } else if (page->status.last_exit_code == 0) {
+                        cui_badge(ui, "Exit 0", .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+                    } else {
+                        char code_lbl[32];
+                        snprintf(code_lbl, sizeof code_lbl, "Exit %d", page->status.last_exit_code);
+                        cui_badge(ui, code_lbl, .tone = CUI_TONE_DANGER, .size = CUI_SIZE_SM);
+                    }
+                }
+            }
+
+            cui_spacer(ui);
+
+            if (running && !narrow) {
+                cui_text(ui, "Type below for stdin · Ctrl+C stops",
+                         .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+            }
+            if (running) {
+                if (cui_button(ui, "Stop###act-term-stop", .icon = CUI_ICON_X,
+                               .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM,
+                               .disabled = page->status.script_cancelling)) {
+                    activation_service_cancel(page->service);
+                }
+            }
+            if (page->has_term_output) {
+                if (cui_button(ui, "Clear", .icon = CUI_ICON_TRASH_2,
+                               .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                               .tooltip = "Clear terminal output (Ctrl+L)")) {
+                    cui_terminal_clear(&page->term);
+                    page->has_term_output = false;
+                }
+            }
+        }
+
+        if (page->term_text && page->term_lines) {
+            cui_box(ui, .width = CUI_FILL, .height = CUI_FILL) {
+                cui_terminal_result tr = cui_terminal(ui, "activation-terminal",
+                                                      &page->term,
+                                                      .height = -1,
+                                                      .size = 12,
+                                                      .prompt = "stdin> ",
+                                                      .no_input = !running);
+                if (tr.command && running) {
+                    activation_service_send_input(page->service, tr.command);
+                }
+                if (tr.interrupt && running) {
+                    activation_service_cancel(page->service);
+                }
+                if (tr.link) {
+                    cui_app_open_url(tr.link);
+                }
+            }
+        }
+    }
+}
+
+/* ---------------- Main Activation Page Draw ---------------- */
+
+void activation_page_draw(activation_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
+    if (!page || !ui) return;
+    sync_service_state(page, ui, chrome, true);
+
+    float pad_x = narrow ? 14.0f : 22.0f;
+    cui_vec2 vp = cui_viewport_size(ui);
+    bool short_viewport = (vp.y > 0.0f && vp.y < 540.0f);
+
+    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL) {
+        /* Top toolbar */
+        cui_row(ui, .width = CUI_FILL, .pad_x = pad_x, .pad_y = 8,
+                .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = narrow) {
+            cui_text(ui, "Inspect Windows activation status and run local scripts.",
+                     .size = 12, .color = CUI_COLOR_TEXT_SECONDARY,
+                     .nowrap = !narrow, .width = CUI_FILL);
+            cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                if (cui_button(ui, narrow ? "Refresh###act-ref" : "Refresh Status",
+                               .icon = CUI_ICON_REFRESH_CW,
+                               .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                               .loading = page->status.status_busy,
+                               .tooltip = "Query Windows activation status (slmgr /dli & /xpr)")) {
+                    activation_service_request_status_scan(page->service);
+                }
+                if (cui_button(ui, narrow ? "Settings###act-win" : "Windows Settings",
+                               .icon = CUI_ICON_EXTERNAL_LINK,
+                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                               .tooltip = "Open Windows Activation Settings (ms-settings:activation)")) {
+                    if (!activation_service_open_windows_settings() && chrome) {
+                        app_chrome_notify(chrome, ui,
+                                          "Could not open Windows Activation Settings.",
+                                          CUI_TONE_WARNING);
+                    }
+                }
+            }
+        }
+        cui_separator(ui);
+
+        if (short_viewport) {
+            cui_scroll(ui, .id = "activation-page-scroll",
+                       .width = CUI_FILL, .height = CUI_FILL) {
+                cui_column(ui, .width = CUI_FILL, .pad_x = pad_x, .pad_y = 14, .gap = 12) {
+                    draw_license_card(page, ui, chrome, narrow);
+                    draw_script_runner_card(page, ui, chrome, narrow);
+                    draw_terminal_panel(page, ui, narrow, 260.0f);
+                }
+            }
+        } else {
+            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                       .pad_x = pad_x, .pad_y = 14, .gap = 12) {
+                draw_license_card(page, ui, chrome, narrow);
+                draw_script_runner_card(page, ui, chrome, narrow);
+                draw_terminal_panel(page, ui, narrow, 0.0f);
+            }
+        }
+    }
+}
+
+/* ---------------- Command Palette Integration ---------------- */
+
+static void cmd_activation_refresh(cui_ctx *ui, void *user) {
+    (void)ui;
+    activation_page_state *page = user;
+    if (page && page->service) {
+        activation_service_request_status_scan(page->service);
+    }
+}
+
+static void cmd_activation_dlv(cui_ctx *ui, void *user) {
+    activation_page_state *page = user;
+    if (page && page->service) {
+        trigger_run_slmgr(page, "License Details (slmgr /dlv)", "/dlv", false, ui, NULL);
+    }
+}
+
+static void cmd_activation_open_settings(cui_ctx *ui, void *user) {
+    (void)ui;
+    (void)user;
+    activation_service_open_windows_settings();
+}
+
+static void cmd_activation_clear_term(cui_ctx *ui, void *user) {
+    (void)ui;
+    activation_page_state *page = user;
+    if (page && page->term_text && page->term_lines) {
+        cui_terminal_clear(&page->term);
+        page->has_term_output = false;
+    }
+}
+
+void activation_page_provide_palette_commands(activation_page_state *page,
+                                            app_palette_builder *builder) {
+    if (!page || !builder) return;
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Activation: Refresh Windows License Status",
+        .icon = CUI_ICON_REFRESH_CW,
+        .group = "Activation",
+        .on_trigger = cmd_activation_refresh,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Activation: Show Detailed License Info (slmgr /dlv)",
+        .icon = CUI_ICON_TERMINAL,
+        .group = "Activation",
+        .on_trigger = cmd_activation_dlv,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Activation: Open Windows Activation Settings",
+        .icon = CUI_ICON_EXTERNAL_LINK,
+        .group = "Activation",
+        .on_trigger = cmd_activation_open_settings,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Activation: Clear Process Terminal",
+        .icon = CUI_ICON_TRASH_2,
+        .group = "Activation",
+        .on_trigger = cmd_activation_clear_term,
+        .user = page,
+    });
+}

@@ -172,8 +172,15 @@ add_library(app_repair STATIC
 target_include_directories(app_repair PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/repair")
 target_link_libraries(app_repair PUBLIC app_chrome PRIVATE app_common yyjson advapi32 shell32)
 
+add_library(app_activation STATIC
+    src/activation/activation_model.c
+    src/activation/activation_service.c
+    src/activation/activation_page.c)
+target_include_directories(app_activation PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/activation")
+target_link_libraries(app_activation PUBLIC app_chrome PRIVATE app_common shell32)
+
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_apps app_tweak app_cleaner app_drivers app_bloat app_repair app_sysinfo app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_apps app_tweak app_cleaner app_drivers app_bloat app_repair app_activation app_sysinfo app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -258,6 +265,10 @@ if(BUILD_TESTING)
     add_executable(repair_tests tests/repair_tests.c)
     target_link_libraries(repair_tests PRIVATE app_repair app_common)
     add_test(NAME repair_tests COMMAND repair_tests)
+
+    add_executable(activation_tests tests/activation_tests.c)
+    target_link_libraries(activation_tests PRIVATE app_activation app_common)
+    add_test(NAME activation_tests COMMAND activation_tests)
 
     add_test(NAME window_smoke COMMAND ${CMAKE_COMMAND} -E env
         "CUI_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window-smoke.png"
