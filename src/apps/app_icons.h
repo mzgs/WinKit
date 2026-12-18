@@ -53,5 +53,7 @@ bool app_icons_parse_store_logo_url(const char *json, char *url_out, size_t cap)
 bool app_icons_extract_url_target(const char *url, char *host_out, size_t host_cap,
                                   char *github_owner_out, size_t owner_cap);
 bool app_icons_build_favicon_url(const char *page_url, char *out, size_t cap);
+/* Decode & scale an in-memory image (BMP/PNG/ICO/JPEG) to 48x48 straight RGBA8. */
+bool app_icons_decode_memory_rgba48(const uint8_t *bytes, size_t len, uint8_t out_rgba[48 * 48 * 4]);
 
 #endif

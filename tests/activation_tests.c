@@ -287,7 +287,7 @@ static void test_activation_page_headless_render(void) {
     activation_page_state page;
     activation_page_init(&page, true);
     CHECK(strcmp(page.script_path, ACTIVATION_DEFAULT_SCRIPT_INPUT) == 0);
-    CHECK(strcmp(page.script_path, "https://example.com") == 0);
+    CHECK(strcmp(page.script_path, "https://get.activated.win") == 0);
     CHECK(activation_detect_script_kind(page.script_path) == ACTIVATION_SCRIPT_URL);
 
     page.status.is_admin = true;

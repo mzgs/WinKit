@@ -9,6 +9,7 @@ or dependencies.
 - `main.c`: user-facing entry point (`app_state`, `app_chrome_register_actions()`, responsive sidebar, `frame()`, `main()`).
 - `run.ps1` / `release.ps1`: Windows PowerShell helpers to build/run/test and cut releases.
 - `resources/`: Windows app icon (`app.png`, `app.ico`, `generate_icon.ps1`), resource template (`app.rc.in`), and generated config header template (`app_config.h.in`).
+- `src/fresh/`: guided post-install setup profiles, essential runtimes catalog, async pipeline orchestrator, JSON plan export/import, and Fresh Install page (`fresh_model.*`, `fresh_service.*`, `fresh_page.*`).
 - `src/apps/`: local app icon cache, WinGet parser & async queue (`app_icons.*`, `winget_parser.*`, `winget_service.*`, `apps_page.*`).
 - `src/tweak/`: Windows Registry/power tweak catalog, live state scanner, automatic backup snapshot, JSON profile export/import, and Tweak page (`tweak_model.*`, `tweak_service.*`, `tweak_page.*`).
 - `src/cleaner/`: Windows cleanup targets & path guards, Disk Space Analyzer folder-size drilldown, safe async scan/dry-run/clean service, and Cleaner page (`cleaner_model.*`, `cleaner_analyzer.*`, `cleaner_service.*`, `cleaner_page.*`).
@@ -68,5 +69,5 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-CTest runs `common_tests`, `log_tests`, `updater_tests`, `actions_tests`, `apps_tests`, `drivers_tests`, `sysinfo_tests`, `cleaner_tests`, `bloat_tests`, `tweak_tests`, `repair_tests`, `window_smoke`, and `run_script_smoke`. The smoke tests need a graphical Windows desktop, save `build\window-smoke.png` and `build\run-smoke.png`, and check startup, rendering, and exit.
+CTest runs `common_tests`, `log_tests`, `updater_tests`, `actions_tests`, `fresh_tests`, `apps_tests`, `drivers_tests`, `sysinfo_tests`, `cleaner_tests`, `bloat_tests`, `tweak_tests`, `repair_tests`, `activation_tests`, `window_smoke`, and `run_script_smoke`. The smoke tests need a graphical Windows desktop, save `build\window-smoke.png` and `build\run-smoke.png`, and check startup, rendering, and exit.
 For UI changes, also run `.\run.ps1` and exercise the changed interactions, keyboard navigation, resizing, and light/dark themes. Report checks performed and any interaction left untested.

@@ -179,8 +179,15 @@ add_library(app_activation STATIC
 target_include_directories(app_activation PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/activation")
 target_link_libraries(app_activation PUBLIC app_chrome PRIVATE app_common shell32)
 
+add_library(app_fresh STATIC
+    src/fresh/fresh_model.c
+    src/fresh/fresh_service.c
+    src/fresh/fresh_page.c)
+target_include_directories(app_fresh PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/fresh")
+target_link_libraries(app_fresh PUBLIC app_apps app_tweak app_bloat app_chrome PRIVATE app_common yyjson shell32)
+
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_apps app_tweak app_cleaner app_drivers app_bloat app_repair app_activation app_sysinfo app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_drivers app_bloat app_repair app_activation app_sysinfo app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -269,6 +276,10 @@ if(BUILD_TESTING)
     add_executable(activation_tests tests/activation_tests.c)
     target_link_libraries(activation_tests PRIVATE app_activation app_common)
     add_test(NAME activation_tests COMMAND activation_tests)
+
+    add_executable(fresh_tests tests/fresh_tests.c)
+    target_link_libraries(fresh_tests PRIVATE app_fresh app_common)
+    add_test(NAME fresh_tests COMMAND fresh_tests)
 
     add_test(NAME window_smoke COMMAND ${CMAKE_COMMAND} -E env
         "CUI_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window-smoke.png"

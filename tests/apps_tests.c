@@ -476,6 +476,24 @@ static void test_icon_helpers(void) {
     CHECK(strcmp(url, "https://www.google.com/s2/favicons?domain_url=https%3A%2F%2Fwww.mozilla.org%2Ffirefox%2F&sz=64") == 0);
     CHECK(!app_icons_build_favicon_url("ftp://example.com", url, sizeof url));
 
+    /* Regression: scaled WIC decode must output straight RGBA (not BGRA-swapped R/B).
+     * 1x1 24-bit BMP with orange pixel (B=0x10, G=0x80, R=0xF0) scaled 1x1 -> 48x48. */
+    static const uint8_t orange_bmp[] = {
+        'B', 'M', 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+        40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0,
+        0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x10, 0x80, 0xF0, 0x00
+    };
+    uint8_t rgba48[48 * 48 * 4];
+    memset(rgba48, 0, sizeof rgba48);
+    CHECK(app_icons_decode_memory_rgba48(orange_bmp, sizeof orange_bmp, rgba48));
+    /* Center pixel (24, 24) must preserve R=0xF0, G=0x80, B=0x10, A=0xFF */
+    size_t mid = (24u * 48u + 24u) * 4u;
+    CHECK(rgba48[mid + 0] >= 230);
+    CHECK(rgba48[mid + 1] >= 120 && rgba48[mid + 1] <= 136);
+    CHECK(rgba48[mid + 2] <= 24);
+    CHECK(rgba48[mid + 3] == 255);
+
     app_icon_cache *icons = app_icons_create(true);
     CHECK(icons != NULL);
     CHECK(!app_icons_is_busy(icons));

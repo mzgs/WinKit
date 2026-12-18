@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include "app_chrome.h"
 #include "winkit_common.h"
+#include "fresh_page.h"
 #include "apps_page.h"
 #include "tweak_page.h"
 #include "cleaner_page.h"
@@ -15,7 +16,8 @@
 #define SIDEBAR_NARROW_BREAKPOINT 640.0f
 
 typedef enum {
-    APP_PAGE_APPS = 0,
+    APP_PAGE_FRESH_INSTALL = 0,
+    APP_PAGE_APPS,
     APP_PAGE_TWEAK,
     APP_PAGE_CLEANER,
     APP_PAGE_DRIVERS,
@@ -34,6 +36,12 @@ typedef struct {
 } app_page_info;
 
 static const app_page_info k_pages[APP_PAGE_COUNT] = {
+    {
+        .label = "Fresh Install",
+        .slug = "fresh-install",
+        .icon = CUI_ICON_ROCKET,
+        .description = "Guided post-install setup for a fresh Windows PC (Restore Point, debloat, tweaks, runtimes & apps).",
+    },
     {
         .label = "Apps",
         .slug = "apps",
@@ -93,6 +101,7 @@ typedef struct {
 
 struct app_state {
     app_chrome chrome;
+    fresh_page_state fresh;
     apps_page_state apps;
     tweak_page_state tweak;
     cleaner_page_state cleaner;
@@ -116,6 +125,10 @@ struct app_state {
 
 static app_page resolve_initial_page(const char *name) {
     if (!name || !name[0]) return APP_PAGE_APPS;
+    if (winkit_str_eq_ci(name, "fresh") || winkit_str_eq_ci(name, "fresh-install") ||
+        winkit_str_eq_ci(name, "fresh_install") || winkit_str_eq_ci(name, "setup") ||
+        winkit_str_eq_ci(name, "onboarding"))
+        return APP_PAGE_FRESH_INSTALL;
     if (winkit_str_eq_ci(name, "apps")) return APP_PAGE_APPS;
     if (winkit_str_eq_ci(name, "tweak")) return APP_PAGE_TWEAK;
     if (winkit_str_eq_ci(name, "cleaner") || winkit_str_eq_ci(name, "analyzer") ||
@@ -141,7 +154,7 @@ static bool is_narrow_viewport(cui_ctx *ui) {
 }
 
 static bool page_supports_save(app_page page) {
-    return page == APP_PAGE_SYSTEM_INFO || page == APP_PAGE_TWEAK;
+    return page == APP_PAGE_FRESH_INSTALL || page == APP_PAGE_SYSTEM_INFO || page == APP_PAGE_TWEAK;
 }
 
 static void select_page(app_state *app, cui_ctx *ui, app_page page) {
@@ -153,9 +166,17 @@ static void select_page(app_state *app, cui_ctx *ui, app_page page) {
     app->drawer_open = false;
 }
 
+static void on_fresh_navigate(cui_ctx *ui, const char *slug, void *user) {
+    app_state *app = user;
+    if (!app || !slug || !slug[0]) return;
+    select_page(app, ui, resolve_initial_page(slug));
+}
+
 static void on_save(cui_ctx *ui, void *user) {
     app_state *app = user;
-    if (app->active_page == APP_PAGE_SYSTEM_INFO) {
+    if (app->active_page == APP_PAGE_FRESH_INSTALL) {
+        fresh_page_trigger_export(&app->fresh, ui, &app->chrome);
+    } else if (app->active_page == APP_PAGE_SYSTEM_INFO) {
         sysinfo_page_trigger_export(&app->sysinfo, ui, &app->chrome);
     } else if (app->active_page == APP_PAGE_TWEAK) {
         tweak_page_trigger_export(&app->tweak, ui, &app->chrome);
@@ -166,6 +187,9 @@ static void on_find(cui_ctx *ui, void *user) {
     (void)ui;
     app_state *app = user;
     switch (app->active_page) {
+    case APP_PAGE_FRESH_INSTALL:
+        fresh_page_focus_search(&app->fresh);
+        break;
     case APP_PAGE_APPS:
         apps_page_focus_search(&app->apps);
         break;
@@ -243,6 +267,7 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
             .user = &app->page_navs[i],
         });
     }
+    fresh_page_provide_palette_commands(&app->fresh, builder);
     apps_page_provide_palette_commands(&app->apps, builder);
     tweak_page_provide_palette_commands(&app->tweak, builder);
     cleaner_page_provide_palette_commands(&app->cleaner, builder);
@@ -265,7 +290,8 @@ static void draw_sidebar_items(cui_ctx *ui, app_state *app, const char *group) {
     for (int i = 0; i < APP_PAGE_COUNT; ++i) {
         const app_page_info *page = &k_pages[i];
         const char *badge = NULL;
-        if (i == APP_PAGE_APPS) badge = apps_page_sidebar_badge(&app->apps);
+        if (i == APP_PAGE_FRESH_INSTALL) badge = fresh_page_sidebar_badge(&app->fresh);
+        else if (i == APP_PAGE_APPS) badge = apps_page_sidebar_badge(&app->apps);
         else if (i == APP_PAGE_TWEAK) badge = tweak_page_sidebar_badge(&app->tweak);
         else if (i == APP_PAGE_CLEANER) badge = cleaner_page_sidebar_badge(&app->cleaner);
         else if (i == APP_PAGE_DRIVERS) badge = drivers_page_sidebar_badge(&app->drivers);
@@ -315,6 +341,8 @@ static void draw_sidebar(cui_ctx *ui, app_state *app) {
 }
 
 static void tick_inactive_pages(app_state *app, cui_ctx *ui) {
+    if (app->active_page != APP_PAGE_FRESH_INSTALL)
+        fresh_page_tick_background(&app->fresh, ui, &app->chrome);
     if (app->active_page != APP_PAGE_APPS)
         apps_page_tick_background(&app->apps, ui, &app->chrome);
     if (app->active_page != APP_PAGE_TWEAK)
@@ -353,6 +381,9 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
         tick_inactive_pages(app, ui);
 
         switch (app->active_page) {
+        case APP_PAGE_FRESH_INSTALL:
+            fresh_page_draw(&app->fresh, ui, &app->chrome, narrow);
+            break;
         case APP_PAGE_APPS:
             apps_page_draw(&app->apps, ui, &app->chrome, narrow);
             break;
@@ -390,10 +421,12 @@ static void sync_general_settings(app_state *app, bool force_all) {
     bool bulk = force_all || (app->chrome.settings_bulk_revision != app->synced_bulk_revision);
 
     if (bulk || st->general.silent_winget != app->synced_silent_winget) {
+        app->fresh.plan.silent_winget = st->general.silent_winget;
         app->apps.silent_mode = st->general.silent_winget;
         app->synced_silent_winget = st->general.silent_winget;
     }
     if (bulk || st->general.auto_open_log != app->synced_auto_open_log) {
+        app->fresh.auto_open_log = st->general.auto_open_log;
         app->apps.auto_open_log = st->general.auto_open_log;
         app->tweak.auto_open_log = st->general.auto_open_log;
         app->cleaner.auto_open_log = st->general.auto_open_log;
@@ -403,6 +436,8 @@ static void sync_general_settings(app_state *app, bool force_all) {
         app->synced_auto_open_log = st->general.auto_open_log;
     }
     if (bulk || st->general.create_restore_point != app->synced_create_restore_point) {
+        app->fresh.plan.create_restore_point = st->general.create_restore_point;
+        app->fresh.plan.profile = fresh_plan_detect_profile(&app->fresh.plan);
         app->tweak.create_restore_point = st->general.create_restore_point;
         app->drivers.create_restore_point = st->general.create_restore_point;
         app->bloat.create_restore_point = st->general.create_restore_point;
@@ -427,6 +462,18 @@ static bool check_active_jobs(char *summary, size_t summary_cap, void *user) {
 
     bool busy = false;
     size_t pos = 0;
+
+    if (app->fresh.service) {
+        fresh_service_status st;
+        fresh_service_get_status(app->fresh.service, &st);
+        if (st.run_active) {
+            busy = true;
+            char line[128];
+            snprintf(line, sizeof line, "Fresh Install (setup in progress, %zu/%zu steps done)",
+                     st.steps_done, st.steps_planned);
+            append_busy_line(summary, summary_cap, &pos, line);
+        }
+    }
 
     if (app->apps.service) {
         winget_service_status st;
@@ -556,6 +603,20 @@ static void frame(cui_ctx *ui, void *user) {
 
     app_chrome_end_frame(&app->chrome, ui);
     sync_general_settings(app, false);
+
+    bool ch_bloat = false, ch_tweaks = false, ch_apps = false;
+    if (fresh_page_consume_changes(&app->fresh, &ch_bloat, &ch_tweaks, &ch_apps)) {
+        if (ch_bloat && app->bloat.service && app->bloat.initial_scan_started) {
+            bloat_service_request_apps_scan(app->bloat.service);
+        }
+        if (ch_tweaks && app->tweak.service && app->tweak.initial_scan_started) {
+            tweak_service_request_scan(app->tweak.service);
+        }
+        if (ch_apps && app->apps.service && app->apps.initial_refresh_started) {
+            winget_service_request_refresh(app->apps.service);
+            if (app->apps.icons) app_icons_refresh_index(app->apps.icons);
+        }
+    }
 }
 
 int main(int argc, char **argv) {
@@ -605,7 +666,10 @@ int main(int argc, char **argv) {
     char settings_dir[4096] = { 0 };
     app_settings_dir(settings_dir, sizeof settings_dir, app.chrome.cli.settings_path, true);
 
+    fresh_page_init(&app.fresh, app.chrome.env_screenshot_mode, settings_dir);
+    fresh_page_set_navigator(&app.fresh, on_fresh_navigate, &app);
     apps_page_init(&app.apps, app.chrome.env_screenshot_mode);
+    fresh_page_set_icon_cache(&app.fresh, app.apps.icons);
     tweak_page_init(&app.tweak, app.chrome.env_screenshot_mode, settings_dir);
     cleaner_page_init(&app.cleaner, app.chrome.env_screenshot_mode);
     drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);
@@ -637,6 +701,7 @@ int main(int argc, char **argv) {
     drivers_page_shutdown(&app.drivers);
     cleaner_page_shutdown(&app.cleaner);
     tweak_page_shutdown(&app.tweak);
+    fresh_page_shutdown(&app.fresh);
     apps_page_shutdown(&app.apps);
     app_chrome_shutdown(&app.chrome);
     return status;

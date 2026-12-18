@@ -15,10 +15,10 @@ static void setting_row_begin(cui_ctx *ui, const char *label, bool compact, bool
 
 static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) {
     static const char *const page_labels[] = {
-        "Apps", "Tweak", "Cleaner", "Drivers", "Remove Bloat", "Repair", "Activation", "System Info"
+        "Fresh Install", "Apps", "Tweak", "Cleaner", "Drivers", "Remove Bloat", "Repair", "Activation", "System Info"
     };
     static const char *const page_slugs[] = {
-        "apps", "tweak", "cleaner", "drivers", "bloat", "repair", "activation", "system-info"
+        "fresh-install", "apps", "tweak", "cleaner", "drivers", "bloat", "repair", "activation", "system-info"
     };
     const int page_count = (int)(sizeof page_slugs / sizeof page_slugs[0]);
     bool changed = false;

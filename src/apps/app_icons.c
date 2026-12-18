@@ -1075,48 +1075,63 @@ static bool wic_source_to_rgba48(IWICImagingFactory *factory, IWICBitmapSource *
         if (dw == 0) dw = 1;
     }
 
-    IWICFormatConverter *conv = NULL;
+    IWICFormatConverter *pre = NULL;
     IWICBitmapScaler *scaler = NULL;
+    IWICFormatConverter *post = NULL;
+    IWICBitmapSource *cur = source;
+    bool scale_ok = true;
     bool ok = false;
 
-    if (SUCCEEDED(IWICImagingFactory_CreateFormatConverter(factory, &conv))) {
-        if (SUCCEEDED(IWICFormatConverter_Initialize(
-                conv, source, &GUID_WICPixelFormat32bppRGBA,
+    if (sw != dw || sh != dh) {
+        /* Scale in premultiplied BGRA before converting to RGBA:
+         * IWICBitmapScaler silently outputs 32bppBGRA even when given 32bppRGBA,
+         * which would swap R/B if conversion ran before scaling. Premultiplied
+         * alpha also avoids dark fringes around transparent icon edges. */
+        if (SUCCEEDED(IWICImagingFactory_CreateFormatConverter(factory, &pre)) &&
+            SUCCEEDED(IWICFormatConverter_Initialize(
+                pre, source, &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) {
-            IWICBitmapSource *final_src = (IWICBitmapSource *)conv;
-            if (sw != dw || sh != dh) {
-                if (SUCCEEDED(IWICImagingFactory_CreateBitmapScaler(factory, &scaler)) &&
-                    SUCCEEDED(IWICBitmapScaler_Initialize(
-                        scaler, (IWICBitmapSource *)conv, dw, dh, WICBitmapInterpolationModeFant))) {
-                    final_src = (IWICBitmapSource *)scaler;
-                }
-            }
-
-            memset(out_rgba, 0, ICON_RGBA_BYTES);
-            UINT ox = (ICON_TEX_SIZE - dw) / 2;
-            UINT oy = (ICON_TEX_SIZE - dh) / 2;
-            uint8_t *tmp = malloc((size_t)dw * dh * 4);
-            if (tmp) {
-                if (SUCCEEDED(IWICBitmapSource_CopyPixels(
-                        final_src, NULL, dw * 4, dw * dh * 4, tmp))) {
-                    bool any_alpha = false;
-                    for (UINT y = 0; y < dh; ++y) {
-                        const uint8_t *src_row = tmp + (size_t)y * dw * 4;
-                        uint8_t *dst_row = out_rgba + ((size_t)(oy + y) * ICON_TEX_SIZE + ox) * 4;
-                        memcpy(dst_row, src_row, (size_t)dw * 4);
-                        for (UINT x = 0; x < dw; ++x) {
-                            if (src_row[x * 4 + 3] > 0) any_alpha = true;
-                        }
-                    }
-                    ok = any_alpha;
-                }
-                free(tmp);
-            }
+            cur = (IWICBitmapSource *)pre;
+        }
+        if (SUCCEEDED(IWICImagingFactory_CreateBitmapScaler(factory, &scaler)) &&
+            SUCCEEDED(IWICBitmapScaler_Initialize(
+                scaler, cur, dw, dh, WICBitmapInterpolationModeFant))) {
+            cur = (IWICBitmapSource *)scaler;
+        } else {
+            scale_ok = false;
         }
     }
 
+    if (scale_ok &&
+        SUCCEEDED(IWICImagingFactory_CreateFormatConverter(factory, &post)) &&
+        SUCCEEDED(IWICFormatConverter_Initialize(
+            post, cur, &GUID_WICPixelFormat32bppRGBA,
+            WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) {
+        memset(out_rgba, 0, ICON_RGBA_BYTES);
+        UINT ox = (ICON_TEX_SIZE - dw) / 2;
+        UINT oy = (ICON_TEX_SIZE - dh) / 2;
+        uint8_t *tmp = malloc((size_t)dw * dh * 4);
+        if (tmp) {
+            if (SUCCEEDED(IWICFormatConverter_CopyPixels(
+                    post, NULL, dw * 4, dw * dh * 4, tmp))) {
+                bool any_alpha = false;
+                for (UINT y = 0; y < dh; ++y) {
+                    const uint8_t *src_row = tmp + (size_t)y * dw * 4;
+                    uint8_t *dst_row = out_rgba + ((size_t)(oy + y) * ICON_TEX_SIZE + ox) * 4;
+                    memcpy(dst_row, src_row, (size_t)dw * 4);
+                    for (UINT x = 0; x < dw; ++x) {
+                        if (src_row[x * 4 + 3] > 0) any_alpha = true;
+                    }
+                }
+                ok = any_alpha;
+            }
+            free(tmp);
+        }
+    }
+
+    if (post) IWICFormatConverter_Release(post);
     if (scaler) IWICBitmapScaler_Release(scaler);
-    if (conv) IWICFormatConverter_Release(conv);
+    if (pre) IWICFormatConverter_Release(pre);
     return ok;
 }
 
@@ -1186,6 +1201,20 @@ static bool decode_image_memory_rgba48(IWICImagingFactory *factory,
         }
         IWICStream_Release(stream);
     }
+    return ok;
+}
+
+bool app_icons_decode_memory_rgba48(const uint8_t *bytes, size_t len, uint8_t out_rgba[ICON_RGBA_BYTES]) {
+    if (!bytes || len == 0 || !out_rgba) return false;
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    IWICImagingFactory *factory = NULL;
+    bool ok = false;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                   &IID_IWICImagingFactory, (void **)&factory)) && factory) {
+        ok = decode_image_memory_rgba48(factory, bytes, len, out_rgba);
+        IWICImagingFactory_Release(factory);
+    }
+    if (SUCCEEDED(co_hr)) CoUninitialize();
     return ok;
 }
 
