@@ -466,7 +466,10 @@ static const tweak_op op_taskbar_end_task[] = {
 static const tweak_op op_show_all_tray_icons[] = {
     { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKCU,
       "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer",
-      "EnableAutoTray", 0, 1, NULL, NULL, false },
+      "EnableAutoTray", 0, 1, NULL, NULL, true },
+    { TWEAK_OP_REG_SUBKEYS_DWORD, TWEAK_HIVE_HKCU,
+      "Control Panel\\NotifyIconSettings",
+      "IsPromoted", 1, 0, NULL, NULL, true },
 };
 
 static const tweak_op op_disable_snap_assist[] = {
@@ -1025,8 +1028,8 @@ static const tweak_def k_tweaks[] = {
         false, false, false, TWEAK_OPS(op_taskbar_end_task)
     },
     {
-        "show_all_tray_icons", "Show All System Tray Icons",
-        "Displays all notification area icons directly on the taskbar instead of hiding them in the overflow chevron.",
+        "show_all_tray_icons", "Always Show Taskbar Tray Icons",
+        "Keeps all system tray icons visible on the taskbar instead of auto-hiding them in the overflow chevron (Win10 & Win11).",
         TWEAK_CAT_UI, TWEAK_RISK_SAFE,
         0,
         false, true, false, TWEAK_OPS(op_show_all_tray_icons)
@@ -1425,6 +1428,17 @@ void tweak_format_op_summary(const tweak_op *op, bool for_apply, char *out, size
         snprintf(out, cap, "%s",
                  for_apply ? (op->apply_sz ? op->apply_sz : "Disable 8 Windows telemetry scheduled tasks")
                            : (op->revert_sz ? op->revert_sz : "Enable 8 Windows telemetry scheduled tasks"));
+        return;
+    }
+    if (op->kind == TWEAK_OP_REG_SUBKEYS_DWORD) {
+        if (!for_apply && !op->has_revert_value) {
+            snprintf(out, cap, "Delete %s\\%s\\*\\%s",
+                     tweak_hive_label(op->hive), op->subkey, op->value_name);
+        } else {
+            uint32_t v = for_apply ? op->apply_dword : op->revert_dword;
+            snprintf(out, cap, "%s\\%s\\*\\%s = %u (DWORD, all subkeys)",
+                     tweak_hive_label(op->hive), op->subkey, op->value_name, (unsigned)v);
+        }
         return;
     }
     if (op->kind == TWEAK_OP_REG_KEY_DEFAULT_EMPTY) {

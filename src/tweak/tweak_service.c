@@ -83,6 +83,7 @@ static void output_push_locked(tweak_service *s, const char *data, size_t len) {
 }
 
 static void output_printf(tweak_service *s, const char *fmt, ...) {
+    if (!s) return;
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -379,27 +380,184 @@ static bool apply_service_start_op(tweak_service *s, const tweak_op *op, bool ap
     return config_ok;
 }
 
-static bool eval_single_op(const tweak_op *op) {
-    if (!op) return false;
+typedef enum {
+    OP_EVAL_NOT_MATCHED = 0,
+    OP_EVAL_MATCHED,
+    OP_EVAL_NOT_APPLICABLE,
+} op_eval_result;
+
+static op_eval_result eval_reg_subkeys_dword_op(const tweak_op *op) {
+    if (!op || !op->subkey || !op->value_name) return OP_EVAL_NOT_MATCHED;
+
+    HKEY root = hive_to_hkey(op->hive);
+    wchar_t *wsub = utf8_to_wide_alloc(op->subkey);
+    wchar_t *wval = utf8_to_wide_alloc(op->value_name);
+    if (!wsub || !wval) {
+        free(wsub);
+        free(wval);
+        return OP_EVAL_NOT_MATCHED;
+    }
+
+    HKEY parent = NULL;
+    LONG r = RegOpenKeyExW(root, wsub, 0, KEY_READ | KEY_WOW64_64KEY, &parent);
+    free(wsub);
+    if (r == ERROR_FILE_NOT_FOUND) {
+        free(wval);
+        return OP_EVAL_NOT_APPLICABLE;
+    }
+    if (r != ERROR_SUCCESS) {
+        free(wval);
+        return OP_EVAL_NOT_MATCHED;
+    }
+
+    size_t total_subkeys = 0;
+    size_t matched_subkeys = 0;
+    for (DWORD idx = 0; ; ++idx) {
+        wchar_t child_name[260];
+        DWORD name_len = (DWORD)(sizeof child_name / sizeof child_name[0]);
+        LONG er = RegEnumKeyExW(parent, idx, child_name, &name_len, NULL, NULL, NULL, NULL);
+        if (er == ERROR_NO_MORE_ITEMS) break;
+        if (er != ERROR_SUCCESS) {
+            total_subkeys++;
+            break;
+        }
+        total_subkeys++;
+
+        HKEY child = NULL;
+        if (RegOpenKeyExW(parent, child_name, 0, KEY_READ | KEY_WOW64_64KEY, &child) == ERROR_SUCCESS) {
+            DWORD v = 0, type = 0, sz = sizeof v;
+            if (RegQueryValueExW(child, wval, NULL, &type, (LPBYTE)&v, &sz) == ERROR_SUCCESS &&
+                type == REG_DWORD && v == op->apply_dword) {
+                matched_subkeys++;
+            }
+            RegCloseKey(child);
+        }
+    }
+
+    RegCloseKey(parent);
+    free(wval);
+
+    if (total_subkeys == 0) return OP_EVAL_NOT_APPLICABLE;
+    return matched_subkeys == total_subkeys ? OP_EVAL_MATCHED : OP_EVAL_NOT_MATCHED;
+}
+
+static bool apply_reg_subkeys_dword_op(tweak_service *s, const tweak_op *op, bool apply,
+                                       char *err_out, size_t err_cap) {
+    if (!op || !op->subkey || !op->value_name) return false;
+
+    HKEY root = hive_to_hkey(op->hive);
+    wchar_t *wsub = utf8_to_wide_alloc(op->subkey);
+    wchar_t *wval = utf8_to_wide_alloc(op->value_name);
+    if (!wsub || !wval) {
+        free(wsub);
+        free(wval);
+        return false;
+    }
+
+    HKEY parent = NULL;
+    LONG r = RegOpenKeyExW(root, wsub, 0, KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY, &parent);
+    free(wsub);
+    if (r == ERROR_FILE_NOT_FOUND) {
+        free(wval);
+        output_printf(s, "  \x1b[2m[INFO] %s\\%s not present on this Windows build — skipped.\x1b[0m\n",
+                      tweak_hive_label(op->hive), op->subkey);
+        return true;
+    }
+    if (r != ERROR_SUCCESS) {
+        free(wval);
+        snprintf(err_out, err_cap, "RegOpenKeyExW failed (%ld).", r);
+        return false;
+    }
+
+    size_t updated = 0;
+    size_t failed = 0;
+    LONG first_err = ERROR_SUCCESS;
+
+    for (DWORD idx = 0; ; ++idx) {
+        wchar_t child_name[260];
+        DWORD name_len = (DWORD)(sizeof child_name / sizeof child_name[0]);
+        LONG er = RegEnumKeyExW(parent, idx, child_name, &name_len, NULL, NULL, NULL, NULL);
+        if (er == ERROR_NO_MORE_ITEMS) break;
+        if (er != ERROR_SUCCESS) {
+            failed++;
+            if (first_err == ERROR_SUCCESS) first_err = er;
+            break;
+        }
+
+        HKEY child = NULL;
+        LONG cr = RegOpenKeyExW(parent, child_name, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &child);
+        if (cr != ERROR_SUCCESS) {
+            failed++;
+            if (first_err == ERROR_SUCCESS) first_err = cr;
+            continue;
+        }
+
+        LONG vr = ERROR_SUCCESS;
+        if (!apply && !op->has_revert_value) {
+            vr = RegDeleteValueW(child, wval);
+            if (vr == ERROR_FILE_NOT_FOUND) vr = ERROR_SUCCESS;
+        } else {
+            DWORD v = apply ? (DWORD)op->apply_dword : (DWORD)op->revert_dword;
+            vr = RegSetValueExW(child, wval, 0, REG_DWORD, (const BYTE *)&v, sizeof v);
+        }
+        RegCloseKey(child);
+
+        if (vr == ERROR_SUCCESS) {
+            updated++;
+        } else {
+            failed++;
+            if (first_err == ERROR_SUCCESS) first_err = vr;
+        }
+    }
+
+    RegCloseKey(parent);
+    free(wval);
+
+    if (updated == 0 && failed == 0) {
+        output_printf(s, "  \x1b[2m[INFO] No subkeys under %s\\%s — skipped.\x1b[0m\n",
+                      tweak_hive_label(op->hive), op->subkey);
+    } else if (updated > 0) {
+        output_printf(s, "  \x1b[2m[INFO] Updated %zu subkey%s under %s\\%s.\x1b[0m\n",
+                      updated, updated == 1 ? "" : "s",
+                      tweak_hive_label(op->hive), op->subkey);
+    }
+
+    if (failed > 0) {
+        snprintf(err_out, err_cap, "Failed to update %zu subkey%s (error %ld).",
+                 failed, failed == 1 ? "" : "s", first_err);
+        return false;
+    }
+    return true;
+}
+
+static op_eval_result eval_single_op(const tweak_op *op) {
+    if (!op) return OP_EVAL_NOT_MATCHED;
 
     if (op->kind == TWEAK_OP_SERVICE_START) {
-        return eval_service_start_op(op);
+        return eval_service_start_op(op) ? OP_EVAL_MATCHED : OP_EVAL_NOT_MATCHED;
+    }
+
+    if (op->kind == TWEAK_OP_REG_SUBKEYS_DWORD) {
+        return eval_reg_subkeys_dword_op(op);
     }
 
     if (op->kind == TWEAK_OP_POWER_HIGH_PERF) {
         char out[512] = { 0 };
-        if (!run_hidden_capture("powercfg.exe /getactivescheme", out, sizeof out, NULL)) return false;
-        return tweak_str_contains_ci(out, "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
+        if (!run_hidden_capture("powercfg.exe /getactivescheme", out, sizeof out, NULL)) {
+            return OP_EVAL_NOT_MATCHED;
+        }
+        return tweak_str_contains_ci(out, "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+            ? OP_EVAL_MATCHED : OP_EVAL_NOT_MATCHED;
     }
 
     HKEY root = hive_to_hkey(op->hive);
     wchar_t *wsub = utf8_to_wide_alloc(op->subkey);
-    if (!wsub) return false;
+    if (!wsub) return OP_EVAL_NOT_MATCHED;
 
     HKEY h = NULL;
     LONG r = RegOpenKeyExW(root, wsub, 0, KEY_READ | KEY_WOW64_64KEY, &h);
     free(wsub);
-    if (r != ERROR_SUCCESS) return false;
+    if (r != ERROR_SUCCESS) return OP_EVAL_NOT_MATCHED;
 
     bool matched = false;
     if (op->kind == TWEAK_OP_REG_KEY_DEFAULT_EMPTY) {
@@ -448,7 +606,7 @@ static bool eval_single_op(const tweak_op *op) {
     }
 
     RegCloseKey(h);
-    return matched;
+    return matched ? OP_EVAL_MATCHED : OP_EVAL_NOT_MATCHED;
 }
 
 static tweak_state evaluate_tweak_live(const tweak_def *def) {
@@ -457,10 +615,14 @@ static tweak_state evaluate_tweak_live(const tweak_def *def) {
         return eval_telemetry_tasks_live();
     }
     size_t matched = 0;
+    size_t applicable = 0;
     for (size_t i = 0; i < def->op_count; ++i) {
-        if (eval_single_op(&def->ops[i])) matched++;
+        op_eval_result er = eval_single_op(&def->ops[i]);
+        if (er == OP_EVAL_NOT_APPLICABLE) continue;
+        applicable++;
+        if (er == OP_EVAL_MATCHED) matched++;
     }
-    return tweak_eval_state(matched, def->op_count);
+    return tweak_eval_state(matched, applicable);
 }
 
 static bool apply_single_op(tweak_service *s, const tweak_op *op, bool apply, char *err_out, size_t err_cap) {
@@ -470,6 +632,10 @@ static bool apply_single_op(tweak_service *s, const tweak_op *op, bool apply, ch
 
     if (op->kind == TWEAK_OP_SERVICE_START) {
         return apply_service_start_op(s, op, apply, err_out, err_cap);
+    }
+
+    if (op->kind == TWEAK_OP_REG_SUBKEYS_DWORD) {
+        return apply_reg_subkeys_dword_op(s, op, apply, err_out, err_cap);
     }
 
     if (op->kind == TWEAK_OP_TELEMETRY_TASKS) {
@@ -960,6 +1126,19 @@ static DWORD WINAPI tweak_worker_thread(LPVOID param) {
             break;
         }
     }
+}
+
+tweak_state tweak_service_evaluate_def(const tweak_def *def) {
+    return evaluate_tweak_live(def);
+}
+
+bool tweak_service_apply_op(const tweak_op *op, bool apply, char *err_out, size_t err_cap) {
+    if (!op) return false;
+    char fallback[200] = { 0 };
+    char *ebuf = (err_out && err_cap > 0) ? err_out : fallback;
+    size_t ecap = (err_out && err_cap > 0) ? err_cap : sizeof fallback;
+    ebuf[0] = '\0';
+    return apply_single_op(NULL, op, apply, ebuf, ecap);
 }
 
 /* ---------------- Public API ---------------- */

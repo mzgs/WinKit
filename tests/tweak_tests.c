@@ -1,6 +1,8 @@
 #include "tweak_model.h"
 #include "tweak_page.h"
 #include "tweak_service.h"
+#include <windows.h>
+#include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -119,10 +121,48 @@ static void test_catalog_integrity(void) {
         "disable_smbv1",
         "enable_utc_time",
         "disable_modern_standby",
+        "show_all_tray_icons",
     };
     for (size_t i = 0; i < sizeof must_exist / sizeof must_exist[0]; ++i) {
         CHECK(tweak_catalog_find(must_exist[i]) >= 0);
     }
+
+    /* Verify Always Show Taskbar Tray Icons covers both Win10 EnableAutoTray & Win11 NotifyIconSettings */
+    int tray_idx = tweak_catalog_find("show_all_tray_icons");
+    CHECK(tray_idx >= 0);
+    if (tray_idx >= 0) {
+        const tweak_def *td = tweak_catalog_get((size_t)tray_idx);
+        CHECK(td->category == TWEAK_CAT_UI);
+        CHECK(td->risk == TWEAK_RISK_SAFE);
+        CHECK(!td->needs_admin);
+        CHECK(td->needs_explorer_restart);
+        CHECK(tweak_str_contains_ci(td->name, "taskbar"));
+        CHECK(tweak_str_contains_ci(td->name, "tray"));
+        CHECK(tweak_str_contains_ci(td->description, "auto-hid"));
+        CHECK(td->op_count == 2);
+        CHECK(td->ops[0].kind == TWEAK_OP_REG_DWORD);
+        CHECK(tweak_str_eq_ci(td->ops[0].value_name, "EnableAutoTray"));
+        CHECK(td->ops[0].apply_dword == 0 && td->ops[0].revert_dword == 1 && td->ops[0].has_revert_value);
+        CHECK(td->ops[1].kind == TWEAK_OP_REG_SUBKEYS_DWORD);
+        CHECK(tweak_str_eq_ci(td->ops[1].subkey, "Control Panel\\NotifyIconSettings"));
+        CHECK(tweak_str_eq_ci(td->ops[1].value_name, "IsPromoted"));
+        CHECK(td->ops[1].apply_dword == 1 && td->ops[1].revert_dword == 0 && td->ops[1].has_revert_value);
+
+        char sum[320];
+        tweak_format_op_summary(&td->ops[1], true, sum, sizeof sum);
+        CHECK(strstr(sum, "NotifyIconSettings\\*\\IsPromoted = 1 (DWORD, all subkeys)") != NULL);
+        tweak_format_op_summary(&td->ops[1], false, sum, sizeof sum);
+        CHECK(strstr(sum, "NotifyIconSettings\\*\\IsPromoted = 0 (DWORD, all subkeys)") != NULL);
+    }
+
+    tweak_op del_sub_op = {
+        TWEAK_OP_REG_SUBKEYS_DWORD, TWEAK_HIVE_HKCU,
+        "Software\\Example\\Icons", "IsPromoted",
+        1, 0, NULL, NULL, false
+    };
+    char del_sum[320];
+    tweak_format_op_summary(&del_sub_op, false, del_sum, sizeof del_sum);
+    CHECK(strstr(del_sum, "Delete HKCU\\Software\\Example\\Icons\\*\\IsPromoted") != NULL);
 
     /* All Privacy & Telemetry and AI Features tweaks are included in the Recommended preset */
     for (size_t i = 0; i < n; ++i) {
@@ -192,6 +232,127 @@ static void test_state_eval_and_profile_roundtrip(void) {
 
     /* Reject malformed JSON */
     CHECK(!tweak_profile_from_json("{invalid", loaded, n, &matched));
+}
+
+static bool reg_create_hkcu_subkey(const wchar_t *subkey) {
+    HKEY h = NULL;
+    LONG r = RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, NULL, 0,
+                             KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &h, NULL);
+    if (r != ERROR_SUCCESS) return false;
+    RegCloseKey(h);
+    return true;
+}
+
+static bool reg_set_hkcu_dword(const wchar_t *subkey, const wchar_t *name, DWORD value) {
+    HKEY h = NULL;
+    LONG r = RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, NULL, 0,
+                             KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &h, NULL);
+    if (r != ERROR_SUCCESS) return false;
+    r = RegSetValueExW(h, name, 0, REG_DWORD, (const BYTE *)&value, sizeof value);
+    RegCloseKey(h);
+    return r == ERROR_SUCCESS;
+}
+
+static bool reg_read_hkcu_dword(const wchar_t *subkey, const wchar_t *name, DWORD *out) {
+    HKEY h = NULL;
+    LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ | KEY_WOW64_64KEY, &h);
+    if (r != ERROR_SUCCESS) return false;
+    DWORD type = 0, sz = sizeof *out;
+    r = RegQueryValueExW(h, name, NULL, &type, (LPBYTE)out, &sz);
+    RegCloseKey(h);
+    return r == ERROR_SUCCESS && type == REG_DWORD;
+}
+
+static void test_reg_subkeys_dword_live(void) {
+    int pid = _getpid();
+    char root_utf8[128], main_utf8[160], notify_utf8[160];
+    snprintf(root_utf8, sizeof root_utf8, "Software\\WinKit_TweakTest_%d", pid);
+    snprintf(main_utf8, sizeof main_utf8, "%s\\Explorer", root_utf8);
+    snprintf(notify_utf8, sizeof notify_utf8, "%s\\NotifyIconSettings", root_utf8);
+
+    wchar_t root_w[128], notify_w[160], icon1_w[200], icon2_w[200], icon3_w[200];
+    swprintf(root_w, 128, L"Software\\WinKit_TweakTest_%d", pid);
+    swprintf(notify_w, 160, L"Software\\WinKit_TweakTest_%d\\NotifyIconSettings", pid);
+    swprintf(icon1_w, 200, L"%ls\\10001", notify_w);
+    swprintf(icon2_w, 200, L"%ls\\10002", notify_w);
+    swprintf(icon3_w, 200, L"%ls\\10003", notify_w);
+
+    /* Ensure clean start */
+    RegDeleteTreeW(HKEY_CURRENT_USER, root_w);
+
+    tweak_op ops[2] = {
+        { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKCU, main_utf8, "EnableAutoTray",
+          0, 1, NULL, NULL, true },
+        { TWEAK_OP_REG_SUBKEYS_DWORD, TWEAK_HIVE_HKCU, notify_utf8, "IsPromoted",
+          1, 0, NULL, NULL, true },
+    };
+    tweak_def synth = {
+        "test_tray_icons", "Test Tray Icons", "Synthetic tray icons tweak",
+        TWEAK_CAT_UI, TWEAK_RISK_SAFE, 0, false, true, false, ops, 2
+    };
+
+    char err[200] = { 0 };
+
+    /* 1. Windows 10 case: NotifyIconSettings does not exist -> N/A, never PARTIAL, never created */
+    CHECK(tweak_service_evaluate_def(&synth) == TWEAK_STATE_DEFAULT);
+    CHECK(tweak_service_apply_op(&ops[0], true, err, sizeof err));
+    CHECK(tweak_service_apply_op(&ops[1], true, err, sizeof err));
+    CHECK(tweak_service_evaluate_def(&synth) == TWEAK_STATE_APPLIED);
+    {
+        HKEY probe = NULL;
+        CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, notify_w, 0, KEY_READ | KEY_WOW64_64KEY, &probe) == ERROR_FILE_NOT_FOUND);
+        if (probe) RegCloseKey(probe);
+    }
+    CHECK(tweak_service_apply_op(&ops[0], false, err, sizeof err));
+    CHECK(tweak_service_apply_op(&ops[1], false, err, sizeof err));
+    CHECK(tweak_service_evaluate_def(&synth) == TWEAK_STATE_DEFAULT);
+
+    /* 2. Windows 11 empty NotifyIconSettings key -> still N/A */
+    CHECK(reg_create_hkcu_subkey(notify_w));
+    CHECK(tweak_service_evaluate_def(&synth) == TWEAK_STATE_DEFAULT);
+    CHECK(tweak_service_apply_op(&ops[0], true, err, sizeof err));
+    CHECK(tweak_service_apply_op(&ops[1], true, err, sizeof err));
+    CHECK(tweak_service_evaluate_def(&synth) == TWEAK_STATE_APPLIED);
+    CHECK(tweak_service_apply_op(&ops[0], false, err, sizeof err));
+
+    /* 3. Windows 11 populated NotifyIconSettings subkeys (missing + 0) */
+    CHECK(reg_create_hkcu_subkey(icon1_w));
+    CHECK(reg_set_hkcu_dword(icon2_w, L"IsPromoted", 0));
+    CHECK(tweak_service_evaluate_def(&synth) == TWEAK_STATE_DEFAULT);
+
+    CHECK(tweak_service_apply_op(&ops[0], true, err, sizeof err));
+    CHECK(tweak_service_apply_op(&ops[1], true, err, sizeof err));
+    CHECK(tweak_service_evaluate_def(&synth) == TWEAK_STATE_APPLIED);
+    DWORD v = 0;
+    CHECK(reg_read_hkcu_dword(icon1_w, L"IsPromoted", &v) && v == 1);
+    CHECK(reg_read_hkcu_dword(icon2_w, L"IsPromoted", &v) && v == 1);
+
+    /* 4. Newly registered app icon with IsPromoted=0 -> PARTIAL until re-applied */
+    CHECK(reg_set_hkcu_dword(icon3_w, L"IsPromoted", 0));
+    CHECK(tweak_service_evaluate_def(&synth) == TWEAK_STATE_PARTIAL);
+    CHECK(tweak_service_apply_op(&ops[1], true, err, sizeof err));
+    CHECK(tweak_service_evaluate_def(&synth) == TWEAK_STATE_APPLIED);
+    CHECK(reg_read_hkcu_dword(icon3_w, L"IsPromoted", &v) && v == 1);
+
+    /* 5. Revert sets all subkeys back to 0 */
+    CHECK(tweak_service_apply_op(&ops[0], false, err, sizeof err));
+    CHECK(tweak_service_apply_op(&ops[1], false, err, sizeof err));
+    CHECK(tweak_service_evaluate_def(&synth) == TWEAK_STATE_DEFAULT);
+    CHECK(reg_read_hkcu_dword(icon1_w, L"IsPromoted", &v) && v == 0);
+    CHECK(reg_read_hkcu_dword(icon2_w, L"IsPromoted", &v) && v == 0);
+    CHECK(reg_read_hkcu_dword(icon3_w, L"IsPromoted", &v) && v == 0);
+
+    /* 6. Delete-on-revert behavior (has_revert_value = false) */
+    ops[1].has_revert_value = false;
+    CHECK(tweak_service_apply_op(&ops[1], true, err, sizeof err));
+    CHECK(reg_read_hkcu_dword(icon1_w, L"IsPromoted", &v) && v == 1);
+    CHECK(tweak_service_apply_op(&ops[1], false, err, sizeof err));
+    CHECK(!reg_read_hkcu_dword(icon1_w, L"IsPromoted", &v));
+    CHECK(!reg_read_hkcu_dword(icon2_w, L"IsPromoted", &v));
+    CHECK(!reg_read_hkcu_dword(icon3_w, L"IsPromoted", &v));
+
+    /* Clean up test registry tree */
+    CHECK(RegDeleteTreeW(HKEY_CURRENT_USER, root_w) == ERROR_SUCCESS);
 }
 
 static void test_page_headless_render(void) {
@@ -289,6 +450,13 @@ static void test_page_headless_render(void) {
     tweak_page_draw(&page, ui, NULL, false);
     cui_end_frame(ui);
 
+    snprintf(page.filter, sizeof page.filter, "taskbar tray");
+    page.inspector_is_app = false;
+    page.inspector_index = tweak_catalog_find("show_all_tray_icons");
+    cui_begin_frame(ui, 0.016f);
+    tweak_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
     snprintf(page.filter, sizeof page.filter, "no-matching-entry-xyz");
     page.inspector_is_app = false;
     page.inspector_index = 0;
@@ -303,6 +471,7 @@ static void test_page_headless_render(void) {
 int main(void) {
     test_catalog_integrity();
     test_state_eval_and_profile_roundtrip();
+    test_reg_subkeys_dword_live();
     test_page_headless_render();
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed.\n", failures);

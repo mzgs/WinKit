@@ -41,6 +41,7 @@ typedef enum {
     TWEAK_OP_HIBERNATE_OFF,         /* powercfg /hibernate off vs on */
     TWEAK_OP_FSUTIL_LAST_ACCESS,    /* fsutil behavior set disablelastaccess 1 vs 2 */
     TWEAK_OP_TELEMETRY_TASKS,       /* Disable/Enable 8 Windows telemetry scheduled tasks */
+    TWEAK_OP_REG_SUBKEYS_DWORD,     /* Set DWORD value on all direct subkeys of subkey (if present) */
 } tweak_op_kind;
 
 typedef struct {

@@ -57,6 +57,10 @@ size_t tweak_service_copy_states(tweak_service *svc, tweak_state *out, size_t ca
 size_t tweak_service_drain_output(tweak_service *svc, char *out, size_t cap);
 bool tweak_service_pop_event(tweak_service *svc, tweak_event *out);
 
+/* Direct live evaluation / single-op execution helpers */
+tweak_state tweak_service_evaluate_def(const tweak_def *def);
+bool tweak_service_apply_op(const tweak_op *op, bool apply, char *err_out, size_t err_cap);
+
 /* UTF-8 file helpers for profile export/import */
 bool tweak_write_utf8_file(const char *path, const char *content);
 char *tweak_read_utf8_file(const char *path);
