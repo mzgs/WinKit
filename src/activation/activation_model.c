@@ -40,21 +40,91 @@ const char *activation_license_status_label(activation_license_status st) {
     }
 }
 
+static void normalize_script_input(const char *raw, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!raw) return;
+    trim_copy(raw, strlen(raw), out, cap);
+    size_t len = strlen(out);
+    if (len >= 2 && out[0] == '"' && out[len - 1] == '"') {
+        memmove(out, out + 1, len - 2);
+        out[len - 2] = '\0';
+        trim_copy(out, strlen(out), out, cap);
+    }
+}
+
+static bool is_valid_https_url(const char *s) {
+    if (!s || !winkit_str_starts_with_ci(s, "https://")) return false;
+    const char *p = s + 8; /* after "https://" */
+    if (!*p) return false;
+
+    const char *host_start = p;
+    const char *colon = NULL;
+    while (*p && *p != '/' && *p != '?' && *p != '#') {
+        unsigned char c = (unsigned char)*p;
+        if (c == ':') {
+            if (colon) return false;
+            colon = p;
+        } else if (!colon) {
+            if (!(isalnum(c) || c == '.' || c == '-')) return false;
+        } else {
+            if (!isdigit(c)) return false;
+        }
+        p++;
+    }
+
+    size_t host_len = (size_t)((colon ? colon : p) - host_start);
+    if (host_len == 0) return false;
+    if (host_start[0] == '.' || host_start[0] == '-' ||
+        host_start[host_len - 1] == '.' || host_start[host_len - 1] == '-') {
+        return false;
+    }
+    for (size_t i = 1; i < host_len; ++i) {
+        if (host_start[i] == '.' && host_start[i - 1] == '.') return false;
+    }
+    if (colon) {
+        size_t port_len = (size_t)(p - (colon + 1));
+        if (port_len == 0 || port_len > 5) return false;
+        unsigned long port = strtoul(colon + 1, NULL, 10);
+        if (port == 0 || port > 65535) return false;
+    }
+
+    for (; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20 || c >= 0x7F) return false;
+        if (c == '\'' || c == '"' || c == '\\' || c == '`' ||
+            c == '$' || c == ';' || c == '|' || c == '<' || c == '>' ||
+            c == '(' || c == ')' || c == '{' || c == '}' || c == '^') {
+            return false;
+        }
+    }
+    return true;
+}
+
 activation_script_kind activation_detect_script_kind(const char *path) {
     if (!path || !path[0]) return ACTIVATION_SCRIPT_NONE;
-    /* Trim trailing whitespace when checking extension */
-    size_t len = strlen(path);
-    while (len > 0 && isspace((unsigned char)path[len - 1])) len--;
+
+    char clean[1024];
+    normalize_script_input(path, clean, sizeof clean);
+    if (!clean[0]) return ACTIVATION_SCRIPT_NONE;
+
+    if (winkit_str_starts_with_ci(clean, "https://")) {
+        return is_valid_https_url(clean) ? ACTIVATION_SCRIPT_URL : ACTIVATION_SCRIPT_NONE;
+    }
+    if (strstr(clean, "://") != NULL) {
+        return ACTIVATION_SCRIPT_NONE;
+    }
+
+    size_t len = strlen(clean);
     if (len < 4) return ACTIVATION_SCRIPT_NONE;
 
     char ext[8] = { 0 };
-    if (len >= 4) {
-        size_t start = len - 4;
-        for (size_t i = 0; i < 4; ++i) {
-            ext[i] = (char)tolower((unsigned char)path[start + i]);
-        }
-        ext[4] = '\0';
+    size_t start = len - 4;
+    for (size_t i = 0; i < 4; ++i) {
+        ext[i] = (char)tolower((unsigned char)clean[start + i]);
     }
+    ext[4] = '\0';
+
     if (strcmp(ext, ".ps1") == 0) return ACTIVATION_SCRIPT_PS1;
     if (strcmp(ext, ".cmd") == 0 || strcmp(ext, ".bat") == 0) return ACTIVATION_SCRIPT_CMD;
     if (strcmp(ext, ".vbs") == 0) return ACTIVATION_SCRIPT_VBS;
@@ -66,6 +136,7 @@ const char *activation_script_kind_label(activation_script_kind kind) {
     case ACTIVATION_SCRIPT_PS1: return "PowerShell (.ps1)";
     case ACTIVATION_SCRIPT_CMD: return "Batch / CMD (.cmd/.bat)";
     case ACTIVATION_SCRIPT_VBS: return "VBScript (.vbs)";
+    case ACTIVATION_SCRIPT_URL: return "PowerShell URL (HTTPS)";
     default:                    return "Unsupported";
     }
 }
@@ -246,27 +317,39 @@ bool activation_build_script_command(const char *script_path,
     }
 
     char clean[1024];
-    trim_copy(script_path, strlen(script_path), clean, sizeof clean);
-    /* Strip a single pair of outer double quotes if the user pasted a quoted path */
-    size_t clen = strlen(clean);
-    if (clen >= 2 && clean[0] == '"' && clean[clen - 1] == '"') {
-        memmove(clean, clean + 1, clen - 2);
-        clean[clen - 2] = '\0';
-        trim_copy(clean, strlen(clean), clean, sizeof clean);
-    }
+    normalize_script_input(script_path, clean, sizeof clean);
 
     if (!clean[0]) {
-        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "Select a local script file first.");
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "Enter an HTTPS script URL or select a local script file.");
         return false;
     }
 
-    /* Explicitly allow local filesystem scripts only (reject URLs). */
-    if (winkit_str_starts_with_ci(clean, "http://") ||
-        winkit_str_starts_with_ci(clean, "https://") ||
-        winkit_str_starts_with_ci(clean, "ftp://") ||
-        winkit_str_starts_with_ci(clean, "file://")) {
+    if (winkit_str_starts_with_ci(clean, "https://")) {
+        if (!is_valid_https_url(clean)) {
+            if (err_out && err_cap > 0) {
+                snprintf(err_out, err_cap, "Enter a valid HTTPS script URL without quotes or shell characters.");
+            }
+            return false;
+        }
+        int n = snprintf(cmd_out, cmd_cap,
+                         "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "
+                         "\"$ProgressPreference = 'SilentlyContinue'; "
+                         "[Net.ServicePointManager]::SecurityProtocol = "
+                         "[Net.ServicePointManager]::SecurityProtocol -bor 3072; "
+                         "Invoke-RestMethod -UseBasicParsing -ErrorAction Stop -Uri '%s' | Invoke-Expression\"",
+                         clean);
+        if (n <= 0 || (size_t)n >= cmd_cap) {
+            cmd_out[0] = '\0';
+            if (err_out && err_cap > 0) snprintf(err_out, err_cap, "Script URL is too long.");
+            return false;
+        }
+        return true;
+    }
+
+    /* Reject insecure or non-HTTPS URL schemes (http://, ftp://, file://, etc.). */
+    if (strstr(clean, "://") != NULL) {
         if (err_out && err_cap > 0) {
-            snprintf(err_out, err_cap, "Only local script files (.ps1, .cmd, .bat, .vbs) are supported.");
+            snprintf(err_out, err_cap, "Only HTTPS script URLs (https://...) or local files (.ps1, .cmd, .bat, .vbs) are supported.");
         }
         return false;
     }
@@ -274,7 +357,7 @@ bool activation_build_script_command(const char *script_path,
     activation_script_kind kind = activation_detect_script_kind(clean);
     if (kind == ACTIVATION_SCRIPT_NONE) {
         if (err_out && err_cap > 0) {
-            snprintf(err_out, err_cap, "Unsupported script type. Choose a .ps1, .cmd, .bat, or .vbs file.");
+            snprintf(err_out, err_cap, "Unsupported script target. Enter an https:// URL or a .ps1, .cmd, .bat, or .vbs file.");
         }
         return false;
     }

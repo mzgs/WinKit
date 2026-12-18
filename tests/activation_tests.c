@@ -87,6 +87,11 @@ static void test_script_and_slmgr_commands(void) {
     CHECK(activation_detect_script_kind("C:\\scripts\\deploy.CMD") == ACTIVATION_SCRIPT_CMD);
     CHECK(activation_detect_script_kind("C:\\scripts\\deploy.bat") == ACTIVATION_SCRIPT_CMD);
     CHECK(activation_detect_script_kind("C:\\Windows\\System32\\slmgr.vbs") == ACTIVATION_SCRIPT_VBS);
+    CHECK(activation_detect_script_kind("https://example.com") == ACTIVATION_SCRIPT_URL);
+    CHECK(activation_detect_script_kind("https://example.com/script.ps1") == ACTIVATION_SCRIPT_URL);
+    CHECK(activation_detect_script_kind("HTTPS://example.com:8443/run?a=1&b=2") == ACTIVATION_SCRIPT_URL);
+    CHECK(activation_detect_script_kind("http://example.com/script.ps1") == ACTIVATION_SCRIPT_NONE);
+    CHECK(activation_detect_script_kind("https://") == ACTIVATION_SCRIPT_NONE);
     CHECK(activation_detect_script_kind("C:\\scripts\\readme.txt") == ACTIVATION_SCRIPT_NONE);
 
     CHECK(activation_build_script_command("C:\\scripts\\check.ps1", cmd, sizeof cmd, err, sizeof err));
@@ -99,9 +104,29 @@ static void test_script_and_slmgr_commands(void) {
     CHECK(activation_build_script_command("C:\\scripts\\info.vbs", cmd, sizeof cmd, err, sizeof err));
     CHECK(strstr(cmd, "cscript.exe //nologo \"C:\\scripts\\info.vbs\"") != NULL);
 
-    /* Reject URLs, unsupported types, and shell injection characters */
-    CHECK(!activation_build_script_command("https://example.com/script.ps1", cmd, sizeof cmd, err, sizeof err));
+    CHECK(activation_build_script_command("https://example.com", cmd, sizeof cmd, err, sizeof err));
+    CHECK(strstr(cmd, "powershell.exe") != NULL);
+    CHECK(strstr(cmd, "Invoke-RestMethod") != NULL);
+    CHECK(strstr(cmd, "-Uri 'https://example.com'") != NULL);
+    CHECK(strstr(cmd, "Invoke-Expression") != NULL);
+
+    CHECK(activation_build_script_command("  \"https://example.com/script.ps1?v=1&ok=2\"  ",
+                                          cmd, sizeof cmd, err, sizeof err));
+    CHECK(strstr(cmd, "-Uri 'https://example.com/script.ps1?v=1&ok=2'") != NULL);
+
+    /* Reject insecure schemes, malformed URLs, unsupported types, and shell/PS injection chars */
     CHECK(!activation_build_script_command("http://example.com/script.cmd", cmd, sizeof cmd, err, sizeof err));
+    CHECK(!activation_build_script_command("ftp://example.com/script.ps1", cmd, sizeof cmd, err, sizeof err));
+    CHECK(!activation_build_script_command("file://C:/scripts/check.ps1", cmd, sizeof cmd, err, sizeof err));
+    CHECK(!activation_build_script_command("https://", cmd, sizeof cmd, err, sizeof err));
+    CHECK(!activation_build_script_command("https://.example.com", cmd, sizeof cmd, err, sizeof err));
+    CHECK(!activation_build_script_command("https://example..com", cmd, sizeof cmd, err, sizeof err));
+    CHECK(!activation_build_script_command("https://example.com:99999/run", cmd, sizeof cmd, err, sizeof err));
+    CHECK(!activation_build_script_command("https://example.com/bad'quote", cmd, sizeof cmd, err, sizeof err));
+    CHECK(!activation_build_script_command("https://example.com/bad;calc", cmd, sizeof cmd, err, sizeof err));
+    CHECK(!activation_build_script_command("https://example.com/bad$(calc)", cmd, sizeof cmd, err, sizeof err));
+    CHECK(!activation_build_script_command("https://example.com/bad space", cmd, sizeof cmd, err, sizeof err));
+    CHECK(!activation_build_script_command("https://example.com/bad\nline", cmd, sizeof cmd, err, sizeof err));
     CHECK(!activation_build_script_command("C:\\scripts\\notes.txt", cmd, sizeof cmd, err, sizeof err));
     CHECK(!activation_build_script_command("C:\\scripts\\bad&calc.cmd", cmd, sizeof cmd, err, sizeof err));
     CHECK(!activation_build_script_command("C:\\scripts\\bad\nline.ps1", cmd, sizeof cmd, err, sizeof err));
@@ -227,6 +252,32 @@ static void test_service_script_execution_and_cancel(void) {
     CHECK(got_event);
     CHECK(ev.kind == ACTIVATION_EVENT_CANCELLED);
 
+    /* Run HTTPS script URL against closed local port: must launch PowerShell without disk check */
+    CHECK(activation_service_run_script(svc, "https://127.0.0.1:1/test.ps1", err, sizeof err));
+    char url_captured[4096] = { 0 };
+    size_t url_cap_len = 0;
+    got_event = false;
+    for (int i = 0; i < 300; ++i) {
+        char chunk[512];
+        size_t n = activation_service_drain_output(svc, chunk, sizeof chunk - 1);
+        if (n > 0) {
+            chunk[n] = '\0';
+            if (url_cap_len + n < sizeof url_captured) {
+                memcpy(url_captured + url_cap_len, chunk, n + 1);
+                url_cap_len += n;
+            }
+        }
+        if (activation_service_pop_event(svc, &ev)) {
+            got_event = true;
+            break;
+        }
+        Sleep(30);
+    }
+    CHECK(got_event);
+    CHECK(ev.kind == ACTIVATION_EVENT_FAILED);
+    CHECK(strcmp(ev.label, "https://127.0.0.1:1/test.ps1") == 0);
+    CHECK(strstr(url_captured, "Invoke-RestMethod") != NULL);
+
     activation_service_destroy(svc);
     remove(echo_script);
     remove(wait_script);
@@ -235,6 +286,9 @@ static void test_service_script_execution_and_cancel(void) {
 static void test_activation_page_headless_render(void) {
     activation_page_state page;
     activation_page_init(&page, true);
+    CHECK(strcmp(page.script_path, ACTIVATION_DEFAULT_SCRIPT_INPUT) == 0);
+    CHECK(strcmp(page.script_path, "https://example.com") == 0);
+    CHECK(activation_detect_script_kind(page.script_path) == ACTIVATION_SCRIPT_URL);
 
     page.status.is_admin = true;
     page.status.status_loaded = true;
@@ -248,7 +302,6 @@ static void test_activation_page_headless_render(void) {
     snprintf(page.status.license.partial_key, sizeof page.status.license.partial_key, "3V66T");
     snprintf(page.status.license.expiration_text, sizeof page.status.license.expiration_text,
              "The machine is permanently activated.");
-    snprintf(page.script_path, sizeof page.script_path, "C:\\Scripts\\activate.ps1");
     page.key_panel_open = true;
 
     cui_ctx *ui = cui_create(NULL);
@@ -267,6 +320,12 @@ static void test_activation_page_headless_render(void) {
             cui_end_frame(ui);
         }
     }
+
+    snprintf(page.script_path, sizeof page.script_path, "C:\\Scripts\\activate.ps1");
+    cui_set_viewport(ui, 1080.0f, 720.0f, 1.0f);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    activation_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
 
     cui_destroy(ui);
     activation_page_shutdown(&page);

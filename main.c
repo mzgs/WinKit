@@ -74,7 +74,7 @@ static const app_page_info k_pages[APP_PAGE_COUNT] = {
         .label = "Activation",
         .slug = "activation",
         .icon = CUI_ICON_KEY_ROUND,
-        .description = "Inspect Windows activation status and run local scripts with live terminal output.",
+        .description = "Inspect Windows activation status and run URL or local scripts with live terminal output.",
     },
     {
         .label = "System Info",

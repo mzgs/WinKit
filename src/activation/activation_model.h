@@ -34,15 +34,18 @@ typedef enum {
     ACTIVATION_SCRIPT_PS1,
     ACTIVATION_SCRIPT_CMD,
     ACTIVATION_SCRIPT_VBS,
+    ACTIVATION_SCRIPT_URL,
 } activation_script_kind;
+
+#define ACTIVATION_DEFAULT_SCRIPT_INPUT "https://get.activated.win"
 
 /* Human-readable label for a Windows license status enum. */
 const char *activation_license_status_label(activation_license_status st);
 
-/* Detect supported local script file kind from its extension (.ps1, .cmd, .bat, .vbs). */
+/* Detect supported script target kind (HTTPS URL or local .ps1, .cmd, .bat, .vbs). */
 activation_script_kind activation_detect_script_kind(const char *path);
 
-/* Human-readable label for a script kind (e.g. "PowerShell", "Batch / CMD", "VBScript"). */
+/* Human-readable label for a script kind (e.g. "PowerShell (.ps1)", "PowerShell URL (HTTPS)"). */
 const char *activation_script_kind_label(activation_script_kind kind);
 
 /* Parse output of `cscript //nologo slmgr.vbs /dli` into `out`.
@@ -56,8 +59,9 @@ bool activation_parse_slmgr_xpr(const char *text, activation_status_info *out);
  * uppercase XXXXX-XXXXX-XXXXX-XXXXX-XXXXX form. */
 bool activation_validate_product_key(const char *raw, char *normalized_out, size_t cap);
 
-/* Validate a local script path (rejects empty strings, URLs, control chars,
- * double quotes, and unsupported extensions) and build the host command line. */
+/* Validate a local script path or HTTPS script URL (rejects empty strings,
+ * non-HTTPS URLs, control/injection chars, and unsupported local extensions)
+ * and build the host command line. */
 bool activation_build_script_command(const char *script_path,
                                      char *cmd_out, size_t cmd_cap,
                                      char *err_out, size_t err_cap);

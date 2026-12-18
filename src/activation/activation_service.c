@@ -693,6 +693,13 @@ static bool extract_clean_script_path(const char *raw, char *clean_out, size_t c
     if (len >= 2 && a[0] == '"' && a[len - 1] == '"') {
         a++;
         len -= 2;
+        while (len > 0 && (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n')) {
+            a++;
+            len--;
+        }
+        while (len > 0 && (a[len - 1] == ' ' || a[len - 1] == '\t' || a[len - 1] == '\r' || a[len - 1] == '\n')) {
+            len--;
+        }
     }
     if (len == 0 || len >= cap) return false;
     memcpy(clean_out, a, len);
@@ -743,17 +750,22 @@ bool activation_service_run_script(activation_service *s, const char *script_pat
         return false;
     }
 
-    /* Verify that the local script file exists on disk and is not a directory. */
-    wchar_t *wpath = utf8_to_wide_alloc(clean_path);
-    if (!wpath) {
-        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "Invalid UTF-8 script path.");
-        return false;
-    }
-    DWORD attrs = GetFileAttributesW(wpath);
-    free(wpath);
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "Script file not found on disk.");
-        return false;
+    activation_script_kind kind = activation_detect_script_kind(clean_path);
+    bool is_url = (kind == ACTIVATION_SCRIPT_URL);
+
+    if (!is_url) {
+        /* Verify that the local script file exists on disk and is not a directory. */
+        wchar_t *wpath = utf8_to_wide_alloc(clean_path);
+        if (!wpath) {
+            if (err_out && err_cap > 0) snprintf(err_out, err_cap, "Invalid UTF-8 script path.");
+            return false;
+        }
+        DWORD attrs = GetFileAttributesW(wpath);
+        free(wpath);
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (err_out && err_cap > 0) snprintf(err_out, err_cap, "Script file not found on disk.");
+            return false;
+        }
     }
 
     lock_svc(s);
@@ -767,9 +779,12 @@ bool activation_service_run_script(activation_service *s, const char *script_pat
 
     memset(&s->req, 0, sizeof s->req);
     s->req.pending = true;
-    snprintf(s->req.label, sizeof s->req.label, "%s", path_basename(clean_path));
+    snprintf(s->req.label, sizeof s->req.label, "%s",
+             is_url ? clean_path : path_basename(clean_path));
     snprintf(s->req.cmd, sizeof s->req.cmd, "%s", cmd);
-    extract_parent_dir(clean_path, s->req.work_dir, sizeof s->req.work_dir);
+    if (!is_url) {
+        extract_parent_dir(clean_path, s->req.work_dir, sizeof s->req.work_dir);
+    }
     s->req.refresh_after = true;
 
     s->script_running = true;

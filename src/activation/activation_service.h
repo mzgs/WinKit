@@ -48,7 +48,8 @@ bool activation_service_is_busy(activation_service *svc);
 /* Trigger an async refresh of Windows activation status via slmgr.vbs /dli and /xpr. */
 void activation_service_request_status_scan(activation_service *svc);
 
-/* Run a local script file (.ps1, .cmd, .bat, .vbs) asynchronously and stream its output. */
+/* Run an HTTPS script URL or local script file (.ps1, .cmd, .bat, .vbs)
+ * asynchronously and stream its output. */
 bool activation_service_run_script(activation_service *svc, const char *script_path,
                                    char *err_out, size_t err_cap);
 

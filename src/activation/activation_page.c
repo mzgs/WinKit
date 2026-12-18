@@ -27,7 +27,7 @@ static cui_tone license_status_tone(activation_license_status st) {
 static void write_terminal_banner(activation_page_state *page) {
     if (!page || !page->term_text || !page->term_lines) return;
     cui_terminal_printf(&page->term,
-                        "\x1b[2mReady. Select a local script (.ps1, .cmd, .bat, .vbs) or run a licensing command.\x1b[0m\n");
+                        "\x1b[2mReady. Enter an HTTPS script URL, select a local script (.ps1, .cmd, .bat, .vbs), or run a licensing command.\x1b[0m\n");
 }
 
 static void trigger_run_script(activation_page_state *page, cui_ctx *ui, app_chrome *chrome) {
@@ -46,7 +46,7 @@ static void trigger_run_script(activation_page_state *page, cui_ctx *ui, app_chr
             snprintf(page->script_path, sizeof page->script_path, "%s", chosen);
         } else {
             snprintf(page->script_error, sizeof page->script_error,
-                     "Select a local .ps1, .cmd, .bat, or .vbs script file to run.");
+                     "Enter an HTTPS script URL or select a local .ps1, .cmd, .bat, or .vbs script file to run.");
             return;
         }
     }
@@ -126,6 +126,7 @@ void activation_page_init(activation_page_state *page, bool screenshot_mode) {
     if (!page) return;
     memset(page, 0, sizeof *page);
     page->screenshot_mode = screenshot_mode;
+    snprintf(page->script_path, sizeof page->script_path, "%s", ACTIVATION_DEFAULT_SCRIPT_INPUT);
 
     page->term_text = malloc(ACTIVATION_TERM_TEXT_CAP);
     page->term_lines = malloc(ACTIVATION_TERM_LINE_CAP * sizeof *page->term_lines);
@@ -340,8 +341,8 @@ static void draw_script_runner_card(activation_page_state *page, cui_ctx *ui,
             cui_box(ui, .width = CUI_FILL, .min_width = narrow ? 180.0f : 260.0f) {
                 int flags = cui_input(ui, "activation-script-path",
                                       page->script_path, sizeof page->script_path,
-                                      .placeholder = "Path to local script (.ps1, .cmd, .bat, .vbs)…",
-                                      .icon = CUI_ICON_FILE_TEXT,
+                                      .placeholder = "HTTPS script URL or local script (.ps1, .cmd, .bat, .vbs)…",
+                                      .icon = (kind == ACTIVATION_SCRIPT_URL) ? CUI_ICON_GLOBE : CUI_ICON_FILE_TEXT,
                                       .clearable = true,
                                       .disabled = running,
                                       .error = page->script_error[0] ? page->script_error : NULL,
@@ -385,7 +386,7 @@ static void draw_script_runner_card(activation_page_state *page, cui_ctx *ui,
                 } else {
                     if (cui_button(ui, "Run Script", .icon = CUI_ICON_PLAY,
                                    .variant = CUI_BUTTON_PRIMARY,
-                                   .tooltip = "Run the selected local script and stream output below")) {
+                                   .tooltip = "Run the entered HTTPS script URL or local script and stream output below")) {
                         trigger_run_script(page, ui, chrome);
                     }
                 }
@@ -486,7 +487,7 @@ void activation_page_draw(activation_page_state *page, cui_ctx *ui, app_chrome *
         /* Top toolbar */
         cui_row(ui, .width = CUI_FILL, .pad_x = pad_x, .pad_y = 8,
                 .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = narrow) {
-            cui_text(ui, "Inspect Windows activation status and run local scripts.",
+            cui_text(ui, "Inspect Windows activation status and run scripts.",
                      .size = 12, .color = CUI_COLOR_TEXT_SECONDARY,
                      .nowrap = !narrow, .width = CUI_FILL);
             cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER) {
