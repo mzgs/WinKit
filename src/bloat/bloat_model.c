@@ -48,86 +48,6 @@ bool bloat_app_list_copy(bloat_app_list *dst, const bloat_app_list *src) {
     return true;
 }
 
-void bloat_feature_list_init(bloat_feature_list *list) {
-    if (!list) return;
-    list->items = NULL;
-    list->count = 0;
-    list->cap = 0;
-}
-
-void bloat_feature_list_free(bloat_feature_list *list) {
-    if (!list) return;
-    free(list->items);
-    list->items = NULL;
-    list->count = 0;
-    list->cap = 0;
-}
-
-bool bloat_feature_list_push(bloat_feature_list *list, const bloat_feature *item) {
-    if (!list || !item) return false;
-    if (list->count >= list->cap) {
-        size_t next = list->cap ? list->cap * 2 : 32;
-        bloat_feature *grown = realloc(list->items, next * sizeof(bloat_feature));
-        if (!grown) return false;
-        list->items = grown;
-        list->cap = next;
-    }
-    list->items[list->count++] = *item;
-    return true;
-}
-
-bool bloat_feature_list_copy(bloat_feature_list *dst, const bloat_feature_list *src) {
-    if (!dst || !src) return false;
-    bloat_feature_list_free(dst);
-    if (src->count == 0) return true;
-    dst->items = malloc(src->count * sizeof(bloat_feature));
-    if (!dst->items) return false;
-    memcpy(dst->items, src->items, src->count * sizeof(bloat_feature));
-    dst->count = src->count;
-    dst->cap = src->count;
-    return true;
-}
-
-void bloat_startup_list_init(bloat_startup_list *list) {
-    if (!list) return;
-    list->items = NULL;
-    list->count = 0;
-    list->cap = 0;
-}
-
-void bloat_startup_list_free(bloat_startup_list *list) {
-    if (!list) return;
-    free(list->items);
-    list->items = NULL;
-    list->count = 0;
-    list->cap = 0;
-}
-
-bool bloat_startup_list_push(bloat_startup_list *list, const bloat_startup *item) {
-    if (!list || !item) return false;
-    if (list->count >= list->cap) {
-        size_t next = list->cap ? list->cap * 2 : 32;
-        bloat_startup *grown = realloc(list->items, next * sizeof(bloat_startup));
-        if (!grown) return false;
-        list->items = grown;
-        list->cap = next;
-    }
-    list->items[list->count++] = *item;
-    return true;
-}
-
-bool bloat_startup_list_copy(bloat_startup_list *dst, const bloat_startup_list *src) {
-    if (!dst || !src) return false;
-    bloat_startup_list_free(dst);
-    if (src->count == 0) return true;
-    dst->items = malloc(src->count * sizeof(bloat_startup));
-    if (!dst->items) return false;
-    memcpy(dst->items, src->items, src->count * sizeof(bloat_startup));
-    dst->count = src->count;
-    dst->cap = src->count;
-    return true;
-}
-
 /* ---------------- String & safety helpers ---------------- */
 
 const char *bloat_tier_label(bloat_tier tier) {
@@ -268,7 +188,7 @@ static const bloat_catalog_entry k_app_catalog[] = {
       BLOAT_TIER_RECOMMENDED, BLOAT_METHOD_APPX, BLOAT_PRESET_DEFAULT },
     { "Microsoft.MicrosoftStickyNotes", "Sticky Notes", "Productivity",
       "Desktop sticky notes synced with Microsoft account.", "Microsoft Store: Sticky Notes",
-      BLOAT_TIER_RECOMMENDED, BLOAT_METHOD_APPX, BLOAT_PRESET_DEFAULT },
+      BLOAT_TIER_OPTIONAL, BLOAT_METHOD_APPX, 0 },
     { "Microsoft.MixedReality.Portal", "Mixed Reality Portal", "Entertainment",
       "Portal for Windows Mixed Reality headsets (deprecated).", "Deprecated",
       BLOAT_TIER_RECOMMENDED, BLOAT_METHOD_APPX, BLOAT_PRESET_DEFAULT },
@@ -289,7 +209,7 @@ static const bloat_catalog_entry k_app_catalog[] = {
       BLOAT_TIER_RECOMMENDED, BLOAT_METHOD_APPX, BLOAT_PRESET_DEFAULT },
     { "Microsoft.PowerAutomateDesktop", "Power Automate", "Productivity",
       "Preinstalled RPA desktop workflow automation tool.", "Microsoft Store: Power Automate",
-      BLOAT_TIER_RECOMMENDED, BLOAT_METHOD_APPX, BLOAT_PRESET_DEFAULT },
+      BLOAT_TIER_OPTIONAL, BLOAT_METHOD_APPX, 0 },
     { "Microsoft.SkypeApp", "Skype", "Communication",
       "Legacy UWP Skype messaging app (discontinued).", "Discontinued",
       BLOAT_TIER_RECOMMENDED, BLOAT_METHOD_APPX, BLOAT_PRESET_DEFAULT },
@@ -607,18 +527,9 @@ static const bloat_catalog_entry k_app_catalog[] = {
       BLOAT_TIER_OPTIONAL, BLOAT_METHOD_APPX, BLOAT_PRESET_OEM },
 
     /* --- Caution / Unsafe (Win11Debloat recommendation = unsafe) --- */
-    { "Microsoft.GetHelp", "Get Help", "System",
-      "Caution: Required for several Windows 11 Troubleshooters and Settings diagnostics.", "Microsoft Store: Get Help",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
-    { "Microsoft.WindowsStore", "Microsoft Store", "System",
-      "Caution: Removing Store makes installing/updating Store apps and recovery difficult.", "wsreset -i (PowerShell)",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
-    { "Microsoft.StorePurchaseApp", "Store Experience Host", "System",
-      "Required for Microsoft Store purchases and app updates.", "Reinstall via Store",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
-    { "Microsoft.DesktopAppInstaller", "App Installer (WinGet)", "System",
-      "Caution: Provides winget.exe — required by WinKit Apps & WinGet removal!", "GitHub: microsoft/winget-cli",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
+    { "Microsoft.GetHelp", "Get Help", "Utilities",
+      "Built-in Windows support & troubleshooter app (may be used by some Windows 11 Troubleshooters).", "Microsoft Store: Get Help",
+      BLOAT_TIER_OPTIONAL, BLOAT_METHOD_APPX, 0 },
     { "Microsoft.WindowsTerminal*", "Windows Terminal", "System",
       "Protected: Default Windows terminal for PowerShell, CMD, and WSL (locked from removal).", "winget install Microsoft.WindowsTerminal",
       BLOAT_TIER_PROTECTED, BLOAT_METHOD_APPX, 0 },
@@ -634,30 +545,6 @@ static const bloat_catalog_entry k_app_catalog[] = {
     { "Microsoft.SecHealthUI", "Windows Security", "System",
       "Caution: Windows Defender Security Center interface.", "System component",
       BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
-    { "Microsoft.Edge", "Microsoft Edge", "System",
-      "Caution: Default Windows browser; removing also removes the browser from Windows Sandbox.", "microsoft.com/edge",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_WINGET, 0 },
-    { "Microsoft.MicrosoftEdge*", "Microsoft Edge", "System",
-      "Caution: Built-in browser and WebView dependencies.", "microsoft.com/edge",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
-    { "Microsoft.HEIFImageExtension", "HEIF Image Extensions", "Media & Utilities",
-      "Allows viewing iPhone/HEIC photos in Windows.", "Microsoft Store",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
-    { "Microsoft.VP9VideoExtensions", "VP9 Video Extensions", "Media & Utilities",
-      "Hardware/software VP9 video decoding.", "Microsoft Store",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
-    { "Microsoft.WebMediaExtensions", "Web Media Extensions", "Media & Utilities",
-      "OGG/Vorbis/Theora media codec support.", "Microsoft Store",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
-    { "Microsoft.WebpImageExtension", "WebP Image Extensions", "Media & Utilities",
-      "Allows viewing WebP images in Explorer and Photos.", "Microsoft Store",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
-    { "Microsoft.AV1VideoExtension", "AV1 Video Extension", "Media & Utilities",
-      "AV1 video codec support.", "Microsoft Store",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
-    { "Microsoft.RawImageExtension", "Raw Image Extension", "Media & Utilities",
-      "Camera RAW thumbnail and photo viewing.", "Microsoft Store",
-      BLOAT_TIER_CAUTION, BLOAT_METHOD_APPX, 0 },
 };
 
 static const char *const k_protected_prefixes[] = {
@@ -665,6 +552,21 @@ static const char *const k_protected_prefixes[] = {
     "Microsoft.NET.",
     "Microsoft.UI.Xaml",
     "Microsoft.WindowsAppRuntime",
+    "MicrosoftCorporationII.WinAppRuntime",
+    "Microsoft.DesktopAppInstaller",
+    "Microsoft.Winget.Source",
+    "Microsoft.WindowsStore",
+    "Microsoft.StorePurchaseApp",
+    "Microsoft.Edge",
+    "Microsoft.MicrosoftEdge",
+    "Microsoft.HEIFImageExtension",
+    "Microsoft.HEVCVideoExtension",
+    "Microsoft.VP9VideoExtensions",
+    "Microsoft.WebMediaExtensions",
+    "Microsoft.WebpImageExtension",
+    "Microsoft.AV1VideoExtension",
+    "Microsoft.RawImageExtension",
+    "Microsoft.MPEG2VideoExtension",
     "Microsoft.Services.Store.Engagement",
     "Microsoft.Win32WebViewHost",
     "Microsoft.WindowsTerminal",
@@ -689,6 +591,29 @@ static const char *const k_protected_prefixes[] = {
     "Windows.PrintDialog",
     "windows.immersivecontrolpanel",
 };
+
+/* Apps kept in the Remove Apps list for manual removal, but excluded from "Check Recommended". */
+static const char *const k_keep_by_default[] = {
+    "Microsoft.WindowsCalculator",
+    "Microsoft.WindowsCamera",
+    "Microsoft.WindowsNotepad",
+    "Microsoft.Paint",
+    "Microsoft.Windows.Photos",
+    "Microsoft.MicrosoftStickyNotes",
+    "Microsoft.PowerAutomateDesktop",
+    "Microsoft.ZuneMusic",
+    "Microsoft.YourPhone",
+    "MicrosoftWindows.CrossDevice",
+    "Microsoft.RemoteDesktop",
+    "MicrosoftCorporationII.Windows365",
+};
+
+static bool is_kept_by_default(const char *pkg_name) {
+    for (size_t i = 0; i < sizeof k_keep_by_default / sizeof k_keep_by_default[0]; ++i) {
+        if (bloat_str_eq_ci(k_keep_by_default[i], pkg_name)) return true;
+    }
+    return false;
+}
 
 static bool matches_pattern(const char *pattern, const char *name) {
     size_t plen = strlen(pattern);
@@ -719,6 +644,7 @@ void bloat_classify_package(const char *pkg_name, bool is_framework, bool non_re
     out->non_removable = non_removable;
     out->method = BLOAT_METHOD_APPX;
     out->presets = 0;
+    out->in_catalog = false;
 
     bool protected_prefix = false;
     for (size_t i = 0; i < sizeof k_protected_prefixes / sizeof k_protected_prefixes[0]; ++i) {
@@ -735,9 +661,17 @@ void bloat_classify_package(const char *pkg_name, bool is_framework, bool non_re
             snprintf(out->description, sizeof out->description, "%s", k_app_catalog[i].description);
             snprintf(out->reinstall_hint, sizeof out->reinstall_hint, "%s", k_app_catalog[i].reinstall);
             out->method = k_app_catalog[i].method;
-            out->presets = (is_framework || non_removable || protected_prefix) ? 0 : k_app_catalog[i].presets;
+            out->in_catalog = true;
             out->tier = (is_framework || non_removable || protected_prefix)
                 ? BLOAT_TIER_PROTECTED : k_app_catalog[i].tier;
+            if (out->tier == BLOAT_TIER_PROTECTED || out->tier == BLOAT_TIER_CAUTION) {
+                out->presets = 0;
+            } else {
+                out->presets = k_app_catalog[i].presets;
+                if (!is_kept_by_default(pkg_name)) {
+                    out->presets |= BLOAT_PRESET_RECOMMENDED;
+                }
+            }
             return;
         }
     }
@@ -900,7 +834,6 @@ size_t bloat_merge_winget_list(const char *winget_output, bloat_app_list *apps) 
     } k_winget_targets[] = {
         { "Microsoft.OneDrive", "Microsoft Corporation" },
         { "XP9CXNGPPJ97XX",     "Microsoft Corporation" }, /* Microsoft Copilot Store/WinGet */
-        { "Microsoft.Edge",     "Microsoft Corporation" },
     };
 
     size_t added = 0;
@@ -930,112 +863,4 @@ size_t bloat_merge_winget_list(const char *winget_output, bloat_app_list *apps) 
         if (bloat_app_list_push(apps, &app)) added++;
     }
     return added;
-}
-
-/* ---------------- Optional Capabilities / Features Parser ---------------- */
-
-typedef struct {
-    const char *prefix;
-    const char *display;
-    const char *desc;
-    bloat_tier tier;
-} bloat_cap_entry;
-
-static const bloat_cap_entry k_cap_catalog[] = {
-    { "App.StepsRecorder", "Steps Recorder", "Legacy troubleshooting screen capture tool (deprecated).", BLOAT_TIER_RECOMMENDED },
-    { "App.Support.QuickAssist", "Quick Assist (Capability)", "Remote help utility capability.", BLOAT_TIER_RECOMMENDED },
-    { "Browser.InternetExplorer", "Internet Explorer Mode", "Legacy IE11 compatibility runtime.", BLOAT_TIER_RECOMMENDED },
-    { "MathRecognizer", "Math Input Panel", "Handwriting math equation recognizer.", BLOAT_TIER_RECOMMENDED },
-    { "Media.WindowsMediaPlayer", "Windows Media Player (Legacy)", "Legacy Win32 Windows Media Player 12.", BLOAT_TIER_RECOMMENDED },
-    { "Microsoft.Windows.WordPad", "WordPad", "Deprecated basic RTF editor.", BLOAT_TIER_RECOMMENDED },
-    { "Print.Fax.Scan", "Windows Fax and Scan", "Legacy telephone fax & scanner utility.", BLOAT_TIER_RECOMMENDED },
-    { "Hello.Face", "Windows Hello Face", "Infrared facial recognition login support.", BLOAT_TIER_OPTIONAL },
-    { "OneCoreUAP.OneSync", "OneSync (Mail/Contacts Sync)", "Sync engine for built-in Mail, Contacts, and Calendar.", BLOAT_TIER_OPTIONAL },
-    { "OpenSSH.Client", "OpenSSH Client", "Command-line ssh / scp / sftp client.", BLOAT_TIER_CAUTION },
-    { "Microsoft.Windows.PowerShell.ISE", "PowerShell ISE", "Legacy PowerShell script editor.", BLOAT_TIER_OPTIONAL },
-};
-
-static void parse_one_capability(yyjson_val *obj, bloat_feature_list *out) {
-    if (!yyjson_is_obj(obj)) return;
-    bloat_feature f;
-    memset(&f, 0, sizeof f);
-    copy_json_str(obj, "Name", f.name, sizeof f.name);
-    copy_json_str(obj, "State", f.state, sizeof f.state);
-    if (!f.name[0]) return;
-    if (f.state[0] && !bloat_str_eq_ci(f.state, "Installed") && !bloat_str_eq_ci(f.state, "2")) {
-        return;
-    }
-    f.is_capability = true;
-    snprintf(f.state, sizeof f.state, "Installed");
-
-    bool matched = false;
-    for (size_t i = 0; i < sizeof k_cap_catalog / sizeof k_cap_catalog[0]; ++i) {
-        if (str_starts_with_ci(f.name, k_cap_catalog[i].prefix)) {
-            snprintf(f.display_name, sizeof f.display_name, "%s", k_cap_catalog[i].display);
-            snprintf(f.description, sizeof f.description, "%s", k_cap_catalog[i].desc);
-            f.tier = k_cap_catalog[i].tier;
-            matched = true;
-            break;
-        }
-    }
-    if (!matched) {
-        if (str_starts_with_ci(f.name, "Language.") ||
-            str_starts_with_ci(f.name, "Microsoft.Windows.Notepad") ||
-            str_starts_with_ci(f.name, "Microsoft.Windows.MSPaint")) {
-            return;
-        }
-        if (!str_starts_with_ci(f.name, "App.") &&
-            !str_starts_with_ci(f.name, "Print.") &&
-            !str_starts_with_ci(f.name, "Media.") &&
-            !str_starts_with_ci(f.name, "Browser.") &&
-            !str_starts_with_ci(f.name, "XPS.")) {
-            return;
-        }
-        snprintf(f.display_name, sizeof f.display_name, "%s", f.name);
-        char *tilde = strchr(f.display_name, '~');
-        if (tilde) *tilde = '\0';
-        snprintf(f.description, sizeof f.description, "Optional Windows capability (%s).", f.display_name);
-        f.tier = BLOAT_TIER_OPTIONAL;
-    }
-
-    bloat_feature_list_push(out, &f);
-}
-
-bool bloat_parse_capabilities_json(const char *json, bloat_feature_list *out) {
-    if (!out) return false;
-    bloat_feature_list_free(out);
-    if (!json) return true;
-
-    const unsigned char *u = (const unsigned char *)json;
-    if (u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) json += 3;
-    while (*json && isspace((unsigned char)*json)) ++json;
-    if (!*json) return true;
-
-    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
-    if (!doc) return false;
-    yyjson_val *root = yyjson_doc_get_root(doc);
-    if (yyjson_is_arr(root)) {
-        size_t idx = 0, max = 0;
-        yyjson_val *val = NULL;
-        yyjson_arr_foreach(root, idx, max, val) {
-            parse_one_capability(val, out);
-        }
-    } else if (yyjson_is_obj(root)) {
-        parse_one_capability(root, out);
-    }
-    yyjson_doc_free(doc);
-    return true;
-}
-
-/* ---------------- StartupApproved 12-byte format ---------------- */
-
-bool bloat_startup_approved_is_enabled(const uint8_t *data, size_t len) {
-    if (!data || len < 4) return true;
-    return (data[0] & 1u) == 0;
-}
-
-void bloat_startup_approved_make(bool enabled, uint8_t out[12]) {
-    if (!out) return;
-    memset(out, 0, 12);
-    out[0] = enabled ? 0x02u : 0x03u;
 }

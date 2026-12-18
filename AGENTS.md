@@ -11,10 +11,10 @@ or dependencies.
 - `resources/`: Windows app icon (`app.png`, `app.ico`, `generate_icon.ps1`), resource template (`app.rc.in`), and generated config header template (`app_config.h.in`).
 - `src/fresh/`: guided post-install setup profiles, essential runtimes catalog, async pipeline orchestrator, JSON plan export/import, and Fresh Install page (`fresh_model.*`, `fresh_service.*`, `fresh_page.*`).
 - `src/apps/`: local app icon cache, WinGet parser & async queue (`app_icons.*`, `winget_parser.*`, `winget_service.*`, `apps_page.*`).
-- `src/tweak/`: Windows Registry/power tweak catalog, live state scanner, automatic backup snapshot, JSON profile export/import, and Tweak page (`tweak_model.*`, `tweak_service.*`, `tweak_page.*`).
+- `src/tweak/`: Windows Registry/power tweak catalog, live state scanner, automatic backup snapshot, JSON profile export/import, and Tweak page with integrated Remove Apps card (`tweak_model.*`, `tweak_service.*`, `tweak_page.*`).
 - `src/cleaner/`: Windows cleanup targets & path guards, Disk Space Analyzer folder-size drilldown, safe async scan/dry-run/clean service, and Cleaner page (`cleaner_model.*`, `cleaner_analyzer.*`, `cleaner_service.*`, `cleaner_page.*`).
 - `src/drivers/`: PnP device & Driver Store inventory, WUA updates, backup/restore service, and Drivers page (`drivers_model.*`, `drivers_service.*`, `drivers_page.*`).
-- `src/bloat/`: Appx/Provisioned/Capabilities/Startup model, curated safety-tier catalog, async removal service, and Remove Bloat page (`bloat_model.*`, `bloat_service.*`, `bloat_page.*`).
+- `src/bloat/`: Appx/Provisioned/WinGet preinstalled app model, curated safety-tier bloat catalog, and async removal service used by Tweak and Fresh Install (`bloat_model.*`, `bloat_service.*`).
 - `src/repair/`: Windows Repair & Maintenance catalog (SFC, DISM, Windows Update reset, network stack reset), System Restore Point manager (`SRRemoveRestorePoint`), async job service, and Repair page (`repair_model.*`, `repair_service.*`, `repair_page.*`).
 - `src/sysinfo/`: hardware/OS snapshot, PawnIO & thermal sensor readers, live telemetry, report export, and System Info page (`sysinfo_model.*`, `sysinfo_pawnio.*`, `sysinfo_thermal.*`, `sysinfo_service.*`, `sysinfo_page.*`).
 - `src/chrome/`: app chrome (`app_chrome.{h,c}`, `settings_dialog.c`, `command_palette.c`, `updater.{h,c}`).

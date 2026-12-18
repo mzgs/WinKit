@@ -36,18 +36,6 @@ struct bloat_service {
     uint64_t apps_generation;
     bloat_app_list apps;
 
-    bool features_requested;
-    bool features_busy;
-    bool features_loaded;
-    bool features_needs_admin;
-    char features_error[160];
-    uint64_t features_generation;
-    bloat_feature_list features;
-
-    bool startup_loaded;
-    uint64_t startup_generation;
-    bloat_startup_list startup;
-
     HANDLE active_scan_proc;
 
     bloat_job jobs[BLOAT_MAX_JOBS];
@@ -141,15 +129,6 @@ static wchar_t *utf8_to_wide_alloc(const char *s) {
         return NULL;
     }
     return w;
-}
-
-static void wide_to_utf8(const wchar_t *w, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    out[0] = '\0';
-    if (!w || !w[0]) return;
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
-    if (n <= 0) out[0] = '\0';
-    else out[cap - 1] = '\0';
 }
 
 /* ---------------- Hidden Process Runner ---------------- */
@@ -303,108 +282,6 @@ static bool run_ps_command(bloat_service *s, const char *ps_cmd, bool is_job,
     return ok;
 }
 
-/* ---------------- Native Startup Enumeration & Toggle ---------------- */
-
-static bool read_startup_approved(HKEY root, const wchar_t *subkey, const wchar_t *val_name) {
-    HKEY h = NULL;
-    if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &h) != ERROR_SUCCESS) return true;
-    uint8_t buf[32] = { 0 };
-    DWORD type = 0, sz = sizeof buf;
-    LONG r = RegQueryValueExW(h, val_name, NULL, &type, buf, &sz);
-    RegCloseKey(h);
-    if (r != ERROR_SUCCESS || type != REG_BINARY) return true;
-    return bloat_startup_approved_is_enabled(buf, sz);
-}
-
-static void scan_run_key(HKEY root, const wchar_t *run_subkey,
-                         const wchar_t *approved_subkey,
-                         const char *location_label,
-                         bool is_hklm, bool is_wow64,
-                         bloat_startup_list *out) {
-    HKEY h = NULL;
-    if (RegOpenKeyExW(root, run_subkey, 0, KEY_READ, &h) != ERROR_SUCCESS) return;
-
-    wchar_t val_name[256];
-    BYTE data[1024];
-    for (DWORD idx = 0;; ++idx) {
-        DWORD name_len = (DWORD)(sizeof val_name / sizeof val_name[0]);
-        DWORD data_len = sizeof data - sizeof(wchar_t);
-        DWORD type = 0;
-        LONG r = RegEnumValueW(h, idx, val_name, &name_len, NULL, &type, data, &data_len);
-        if (r == ERROR_NO_MORE_ITEMS) break;
-        if (r != ERROR_SUCCESS) continue;
-        if (type != REG_SZ && type != REG_EXPAND_SZ) continue;
-
-        data[data_len] = 0;
-        data[data_len + 1] = 0;
-        bloat_startup st;
-        memset(&st, 0, sizeof st);
-        wide_to_utf8(val_name, st.name, sizeof st.name);
-        wide_to_utf8((const wchar_t *)data, st.command, sizeof st.command);
-        snprintf(st.location, sizeof st.location, "%s", location_label);
-        st.is_hklm = is_hklm;
-        st.is_wow64 = is_wow64;
-        st.is_folder = false;
-        st.enabled = read_startup_approved(root, approved_subkey, val_name);
-        if (st.name[0]) bloat_startup_list_push(out, &st);
-    }
-    RegCloseKey(h);
-}
-
-static void scan_startup_folder(bloat_startup_list *out) {
-    wchar_t appdata[MAX_PATH] = { 0 };
-    DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return;
-
-    wchar_t dir[MAX_PATH * 2];
-    swprintf(dir, sizeof dir / sizeof dir[0],
-             L"%ls\\Microsoft\\Windows\\Start Menu\\Programs\\Startup", appdata);
-    wchar_t pat[MAX_PATH * 2];
-    swprintf(pat, sizeof pat / sizeof pat[0], L"%ls\\*", dir);
-
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (_wcsicmp(fd.cFileName, L"desktop.ini") == 0) continue;
-
-        bloat_startup st;
-        memset(&st, 0, sizeof st);
-        wide_to_utf8(fd.cFileName, st.name, sizeof st.name);
-        wchar_t full[MAX_PATH * 2];
-        swprintf(full, sizeof full / sizeof full[0], L"%ls\\%ls", dir, fd.cFileName);
-        wide_to_utf8(full, st.command, sizeof st.command);
-        snprintf(st.location, sizeof st.location, "User Startup Folder");
-        st.is_hklm = false;
-        st.is_wow64 = false;
-        st.is_folder = true;
-        st.enabled = read_startup_approved(
-            HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder",
-            fd.cFileName);
-        if (st.name[0]) bloat_startup_list_push(out, &st);
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-}
-
-static void enumerate_startup_entries(bloat_startup_list *out) {
-    bloat_startup_list_free(out);
-    scan_run_key(HKEY_CURRENT_USER,
-                 L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                 L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
-                 "Current User (HKCU)", false, false, out);
-    scan_run_key(HKEY_LOCAL_MACHINE,
-                 L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
-                 L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
-                 "All Users (HKLM)", true, false, out);
-    scan_run_key(HKEY_LOCAL_MACHINE,
-                 L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
-                 L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32",
-                 "All Users 32-bit (HKLM)", true, true, out);
-    scan_startup_folder(out);
-}
-
 /* ---------------- Worker Threads ---------------- */
 
 static DWORD WINAPI scan_worker_thread(LPVOID param) {
@@ -419,123 +296,66 @@ static DWORD WINAPI scan_worker_thread(LPVOID param) {
                 return 0;
             }
             bool do_apps = s->apps_requested;
-            bool do_feats = s->features_requested;
             bool is_admin = s->is_admin;
-            if (!do_apps && !do_feats) {
+            if (!do_apps) {
                 unlock_svc(s);
                 break;
             }
-            if (do_apps) {
-                s->apps_requested = false;
-                s->apps_busy = true;
-                s->apps_error[0] = '\0';
-            }
-            if (do_feats) {
-                s->features_requested = false;
-                s->features_busy = true;
-                s->features_error[0] = '\0';
-            }
+            s->apps_requested = false;
+            s->apps_busy = true;
+            s->apps_error[0] = '\0';
             unlock_svc(s);
 
-            if (do_apps) {
-                char *json = NULL;
-                DWORD code = 0;
-                const char *appx_cmd = is_admin
-                    ? "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-                      "@(Get-AppxPackage -AllUsers | Select-Object Name,PackageFullName,Publisher,Version,InstallLocation,IsFramework,IsResourcePackage,NonRemovable) | ConvertTo-Json -Compress"
-                    : "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-                      "@(Get-AppxPackage | Select-Object Name,PackageFullName,Publisher,Version,InstallLocation,IsFramework,IsResourcePackage,NonRemovable) | ConvertTo-Json -Compress";
-                bool ok = run_ps_command(s, appx_cmd, false, false, &json, &code, NULL);
+            char *json = NULL;
+            DWORD code = 0;
+            const char *appx_cmd = is_admin
+                ? "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+                  "@(Get-AppxPackage -AllUsers | Select-Object Name,PackageFullName,Publisher,Version,InstallLocation,IsFramework,IsResourcePackage,NonRemovable) | ConvertTo-Json -Compress"
+                : "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+                  "@(Get-AppxPackage | Select-Object Name,PackageFullName,Publisher,Version,InstallLocation,IsFramework,IsResourcePackage,NonRemovable) | ConvertTo-Json -Compress";
+            bool ok = run_ps_command(s, appx_cmd, false, false, &json, &code, NULL);
 
-                bloat_app_list next_apps;
-                bloat_app_list_init(&next_apps);
-                bool parsed = ok && json && bloat_parse_appx_json(json, &next_apps);
-                free(json);
+            bloat_app_list next_apps;
+            bloat_app_list_init(&next_apps);
+            bool parsed = ok && json && bloat_parse_appx_json(json, &next_apps);
+            free(json);
 
-                if (parsed && is_admin) {
-                    char *prov_json = NULL;
-                    if (run_ps_command(
-                            s,
-                            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-                            "@(Get-AppxProvisionedPackage -Online | Select-Object DisplayName,PackageName) | ConvertTo-Json -Compress",
-                            false, false, &prov_json, NULL, NULL) && prov_json) {
-                        bloat_merge_provisioned_json(prov_json, &next_apps);
-                    }
-                    free(prov_json);
-                }
-
-                /* Also check WinGet for OneDrive / Copilot / Edge (Win11Debloat hybrid model) */
-                if (parsed) {
-                    char *wg_out = NULL;
-                    if (run_cmdline(s, "winget.exe list --accept-source-agreements --disable-interactivity",
-                                    false, false, &wg_out, NULL, NULL) && wg_out) {
-                        bloat_merge_winget_list(wg_out, &next_apps);
-                    }
-                    free(wg_out);
-                }
-
-                bloat_startup_list next_startup;
-                bloat_startup_list_init(&next_startup);
-                enumerate_startup_entries(&next_startup);
-
-                lock_svc(s);
-                if (parsed) {
-                    bloat_app_list_free(&s->apps);
-                    s->apps = next_apps;
-                    s->apps_loaded = true;
-                    s->apps_generation++;
-                    app_log_info("Bloat: scanned %zu packages", s->apps.count);
-                } else {
-                    bloat_app_list_free(&next_apps);
-                    snprintf(s->apps_error, sizeof s->apps_error,
-                             "Could not enumerate Windows apps (PowerShell exit %lu).", (unsigned long)code);
-                }
-                bloat_startup_list_free(&s->startup);
-                s->startup = next_startup;
-                s->startup_loaded = true;
-                s->startup_generation++;
-                s->apps_busy = false;
-                unlock_svc(s);
-            }
-
-            if (do_feats) {
-                if (!is_admin) {
-                    lock_svc(s);
-                    s->features_needs_admin = true;
-                    s->features_busy = false;
-                    s->features_generation++;
-                    unlock_svc(s);
-                } else {
-                    char *json = NULL;
-                    DWORD code = 0;
-                    bool ok = run_ps_command(
+            if (parsed && is_admin) {
+                char *prov_json = NULL;
+                if (run_ps_command(
                         s,
                         "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-                        "@(Get-WindowsCapability -Online | Where-Object {$_.State -eq 'Installed'} | Select-Object Name,@{N='State';E={$_.State.ToString()}}) | ConvertTo-Json -Compress",
-                        false, false, &json, &code, NULL);
-
-                    bloat_feature_list next_feats;
-                    bloat_feature_list_init(&next_feats);
-                    bool parsed = ok && json && bloat_parse_capabilities_json(json, &next_feats);
-                    free(json);
-
-                    lock_svc(s);
-                    s->features_needs_admin = false;
-                    if (parsed) {
-                        bloat_feature_list_free(&s->features);
-                        s->features = next_feats;
-                        s->features_loaded = true;
-                        s->features_generation++;
-                        app_log_info("Bloat: scanned %zu optional capabilities", s->features.count);
-                    } else {
-                        bloat_feature_list_free(&next_feats);
-                        snprintf(s->features_error, sizeof s->features_error,
-                                 "Could not query Windows capabilities (exit %lu).", (unsigned long)code);
-                    }
-                    s->features_busy = false;
-                    unlock_svc(s);
+                        "@(Get-AppxProvisionedPackage -Online | Select-Object DisplayName,PackageName) | ConvertTo-Json -Compress",
+                        false, false, &prov_json, NULL, NULL) && prov_json) {
+                    bloat_merge_provisioned_json(prov_json, &next_apps);
                 }
+                free(prov_json);
             }
+
+            /* Also check WinGet for OneDrive / Copilot (Win11Debloat hybrid model) */
+            if (parsed) {
+                char *wg_out = NULL;
+                if (run_cmdline(s, "winget.exe list --accept-source-agreements --disable-interactivity",
+                                false, false, &wg_out, NULL, NULL) && wg_out) {
+                    bloat_merge_winget_list(wg_out, &next_apps);
+                }
+                free(wg_out);
+            }
+
+            lock_svc(s);
+            if (parsed) {
+                bloat_app_list_free(&s->apps);
+                s->apps = next_apps;
+                s->apps_loaded = true;
+                s->apps_generation++;
+                app_log_info("Bloat: scanned %zu packages", s->apps.count);
+            } else {
+                bloat_app_list_free(&next_apps);
+                snprintf(s->apps_error, sizeof s->apps_error,
+                         "Could not enumerate Windows apps (PowerShell exit %lu).", (unsigned long)code);
+            }
+            s->apps_busy = false;
+            unlock_svc(s);
         }
     }
 }
@@ -636,21 +456,6 @@ static DWORD WINAPI queue_worker_thread(LPVOID param) {
                         snprintf(err, sizeof err, "Remove-AppxPackage exited with code %lu.", (unsigned long)code);
                     }
                 }
-            } else if (job.kind == BLOAT_JOB_REMOVE_FEATURE) {
-                if (!is_admin) {
-                    snprintf(err, sizeof err, "Administrator privileges required to remove Windows capabilities.");
-                } else if (!bloat_is_safe_identifier(job.target_id)) {
-                    snprintf(err, sizeof err, "Rejected unsafe capability identifier.");
-                } else {
-                    output_printf(s, "\x1b[36m==> Removing optional feature: %s\x1b[0m\n", job.name);
-                    snprintf(cmd, sizeof cmd,
-                             "Remove-WindowsCapability -Online -Name '%s' -ErrorAction Stop | Out-Null",
-                             job.target_id);
-                    ok = run_ps_command(s, cmd, true, true, NULL, &code, &cancelled);
-                    if (!ok && !cancelled) {
-                        snprintf(err, sizeof err, "Remove-WindowsCapability exited with code %lu.", (unsigned long)code);
-                    }
-                }
             }
 
             if (ok) {
@@ -683,9 +488,6 @@ static DWORD WINAPI queue_worker_thread(LPVOID param) {
             if (ok && job.kind == BLOAT_JOB_REMOVE_APP) {
                 s->apps_requested = true;
                 trigger_scan = true;
-            } else if (ok && job.kind == BLOAT_JOB_REMOVE_FEATURE) {
-                s->features_requested = true;
-                trigger_scan = true;
             }
             unlock_svc(s);
 
@@ -704,8 +506,6 @@ bloat_service *bloat_service_create(void) {
     s->is_admin = app_is_process_elevated();
     s->next_job_id = 1;
     bloat_app_list_init(&s->apps);
-    bloat_feature_list_init(&s->features);
-    bloat_startup_list_init(&s->startup);
 
     s->ev_scan = CreateEventW(NULL, FALSE, FALSE, NULL);
     s->ev_queue = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -750,8 +550,6 @@ void bloat_service_destroy(bloat_service *svc) {
     if (svc->ev_scan) CloseHandle(svc->ev_scan);
     if (svc->ev_queue) CloseHandle(svc->ev_queue);
     bloat_app_list_free(&svc->apps);
-    bloat_feature_list_free(&svc->features);
-    bloat_startup_list_free(&svc->startup);
     DeleteCriticalSection(&svc->mu);
     free(svc);
 }
@@ -762,74 +560,6 @@ void bloat_service_request_apps_scan(bloat_service *svc) {
     svc->apps_requested = true;
     unlock_svc(svc);
     SetEvent(svc->ev_scan);
-}
-
-void bloat_service_request_features_scan(bloat_service *svc) {
-    if (!svc) return;
-    lock_svc(svc);
-    svc->features_requested = true;
-    unlock_svc(svc);
-    SetEvent(svc->ev_scan);
-}
-
-void bloat_service_refresh_startup(bloat_service *svc) {
-    if (!svc) return;
-    bloat_startup_list next;
-    bloat_startup_list_init(&next);
-    enumerate_startup_entries(&next);
-    lock_svc(svc);
-    bloat_startup_list_free(&svc->startup);
-    svc->startup = next;
-    svc->startup_loaded = true;
-    svc->startup_generation++;
-    unlock_svc(svc);
-}
-
-bool bloat_service_set_startup_enabled(bloat_service *svc, const bloat_startup *item,
-                                       bool enabled, char *err_out, size_t err_cap) {
-    if (!svc || !item || !item->name[0]) return false;
-    if (item->is_hklm && !svc->is_admin) {
-        if (err_out && err_cap > 0) {
-            snprintf(err_out, err_cap, "Administrator rights required to change system-wide startup apps.");
-        }
-        return false;
-    }
-
-    HKEY root = item->is_hklm ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
-    const wchar_t *subkey = item->is_folder
-        ? L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder"
-        : (item->is_wow64
-            ? L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32"
-            : L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
-
-    wchar_t *wname = utf8_to_wide_alloc(item->name);
-    if (!wname) return false;
-
-    HKEY h = NULL;
-    LONG r = RegCreateKeyExW(root, subkey, 0, NULL, 0, KEY_SET_VALUE, NULL, &h, NULL);
-    if (r != ERROR_SUCCESS) {
-        free(wname);
-        if (err_out && err_cap > 0) {
-            snprintf(err_out, err_cap, "Could not open StartupApproved registry key (error %ld).", r);
-        }
-        return false;
-    }
-
-    uint8_t blob[12];
-    bloat_startup_approved_make(enabled, blob);
-    r = RegSetValueExW(h, wname, 0, REG_BINARY, blob, sizeof blob);
-    RegCloseKey(h);
-    free(wname);
-
-    if (r != ERROR_SUCCESS) {
-        if (err_out && err_cap > 0) {
-            snprintf(err_out, err_cap, "Could not update startup state (error %ld).", r);
-        }
-        return false;
-    }
-
-    bloat_service_refresh_startup(svc);
-    return true;
 }
 
 static bool enqueue_job_common(bloat_service *svc, bloat_job_kind kind,
@@ -878,14 +608,6 @@ bool bloat_service_enqueue_remove_app(bloat_service *svc, const bloat_app *app,
                               app->is_provisioned ? app->provisioned_name : "",
                               app->display_name[0] ? app->display_name : app->name,
                               deprovision, job_id_out);
-}
-
-bool bloat_service_enqueue_remove_feature(bloat_service *svc, const bloat_feature *feat,
-                                          uint64_t *job_id_out) {
-    if (!svc || !feat || !feat->name[0]) return false;
-    return enqueue_job_common(svc, BLOAT_JOB_REMOVE_FEATURE, BLOAT_METHOD_APPX, feat->name, "",
-                              feat->display_name[0] ? feat->display_name : feat->name,
-                              false, job_id_out);
 }
 
 bool bloat_service_enqueue_restore_point(bloat_service *svc, uint64_t *job_id_out) {
@@ -988,20 +710,6 @@ void bloat_service_get_status(bloat_service *svc, bloat_service_status *out) {
         if (a->is_provisioned) out->provisioned_count++;
     }
 
-    out->features_busy = svc->features_busy || svc->features_requested;
-    out->features_loaded = svc->features_loaded;
-    out->features_needs_admin = svc->features_needs_admin;
-    snprintf(out->features_error, sizeof out->features_error, "%s", svc->features_error);
-    out->features_generation = svc->features_generation;
-    out->feature_count = svc->features.count;
-
-    out->startup_loaded = svc->startup_loaded;
-    out->startup_generation = svc->startup_generation;
-    out->startup_count = svc->startup.count;
-    for (size_t i = 0; i < svc->startup.count; ++i) {
-        if (svc->startup.items[i].enabled) out->startup_enabled_count++;
-    }
-
     out->queue_running = svc->queue_running;
     out->queue_generation = svc->queue_generation;
     out->job_count = svc->job_count;
@@ -1018,7 +726,6 @@ bool bloat_service_is_busy(bloat_service *svc) {
     if (!svc) return false;
     lock_svc(svc);
     bool busy = svc->apps_busy || svc->apps_requested ||
-                svc->features_busy || svc->features_requested ||
                 svc->queue_running || svc->output_len > 0 || svc->event_count > 0;
     unlock_svc(svc);
     return busy;
@@ -1028,22 +735,6 @@ bool bloat_service_copy_apps(bloat_service *svc, bloat_app_list *dst) {
     if (!svc || !dst) return false;
     lock_svc(svc);
     bool ok = bloat_app_list_copy(dst, &svc->apps);
-    unlock_svc(svc);
-    return ok;
-}
-
-bool bloat_service_copy_features(bloat_service *svc, bloat_feature_list *dst) {
-    if (!svc || !dst) return false;
-    lock_svc(svc);
-    bool ok = bloat_feature_list_copy(dst, &svc->features);
-    unlock_svc(svc);
-    return ok;
-}
-
-bool bloat_service_copy_startup(bloat_service *svc, bloat_startup_list *dst) {
-    if (!svc || !dst) return false;
-    lock_svc(svc);
-    bool ok = bloat_startup_list_copy(dst, &svc->startup);
     unlock_svc(svc);
     return ok;
 }

@@ -153,17 +153,16 @@ target_link_libraries(app_cleaner PUBLIC app_chrome PRIVATE app_common shell32)
 
 add_library(app_bloat STATIC
     src/bloat/bloat_model.c
-    src/bloat/bloat_service.c
-    src/bloat/bloat_page.c)
+    src/bloat/bloat_service.c)
 target_include_directories(app_bloat PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/bloat")
-target_link_libraries(app_bloat PUBLIC app_chrome PRIVATE app_common yyjson advapi32)
+target_link_libraries(app_bloat PUBLIC winkit_common app_log PRIVATE app_common yyjson)
 
 add_library(app_tweak STATIC
     src/tweak/tweak_model.c
     src/tweak/tweak_service.c
     src/tweak/tweak_page.c)
 target_include_directories(app_tweak PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/tweak")
-target_link_libraries(app_tweak PUBLIC app_chrome PRIVATE app_common yyjson advapi32 shell32 user32)
+target_link_libraries(app_tweak PUBLIC app_bloat app_chrome PRIVATE app_common yyjson advapi32 shell32 user32)
 
 add_library(app_repair STATIC
     src/repair/repair_model.c
@@ -187,7 +186,7 @@ target_include_directories(app_fresh PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/fre
 target_link_libraries(app_fresh PUBLIC app_apps app_tweak app_bloat app_chrome PRIVATE app_common yyjson shell32)
 
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_drivers app_bloat app_repair app_activation app_sysinfo app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_drivers app_repair app_activation app_sysinfo app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)

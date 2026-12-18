@@ -8,7 +8,6 @@
 #include "tweak_page.h"
 #include "cleaner_page.h"
 #include "drivers_page.h"
-#include "bloat_page.h"
 #include "repair_page.h"
 #include "activation_page.h"
 #include "sysinfo_page.h"
@@ -21,7 +20,6 @@ typedef enum {
     APP_PAGE_TWEAK,
     APP_PAGE_CLEANER,
     APP_PAGE_DRIVERS,
-    APP_PAGE_REMOVE_BLOAT,
     APP_PAGE_REPAIR,
     APP_PAGE_ACTIVATION,
     APP_PAGE_SYSTEM_INFO,
@@ -52,7 +50,7 @@ static const app_page_info k_pages[APP_PAGE_COUNT] = {
         .label = "Tweak",
         .slug = "tweak",
         .icon = CUI_ICON_SLIDERS_HORIZONTAL,
-        .description = "Configure Windows system and performance tweaks.",
+        .description = "Configure Windows system tweaks and remove preinstalled bloatware apps.",
     },
     {
         .label = "Cleaner",
@@ -65,12 +63,6 @@ static const app_page_info k_pages[APP_PAGE_COUNT] = {
         .slug = "drivers",
         .icon = CUI_ICON_CPU,
         .description = "Inspect, back up, and update hardware drivers.",
-    },
-    {
-        .label = "Remove Bloat",
-        .slug = "bloat",
-        .icon = CUI_ICON_TRASH_2,
-        .description = "Remove preinstalled apps and unwanted components.",
     },
     {
         .label = "Repair",
@@ -106,7 +98,6 @@ struct app_state {
     tweak_page_state tweak;
     cleaner_page_state cleaner;
     drivers_page_state drivers;
-    bloat_page_state bloat;
     repair_page_state repair;
     activation_page_state activation;
     sysinfo_page_state sysinfo;
@@ -130,13 +121,13 @@ static app_page resolve_initial_page(const char *name) {
         winkit_str_eq_ci(name, "onboarding"))
         return APP_PAGE_FRESH_INSTALL;
     if (winkit_str_eq_ci(name, "apps")) return APP_PAGE_APPS;
-    if (winkit_str_eq_ci(name, "tweak")) return APP_PAGE_TWEAK;
+    if (winkit_str_eq_ci(name, "tweak") || winkit_str_eq_ci(name, "bloat") ||
+        winkit_str_eq_ci(name, "remove-bloat"))
+        return APP_PAGE_TWEAK;
     if (winkit_str_eq_ci(name, "cleaner") || winkit_str_eq_ci(name, "analyzer") ||
         winkit_str_eq_ci(name, "disk-analyzer"))
         return APP_PAGE_CLEANER;
     if (winkit_str_eq_ci(name, "drivers")) return APP_PAGE_DRIVERS;
-    if (winkit_str_eq_ci(name, "bloat") || winkit_str_eq_ci(name, "remove-bloat"))
-        return APP_PAGE_REMOVE_BLOAT;
     if (winkit_str_eq_ci(name, "repair") || winkit_str_eq_ci(name, "maintenance") ||
         winkit_str_eq_ci(name, "restore") || winkit_str_eq_ci(name, "restore-points"))
         return APP_PAGE_REPAIR;
@@ -201,9 +192,6 @@ static void on_find(cui_ctx *ui, void *user) {
         break;
     case APP_PAGE_DRIVERS:
         drivers_page_focus_search(&app->drivers);
-        break;
-    case APP_PAGE_REMOVE_BLOAT:
-        bloat_page_focus_search(&app->bloat);
         break;
     case APP_PAGE_REPAIR:
         repair_page_focus_search(&app->repair);
@@ -272,7 +260,6 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
     tweak_page_provide_palette_commands(&app->tweak, builder);
     cleaner_page_provide_palette_commands(&app->cleaner, builder);
     drivers_page_provide_palette_commands(&app->drivers, builder);
-    bloat_page_provide_palette_commands(&app->bloat, builder);
     repair_page_provide_palette_commands(&app->repair, builder);
     activation_page_provide_palette_commands(&app->activation, builder);
     sysinfo_page_provide_palette_commands(&app->sysinfo, builder);
@@ -295,7 +282,6 @@ static void draw_sidebar_items(cui_ctx *ui, app_state *app, const char *group) {
         else if (i == APP_PAGE_TWEAK) badge = tweak_page_sidebar_badge(&app->tweak);
         else if (i == APP_PAGE_CLEANER) badge = cleaner_page_sidebar_badge(&app->cleaner);
         else if (i == APP_PAGE_DRIVERS) badge = drivers_page_sidebar_badge(&app->drivers);
-        else if (i == APP_PAGE_REMOVE_BLOAT) badge = bloat_page_sidebar_badge(&app->bloat);
         else if (i == APP_PAGE_REPAIR) badge = repair_page_sidebar_badge(&app->repair);
         else if (i == APP_PAGE_ACTIVATION) badge = activation_page_sidebar_badge(&app->activation);
         if (cui_nav_item(ui, page->label,
@@ -351,8 +337,6 @@ static void tick_inactive_pages(app_state *app, cui_ctx *ui) {
         cleaner_page_tick_background(&app->cleaner, ui, &app->chrome);
     if (app->active_page != APP_PAGE_DRIVERS)
         drivers_page_tick_background(&app->drivers, ui, &app->chrome);
-    if (app->active_page != APP_PAGE_REMOVE_BLOAT)
-        bloat_page_tick_background(&app->bloat, ui, &app->chrome);
     if (app->active_page != APP_PAGE_REPAIR)
         repair_page_tick_background(&app->repair, ui, &app->chrome);
     if (app->active_page != APP_PAGE_ACTIVATION)
@@ -396,9 +380,6 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
         case APP_PAGE_DRIVERS:
             drivers_page_draw(&app->drivers, ui, &app->chrome, narrow);
             break;
-        case APP_PAGE_REMOVE_BLOAT:
-            bloat_page_draw(&app->bloat, ui, &app->chrome, narrow);
-            break;
         case APP_PAGE_REPAIR:
             repair_page_draw(&app->repair, ui, &app->chrome, narrow);
             break;
@@ -430,7 +411,6 @@ static void sync_general_settings(app_state *app, bool force_all) {
         app->apps.auto_open_log = st->general.auto_open_log;
         app->cleaner.auto_open_log = st->general.auto_open_log;
         app->drivers.auto_open_log = st->general.auto_open_log;
-        app->bloat.auto_open_log = st->general.auto_open_log;
         app->repair.auto_open_log = st->general.auto_open_log;
         app->synced_auto_open_log = st->general.auto_open_log;
     }
@@ -439,7 +419,6 @@ static void sync_general_settings(app_state *app, bool force_all) {
         app->fresh.plan.profile = fresh_plan_detect_profile(&app->fresh.plan);
         app->tweak.create_restore_point = st->general.create_restore_point;
         app->drivers.create_restore_point = st->general.create_restore_point;
-        app->bloat.create_restore_point = st->general.create_restore_point;
         app->synced_create_restore_point = st->general.create_restore_point;
     }
     app->synced_bulk_revision = app->chrome.settings_bulk_revision;
@@ -496,6 +475,19 @@ static bool check_active_jobs(char *summary, size_t summary_cap, void *user) {
         }
     }
 
+    if (app->tweak.bloat_service) {
+        bloat_service_status st;
+        bloat_service_get_status(app->tweak.bloat_service, &st);
+        if (st.queue_running || st.queued_count > 0) {
+            busy = true;
+            size_t total = st.queued_count + (st.queue_running ? 1 : 0);
+            char line[96];
+            snprintf(line, sizeof line, "Tweak (%zu app removal %s in progress)",
+                     total, total == 1 ? "task" : "tasks");
+            append_busy_line(summary, summary_cap, &pos, line);
+        }
+    }
+
     if (app->cleaner.service) {
         cleaner_service_status st;
         cleaner_service_get_status(app->cleaner.service, &st);
@@ -513,19 +505,6 @@ static bool check_active_jobs(char *summary, size_t summary_cap, void *user) {
             size_t total = st.queued_count + (st.queue_running ? 1 : 0);
             char line[96];
             snprintf(line, sizeof line, "Drivers (%zu %s in progress)",
-                     total, total == 1 ? "task" : "tasks");
-            append_busy_line(summary, summary_cap, &pos, line);
-        }
-    }
-
-    if (app->bloat.service) {
-        bloat_service_status st;
-        bloat_service_get_status(app->bloat.service, &st);
-        if (st.queue_running || st.queued_count > 0) {
-            busy = true;
-            size_t total = st.queued_count + (st.queue_running ? 1 : 0);
-            char line[96];
-            snprintf(line, sizeof line, "Remove Bloat (%zu removal %s in progress)",
                      total, total == 1 ? "task" : "tasks");
             append_busy_line(summary, summary_cap, &pos, line);
         }
@@ -605,8 +584,8 @@ static void frame(cui_ctx *ui, void *user) {
 
     bool ch_bloat = false, ch_tweaks = false, ch_apps = false;
     if (fresh_page_consume_changes(&app->fresh, &ch_bloat, &ch_tweaks, &ch_apps)) {
-        if (ch_bloat && app->bloat.service && app->bloat.initial_scan_started) {
-            bloat_service_request_apps_scan(app->bloat.service);
+        if (ch_bloat && app->tweak.bloat_service && app->tweak.bloat_initial_scan_started) {
+            bloat_service_request_apps_scan(app->tweak.bloat_service);
         }
         if (ch_tweaks && app->tweak.service && app->tweak.initial_scan_started) {
             tweak_service_request_scan(app->tweak.service);
@@ -672,7 +651,6 @@ int main(int argc, char **argv) {
     tweak_page_init(&app.tweak, app.chrome.env_screenshot_mode, settings_dir);
     cleaner_page_init(&app.cleaner, app.chrome.env_screenshot_mode);
     drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);
-    bloat_page_init(&app.bloat, app.chrome.env_screenshot_mode);
     repair_page_init(&app.repair, app.chrome.env_screenshot_mode);
     activation_page_init(&app.activation, app.chrome.env_screenshot_mode);
     sysinfo_page_init(&app.sysinfo, app.chrome.env_screenshot_mode);
@@ -696,7 +674,6 @@ int main(int argc, char **argv) {
     sysinfo_page_shutdown(&app.sysinfo);
     activation_page_shutdown(&app.activation);
     repair_page_shutdown(&app.repair);
-    bloat_page_shutdown(&app.bloat);
     drivers_page_shutdown(&app.drivers);
     cleaner_page_shutdown(&app.cleaner);
     tweak_page_shutdown(&app.tweak);

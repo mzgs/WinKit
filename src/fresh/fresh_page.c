@@ -626,9 +626,9 @@ static void draw_step2_bloat(fresh_page_state *page, cui_ctx *ui) {
             cui_spacer(ui);
 
             if (page->navigate_fn) {
-                if (cui_button(ui, "Open Bloat", .icon = CUI_ICON_ARROW_UP_RIGHT,
+                if (cui_button(ui, "Open Tweak###fresh-bloat-open-tweak", .icon = CUI_ICON_ARROW_UP_RIGHT,
                                .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
-                    navigate_to(page, ui, "bloat");
+                    navigate_to(page, ui, "tweak");
                 }
             }
             if (cui_switch(ui, "##fresh-bloat-toggle", &page->plan.remove_bloat)) {

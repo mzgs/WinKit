@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "app_chrome.h"
+#include "bloat_service.h"
 #include "tweak_service.h"
 
 typedef struct {
@@ -19,6 +20,7 @@ typedef struct {
 
     /* Options */
     bool create_restore_point;
+    bool deprovision_all_users;
     bool restore_point_created_session;
     bool admin_banner_dismissed;
     bool explorer_banner_dismissed;
@@ -32,9 +34,25 @@ typedef struct {
     bool desired_initialized;
     size_t item_count;
 
-    /* Inspector sheet */
+    /* Preinstalled / bloatware apps removal card */
+    bloat_service *bloat_service;
+    bool bloat_initial_scan_started;
+    bloat_service_status bloat_status;
+    uint64_t synced_apps_gen;
+    uint64_t synced_bloat_queue_gen;
+    bloat_app_list bloat_apps;
+    bool *bloat_sel;
+    size_t bloat_sel_cap;
+    int *bloat_view_indices;
+    size_t bloat_view_cap;
+    bloat_job bloat_jobs[BLOAT_MAX_JOBS];
+    size_t bloat_job_count;
+
+    /* Inspector sheet (tweak or app package) */
     bool inspector_open;
+    bool inspector_is_app;
     int inspector_index;
+    char inspector_app_full_name[220];
 
     /* Sidebar badge text cache */
     char badge_buf[16];

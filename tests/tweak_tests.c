@@ -1,4 +1,5 @@
 #include "tweak_model.h"
+#include "tweak_page.h"
 #include "tweak_service.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -186,9 +187,116 @@ static void test_state_eval_and_profile_roundtrip(void) {
     CHECK(!tweak_profile_from_json("{invalid", loaded, n, &matched));
 }
 
+static void test_page_headless_render(void) {
+    cui_ctx *ui = cui_create(&(cui_ctx_desc){ .theme = CUI_THEME_LIGHT, .no_system_fonts = true });
+    CHECK(ui != NULL);
+    if (!ui) return;
+
+    tweak_page_state page;
+    tweak_page_init(&page, true, NULL);
+    page.status.scan_loaded = true;
+    page.desired_initialized = true;
+
+    /* Populate synthetic preinstalled apps across all safety tiers */
+    bloat_app a1;
+    memset(&a1, 0, sizeof a1);
+    snprintf(a1.name, sizeof a1.name, "Clipchamp.Clipchamp");
+    snprintf(a1.full_name, sizeof a1.full_name, "Clipchamp.Clipchamp_2.9_x64__yxz26nhyzhsrt");
+    snprintf(a1.publisher, sizeof a1.publisher, "Clipchamp");
+    bloat_classify_package(a1.name, false, false, &a1);
+    CHECK(bloat_app_list_push(&page.bloat_apps, &a1));
+
+    bloat_app a2;
+    memset(&a2, 0, sizeof a2);
+    snprintf(a2.name, sizeof a2.name, "Microsoft.OneDrive");
+    snprintf(a2.full_name, sizeof a2.full_name, "Microsoft.OneDrive");
+    snprintf(a2.publisher, sizeof a2.publisher, "Microsoft Corporation");
+    bloat_classify_package(a2.name, false, false, &a2);
+    CHECK(bloat_app_list_push(&page.bloat_apps, &a2));
+
+    bloat_app a3;
+    memset(&a3, 0, sizeof a3);
+    snprintf(a3.name, sizeof a3.name, "Microsoft.WindowsTerminal");
+    snprintf(a3.full_name, sizeof a3.full_name, "Microsoft.WindowsTerminal_1.20_x64__8wekyb3d8bbwe");
+    bloat_classify_package(a3.name, false, false, &a3);
+    CHECK(a3.tier == BLOAT_TIER_PROTECTED);
+    CHECK(bloat_app_list_push(&page.bloat_apps, &a3));
+
+    bloat_app a4;
+    memset(&a4, 0, sizeof a4);
+    snprintf(a4.name, sizeof a4.name, "Mozilla.Firefox");
+    snprintf(a4.full_name, sizeof a4.full_name, "Mozilla.Firefox_134.0_x64__n80bbvh6b1yt2");
+    bloat_classify_package(a4.name, false, false, &a4);
+    CHECK(!a4.in_catalog);
+    CHECK(bloat_app_list_push(&page.bloat_apps, &a4));
+
+    page.bloat_status.apps_loaded = true;
+    page.bloat_status.app_count = page.bloat_apps.count;
+    page.bloat_status.recommended_count = 1;
+    page.bloat_status.default_preset_count = 1;
+
+    /* Render across wide/medium/narrow and light/dark themes */
+    const float widths[] = { 1240.0f, 880.0f, 520.0f };
+    for (int theme = 0; theme < 2; ++theme) {
+        cui_set_theme(ui, theme == 0 ? CUI_THEME_LIGHT : CUI_THEME_DARK);
+        for (int w = 0; w < 3; ++w) {
+            cui_set_viewport(ui, widths[w], 780.0f, 1.0f);
+            cui_begin_frame(ui, 0.016f);
+            tweak_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+        }
+    }
+
+    /* Verify staged app + staged tweak combine in sidebar badge; protected & non-catalog apps ignored */
+    CHECK(page.bloat_sel != NULL && page.bloat_sel_cap >= 4);
+    page.bloat_sel[0] = true; /* Clipchamp */
+    page.bloat_sel[2] = true; /* Protected Windows Terminal — must be cleared/ignored */
+    page.bloat_sel[3] = true; /* User-installed Mozilla Firefox (not in catalog) — must be cleared/ignored */
+    page.desired[0] = true;   /* Stage 1 tweak */
+
+    cui_set_viewport(ui, 1240.0f, 780.0f, 1.0f);
+    cui_begin_frame(ui, 0.016f);
+    tweak_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
+    CHECK(!page.bloat_sel[2]);
+    CHECK(!page.bloat_sel[3]);
+    const char *badge = tweak_page_sidebar_badge(&page);
+    CHECK(badge != NULL && strcmp(badge, "2") == 0);
+
+    /* Exercise search matching an app, empty search result, app inspector, and active queue banner */
+    snprintf(page.filter, sizeof page.filter, "clipchamp");
+    page.inspector_open = true;
+    page.inspector_is_app = true;
+    snprintf(page.inspector_app_full_name, sizeof page.inspector_app_full_name, "%s", a1.full_name);
+    page.bloat_status.queue_running = true;
+    page.bloat_job_count = 1;
+    memset(&page.bloat_jobs[0], 0, sizeof page.bloat_jobs[0]);
+    page.bloat_jobs[0].job_id = 1;
+    page.bloat_jobs[0].kind = BLOAT_JOB_REMOVE_APP;
+    page.bloat_jobs[0].status = BLOAT_JOB_RUNNING;
+    snprintf(page.bloat_jobs[0].target_id, sizeof page.bloat_jobs[0].target_id, "%s", a1.full_name);
+    snprintf(page.bloat_jobs[0].name, sizeof page.bloat_jobs[0].name, "%s", a1.display_name);
+
+    cui_begin_frame(ui, 0.016f);
+    tweak_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
+    snprintf(page.filter, sizeof page.filter, "no-matching-entry-xyz");
+    page.inspector_is_app = false;
+    page.inspector_index = 0;
+    cui_begin_frame(ui, 0.016f);
+    tweak_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
+    tweak_page_shutdown(&page);
+    cui_destroy(ui);
+}
+
 int main(void) {
     test_catalog_integrity();
     test_state_eval_and_profile_roundtrip();
+    test_page_headless_render();
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed.\n", failures);
         return 1;

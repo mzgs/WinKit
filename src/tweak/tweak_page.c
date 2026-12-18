@@ -4,7 +4,188 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ---------------- Helpers ---------------- */
+/* ---------------- Memory & App Helpers ---------------- */
+
+static bool ensure_bool_array(bool **arr, size_t *cap, size_t needed) {
+    if (needed <= *cap) return true;
+    size_t next = *cap ? *cap * 2 : 64;
+    while (next < needed) next *= 2;
+    bool *grown = realloc(*arr, next * sizeof(bool));
+    if (!grown) return false;
+    memset(grown + *cap, 0, (next - *cap) * sizeof(bool));
+    *arr = grown;
+    *cap = next;
+    return true;
+}
+
+static bool ensure_int_array(int **arr, size_t *cap, size_t needed) {
+    if (needed <= *cap) return true;
+    size_t next = *cap ? *cap * 2 : 64;
+    while (next < needed) next *= 2;
+    int *grown = realloc(*arr, next * sizeof(int));
+    if (!grown) return false;
+    *arr = grown;
+    *cap = next;
+    return true;
+}
+
+static bool is_app_removable(const bloat_app *a) {
+    return a && a->in_catalog && !a->non_removable &&
+           (a->tier == BLOAT_TIER_RECOMMENDED || a->tier == BLOAT_TIER_OPTIONAL);
+}
+
+static cui_tone bloat_tier_tone(bloat_tier tier) {
+    switch (tier) {
+    case BLOAT_TIER_RECOMMENDED: return CUI_TONE_WARNING;
+    case BLOAT_TIER_OPTIONAL:    return CUI_TONE_INFO;
+    case BLOAT_TIER_CAUTION:     return CUI_TONE_DANGER;
+    case BLOAT_TIER_PROTECTED:   return CUI_TONE_NEUTRAL;
+    default:                     return CUI_TONE_NEUTRAL;
+    }
+}
+
+static const bloat_job *find_active_bloat_job(const tweak_page_state *page, const char *full_name) {
+    if (!page || !full_name || !full_name[0]) return NULL;
+    for (size_t i = 0; i < page->bloat_job_count; ++i) {
+        const bloat_job *j = &page->bloat_jobs[i];
+        if ((j->status == BLOAT_JOB_QUEUED || j->status == BLOAT_JOB_RUNNING) &&
+            j->kind == BLOAT_JOB_REMOVE_APP && bloat_str_eq_ci(j->target_id, full_name)) {
+            return j;
+        }
+    }
+    return NULL;
+}
+
+static const bloat_job *find_running_bloat_job(const tweak_page_state *page) {
+    if (!page) return NULL;
+    for (size_t i = 0; i < page->bloat_job_count; ++i) {
+        if (page->bloat_jobs[i].status == BLOAT_JOB_RUNNING) return &page->bloat_jobs[i];
+    }
+    return NULL;
+}
+
+static const bloat_app *find_app_by_full_name(const tweak_page_state *page, const char *full_name) {
+    if (!page || !full_name || !full_name[0]) return NULL;
+    for (size_t i = 0; i < page->bloat_apps.count; ++i) {
+        if (bloat_str_eq_ci(page->bloat_apps.items[i].full_name, full_name)) {
+            return &page->bloat_apps.items[i];
+        }
+    }
+    return NULL;
+}
+
+static void sync_apps_selection(const bloat_app_list *old_list, const bool *old_sel,
+                                const bloat_app_list *new_list,
+                                bool **sel_ptr, size_t *sel_cap) {
+    if (!ensure_bool_array(sel_ptr, sel_cap, new_list->count)) return;
+    bool *next_sel = new_list->count > 0 ? calloc(new_list->count, sizeof(bool)) : NULL;
+    if (next_sel && old_list && old_sel) {
+        for (size_t i = 0; i < new_list->count; ++i) {
+            if (!is_app_removable(&new_list->items[i])) continue;
+            for (size_t j = 0; j < old_list->count; ++j) {
+                if (old_sel[j] && bloat_str_eq_ci(new_list->items[i].full_name, old_list->items[j].full_name)) {
+                    next_sel[i] = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (new_list->count > 0) {
+        if (next_sel) {
+            memcpy(*sel_ptr, next_sel, new_list->count * sizeof(bool));
+            free(next_sel);
+        } else {
+            memset(*sel_ptr, 0, new_list->count * sizeof(bool));
+        }
+    }
+}
+
+static size_t select_preset_apps(tweak_page_state *page, uint32_t preset_bit, bool additive) {
+    if (!page || !ensure_bool_array(&page->bloat_sel, &page->bloat_sel_cap, page->bloat_apps.count)) return 0;
+    size_t matched = 0;
+    for (size_t i = 0; i < page->bloat_apps.count; ++i) {
+        const bloat_app *a = &page->bloat_apps.items[i];
+        bool hit = is_app_removable(a) && ((a->presets & preset_bit) != 0);
+        if (hit) {
+            page->bloat_sel[i] = true;
+            matched++;
+        } else if (!additive) {
+            page->bloat_sel[i] = false;
+        }
+    }
+    return matched;
+}
+
+static const bloat_app_list *g_sort_apps = NULL;
+
+static int cmp_app_indices(const void *pa, const void *pb) {
+    const bloat_app *a = &g_sort_apps->items[*(const int *)pa];
+    const bloat_app *b = &g_sort_apps->items[*(const int *)pb];
+    int cmp = (int)a->tier - (int)b->tier;
+    if (cmp == 0) cmp = _stricmp(a->display_name, b->display_name);
+    if (cmp == 0) cmp = _stricmp(a->name, b->name);
+    return cmp;
+}
+
+static bool app_matches_query(const bloat_app *a, const char *query) {
+    if (!a) return false;
+    if (!query || !query[0]) return true;
+    return bloat_str_contains_ci(a->display_name, query) ||
+           bloat_str_contains_ci(a->name, query) ||
+           bloat_str_contains_ci(a->category, query) ||
+           bloat_str_contains_ci(a->publisher, query) ||
+           bloat_str_contains_ci(a->description, query) ||
+           bloat_str_contains_ci(bloat_tier_label(a->tier), query) ||
+           bloat_str_contains_ci("Remove Apps Preinstalled Bloatware", query);
+}
+
+static void format_app_tooltip(const bloat_app *a, bool selected, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!a) return;
+
+    const char *prefix = "";
+    if (selected) {
+        prefix = "[Will Remove] ";
+    } else if (a->tier == BLOAT_TIER_RECOMMENDED) {
+        prefix = "[Bloatware] ";
+    } else if (a->tier == BLOAT_TIER_CAUTION) {
+        prefix = "[Caution] ";
+    }
+
+    char tags[128] = { 0 };
+    size_t tpos = 0;
+    if (a->category[0]) {
+        tpos += (size_t)snprintf(tags + tpos, sizeof tags - tpos, "%s", a->category);
+    }
+    if (a->method == BLOAT_METHOD_WINGET) {
+        tpos += (size_t)snprintf(tags + tpos, sizeof tags - tpos, "%sWinGet", tpos ? " · " : "");
+    } else if (a->is_provisioned) {
+        tpos += (size_t)snprintf(tags + tpos, sizeof tags - tpos, "%sProvisioned", tpos ? " · " : "");
+    }
+
+    if (tpos > 0) {
+        snprintf(out, cap, "%s%s (%s · Right-click for details)", prefix, a->description, tags);
+    } else {
+        snprintf(out, cap, "%s%s (Right-click for details)", prefix, a->description);
+    }
+}
+
+static size_t count_selected_apps(const tweak_page_state *page) {
+    if (!page || !page->bloat_sel) return 0;
+    size_t n = 0;
+    for (size_t i = 0; i < page->bloat_apps.count && i < page->bloat_sel_cap; ++i) {
+        if (page->bloat_sel[i] && is_app_removable(&page->bloat_apps.items[i])) n++;
+    }
+    return n;
+}
+
+static void clear_selected_apps(tweak_page_state *page) {
+    if (!page || !page->bloat_sel || page->bloat_sel_cap == 0) return;
+    memset(page->bloat_sel, 0, page->bloat_sel_cap * sizeof(bool));
+}
+
+/* ---------------- Tweak Helpers ---------------- */
 
 static const char *category_card_title(tweak_category cat) {
     switch (cat) {
@@ -172,20 +353,68 @@ static void trigger_import_profile(tweak_page_state *page, cui_ctx *ui, app_chro
     }
 }
 
-static void apply_staged_changes(tweak_page_state *page) {
-    if (!page || !page->service) return;
-    bool mask[TWEAK_MAX_ITEMS] = { 0 };
-    size_t count = 0;
-    for (size_t i = 0; i < page->item_count; ++i) {
-        if (is_item_pending(page, i)) {
-            mask[i] = true;
-            count++;
+static void maybe_enqueue_bloat_restore_point(tweak_page_state *page) {
+    if (!page || !page->bloat_service) return;
+    if (page->create_restore_point && page->bloat_status.is_admin && !page->restore_point_created_session) {
+        if (bloat_service_enqueue_restore_point(page->bloat_service, NULL)) {
+            page->restore_point_created_session = true;
         }
     }
-    if (count == 0) return;
-    bool do_rp = page->create_restore_point && page->status.is_admin && !page->restore_point_created_session;
-    if (tweak_service_request_apply(page->service, mask, page->desired, page->item_count, do_rp)) {
-        if (do_rp) page->restore_point_created_session = true;
+}
+
+static bool enqueue_single_app_removal(tweak_page_state *page, const bloat_app *app) {
+    if (!page || !page->bloat_service || !is_app_removable(app)) return false;
+    if (!page->bloat_status.queue_running && page->bloat_status.queued_count == 0) {
+        bloat_service_clear_finished(page->bloat_service);
+    }
+    maybe_enqueue_bloat_restore_point(page);
+    return bloat_service_enqueue_remove_app(page->bloat_service, app,
+                                            page->deprovision_all_users && page->bloat_status.is_admin,
+                                            NULL);
+}
+
+static void apply_staged_changes(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome) {
+    if (!page) return;
+
+    /* 1. Commit staged registry/system tweaks */
+    if (page->service) {
+        bool mask[TWEAK_MAX_ITEMS] = { 0 };
+        size_t tweak_count = 0;
+        for (size_t i = 0; i < page->item_count; ++i) {
+            if (is_item_pending(page, i)) {
+                mask[i] = true;
+                tweak_count++;
+            }
+        }
+        if (tweak_count > 0) {
+            bool do_rp = page->create_restore_point && page->status.is_admin && !page->restore_point_created_session;
+            if (tweak_service_request_apply(page->service, mask, page->desired, page->item_count, do_rp)) {
+                if (do_rp) page->restore_point_created_session = true;
+            }
+        }
+    }
+
+    /* 2. Queue staged preinstalled app removals */
+    if (page->bloat_service && page->bloat_sel) {
+        if (!page->bloat_status.queue_running && page->bloat_status.queued_count == 0) {
+            bloat_service_clear_finished(page->bloat_service);
+        }
+        size_t queued = 0;
+        for (size_t i = 0; i < page->bloat_apps.count && i < page->bloat_sel_cap; ++i) {
+            if (!page->bloat_sel[i]) continue;
+            maybe_enqueue_bloat_restore_point(page);
+            if (bloat_service_enqueue_remove_app(page->bloat_service, &page->bloat_apps.items[i],
+                                                 page->deprovision_all_users && page->bloat_status.is_admin,
+                                                 NULL)) {
+                queued++;
+            }
+            page->bloat_sel[i] = false;
+        }
+        if (queued > 0 && chrome && ui) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "Queued %zu app%s for removal.", queued, queued == 1 ? "" : "s");
+            app_chrome_notify(chrome, ui, msg, CUI_TONE_INFO);
+        }
     }
 }
 
@@ -193,37 +422,101 @@ static void apply_staged_changes(tweak_page_state *page) {
 
 static void sync_service_state(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome,
                                bool start_if_needed) {
-    if (!page || !page->service) return;
+    if (!page) return;
 
-    if (start_if_needed && !page->initial_scan_started && !page->screenshot_mode) {
-        page->initial_scan_started = true;
-        tweak_service_request_scan(page->service);
-    }
+    if (page->service) {
+        if (start_if_needed && !page->initial_scan_started && !page->screenshot_mode) {
+            page->initial_scan_started = true;
+            tweak_service_request_scan(page->service);
+        }
 
-    tweak_service_get_status(page->service, &page->status);
+        tweak_service_get_status(page->service, &page->status);
 
-    if (page->status.generation != page->synced_generation) {
-        page->synced_generation = page->status.generation;
-        page->item_count = tweak_service_copy_states(page->service, page->live_states, TWEAK_MAX_ITEMS);
-        reset_desired_to_live(page);
-    }
+        if (page->status.generation != page->synced_generation) {
+            page->synced_generation = page->status.generation;
+            page->item_count = tweak_service_copy_states(page->service, page->live_states, TWEAK_MAX_ITEMS);
+            reset_desired_to_live(page);
+        }
 
-    char chunk[4096];
-    for (int iter = 0; iter < 16; ++iter) {
-        if (tweak_service_drain_output(page->service, chunk, sizeof chunk) == 0) break;
-    }
+        char chunk[4096];
+        for (int iter = 0; iter < 16; ++iter) {
+            if (tweak_service_drain_output(page->service, chunk, sizeof chunk) == 0) break;
+        }
 
-    tweak_event ev;
-    while (tweak_service_pop_event(page->service, &ev)) {
-        if (ev.explorer_restart_needed) page->explorer_banner_dismissed = false;
-        if (ev.reboot_needed) page->reboot_banner_dismissed = false;
-        if (chrome && ui) {
-            cui_tone tone = ev.had_errors ? CUI_TONE_WARNING : CUI_TONE_SUCCESS;
-            app_chrome_notify(chrome, ui, ev.summary, tone);
+        tweak_event ev;
+        while (tweak_service_pop_event(page->service, &ev)) {
+            if (ev.explorer_restart_needed) page->explorer_banner_dismissed = false;
+            if (ev.reboot_needed) page->reboot_banner_dismissed = false;
+            if (chrome && ui) {
+                cui_tone tone = ev.had_errors ? CUI_TONE_WARNING : CUI_TONE_SUCCESS;
+                app_chrome_notify(chrome, ui, ev.summary, tone);
+            }
         }
     }
 
-    if (ui && tweak_service_is_busy(page->service)) {
+    if (page->bloat_service) {
+        if (start_if_needed && !page->bloat_initial_scan_started && !page->screenshot_mode) {
+            page->bloat_initial_scan_started = true;
+            bloat_service_request_apps_scan(page->bloat_service);
+        }
+
+        bloat_service_get_status(page->bloat_service, &page->bloat_status);
+
+        if (page->bloat_status.apps_generation != page->synced_apps_gen) {
+            page->synced_apps_gen = page->bloat_status.apps_generation;
+            bloat_app_list next;
+            bloat_app_list_init(&next);
+            if (bloat_service_copy_apps(page->bloat_service, &next)) {
+                sync_apps_selection(&page->bloat_apps, page->bloat_sel, &next,
+                                    &page->bloat_sel, &page->bloat_sel_cap);
+                bloat_app_list_free(&page->bloat_apps);
+                page->bloat_apps = next;
+            } else {
+                bloat_app_list_free(&next);
+            }
+        }
+
+        if (page->bloat_status.queue_generation != page->synced_bloat_queue_gen) {
+            page->synced_bloat_queue_gen = page->bloat_status.queue_generation;
+            page->bloat_job_count = bloat_service_copy_jobs(page->bloat_service,
+                                                            page->bloat_jobs, BLOAT_MAX_JOBS);
+        }
+
+        char chunk[4096];
+        for (int iter = 0; iter < 16; ++iter) {
+            if (bloat_service_drain_output(page->bloat_service, chunk, sizeof chunk) == 0) break;
+        }
+
+        bloat_job bev;
+        while (bloat_service_pop_event(page->bloat_service, &bev)) {
+            if (!chrome || !ui) continue;
+            char msg[256];
+            if (bev.kind == BLOAT_JOB_CREATE_RESTORE_POINT) {
+                if (bev.status == BLOAT_JOB_SUCCEEDED) {
+                    app_chrome_notify(chrome, ui, "Created Windows System Restore Point.", CUI_TONE_SUCCESS);
+                } else if (bev.status == BLOAT_JOB_FAILED) {
+                    snprintf(msg, sizeof msg, "Restore Point skipped: %s",
+                             bev.error[0] ? bev.error : "Could not create restore point.");
+                    app_chrome_notify(chrome, ui, msg, CUI_TONE_WARNING);
+                }
+            } else {
+                if (bev.status == BLOAT_JOB_SUCCEEDED) {
+                    snprintf(msg, sizeof msg, "Removed: %s.", bev.name);
+                    app_chrome_notify(chrome, ui, msg, CUI_TONE_SUCCESS);
+                } else if (bev.status == BLOAT_JOB_CANCELLED) {
+                    snprintf(msg, sizeof msg, "Cancelled: %s.", bev.name);
+                    app_chrome_notify(chrome, ui, msg, CUI_TONE_WARNING);
+                } else if (bev.status == BLOAT_JOB_FAILED) {
+                    snprintf(msg, sizeof msg, "Failed to remove %s: %s",
+                             bev.name, bev.error[0] ? bev.error : "Uninstall failed.");
+                    app_chrome_notify(chrome, ui, msg, CUI_TONE_DANGER);
+                }
+            }
+        }
+    }
+
+    if (ui && ((page->service && tweak_service_is_busy(page->service)) ||
+               (page->bloat_service && bloat_service_is_busy(page->bloat_service)))) {
         cui_request_wakeup(ui, 0.08f);
     }
 }
@@ -235,13 +528,21 @@ void tweak_page_init(tweak_page_state *page, bool screenshot_mode, const char *b
     memset(page, 0, sizeof *page);
     page->screenshot_mode = screenshot_mode;
     page->create_restore_point = true;
+    page->deprovision_all_users = true;
     page->inspector_index = -1;
     page->item_count = tweak_catalog_count();
     if (page->item_count > TWEAK_MAX_ITEMS) page->item_count = TWEAK_MAX_ITEMS;
 
+    bloat_app_list_init(&page->bloat_apps);
+
     page->service = tweak_service_create(backup_dir);
     if (page->service) {
         tweak_service_get_status(page->service, &page->status);
+    }
+
+    page->bloat_service = bloat_service_create();
+    if (page->bloat_service) {
+        bloat_service_get_status(page->bloat_service, &page->bloat_status);
     }
 }
 
@@ -251,6 +552,14 @@ void tweak_page_shutdown(tweak_page_state *page) {
         tweak_service_destroy(page->service);
         page->service = NULL;
     }
+    if (page->bloat_service) {
+        bloat_service_destroy(page->bloat_service);
+        page->bloat_service = NULL;
+    }
+    bloat_app_list_free(&page->bloat_apps);
+    free(page->bloat_sel);
+    free(page->bloat_view_indices);
+    memset(page, 0, sizeof *page);
 }
 
 void tweak_page_tick_background(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome) {
@@ -262,28 +571,125 @@ void tweak_page_focus_search(tweak_page_state *page) {
 }
 
 const char *tweak_page_sidebar_badge(tweak_page_state *page) {
-    if (!page || !page->desired_initialized) return NULL;
+    if (!page) return NULL;
     size_t pending = 0;
-    for (size_t i = 0; i < page->item_count; ++i) {
-        if (is_item_pending(page, i)) pending++;
+    if (page->desired_initialized) {
+        for (size_t i = 0; i < page->item_count; ++i) {
+            if (is_item_pending(page, i)) pending++;
+        }
     }
+    pending += count_selected_apps(page);
     if (pending == 0) return NULL;
     snprintf(page->badge_buf, sizeof page->badge_buf, "%zu", pending);
     return page->badge_buf;
 }
 
-/* ---------------- Inspector Sheet & Output Drawer ---------------- */
+/* ---------------- Inspector Sheet ---------------- */
+
+static void draw_kv_row(cui_ctx *ui, const char *label, const char *val, bool mono) {
+    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+        cui_text(ui, label, .size = 12, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_PX(106));
+        cui_text(ui, (val && val[0]) ? val : "—",
+                 .font = mono ? CUI_FONT_MONO : CUI_FONT_BODY,
+                 .size = mono ? 11.0f : 12.0f, .width = CUI_FILL);
+    }
+}
+
+static void draw_app_inspector_body(tweak_page_state *page, cui_ctx *ui, const bloat_app *a) {
+    if (!a) {
+        cui_empty_state(ui, "Package no longer installed", .icon = CUI_ICON_PACKAGE);
+        return;
+    }
+    const bloat_job *job = find_active_bloat_job(page, a->full_name);
+
+    cui_scroll(ui, .id = "tweak-app-insp-scroll", .width = CUI_FILL, .height = CUI_FILL, .gap = 12) {
+        cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true) {
+            cui_badge(ui, bloat_tier_label(a->tier), .tone = bloat_tier_tone(a->tier), .size = CUI_SIZE_SM);
+            cui_badge(ui, a->category, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+            cui_badge(ui, a->method == BLOAT_METHOD_WINGET ? "WinGet" : "Appx",
+                      .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+            if (a->is_provisioned) {
+                cui_badge(ui, "Provisioned", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+            }
+        }
+
+        cui_text(ui, a->description, .size = 12.5f, .color = CUI_COLOR_TEXT_SECONDARY);
+
+        if (a->tier == BLOAT_TIER_CAUTION) {
+            cui_alert(ui, "Proceed with caution",
+                      .description = "Removing this package may affect Windows Troubleshooters, Windows Security, or Xbox sign-in.",
+                      .tone = CUI_TONE_WARNING);
+        }
+
+        cui_card(ui, .pad = 12, .gap = 6) {
+            cui_label(ui, "Package Metadata");
+            draw_kv_row(ui, "Removal Method", a->method == BLOAT_METHOD_WINGET ? "WinGet CLI" : "Appx / Provisioned", false);
+            draw_kv_row(ui, "Package Name", a->name, true);
+            draw_kv_row(ui, "Full Name", a->full_name, true);
+            draw_kv_row(ui, "Publisher", a->publisher, false);
+            draw_kv_row(ui, "Version", a->version, true);
+            if (a->provisioned_name[0]) {
+                draw_kv_row(ui, "Provisioned ID", a->provisioned_name, true);
+            }
+        }
+
+        cui_card(ui, .pad = 12, .gap = 6) {
+            cui_label(ui, "Reinstall Guidance");
+            cui_text(ui, a->reinstall_hint, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
+        }
+
+        if (a->install_location[0]) {
+            cui_card(ui, .pad = 12, .gap = 6) {
+                cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER) {
+                    cui_label(ui, "Install Location");
+                    cui_spacer(ui);
+                    if (cui_icon_button(ui, CUI_ICON_FOLDER_OPEN, .size = CUI_SIZE_SM,
+                                        .tooltip = "Open folder")) {
+                        cui_app_open_url(a->install_location);
+                    }
+                }
+                cui_text(ui, a->install_location, .font = CUI_FONT_MONO, .size = 11,
+                         .color = CUI_COLOR_TEXT_MUTED);
+            }
+        }
+
+        if (is_app_removable(a)) {
+            if (job) {
+                cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    if (job->status == BLOAT_JOB_RUNNING) cui_spinner(ui, 14);
+                    cui_badge(ui, job->status == BLOAT_JOB_RUNNING ? "Removing…" : "Queued for removal",
+                              .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                }
+            } else {
+                if (cui_confirm_button(ui, "Remove App", .confirm_label = "Confirm Removal",
+                                       .icon = CUI_ICON_TRASH_2, .variant = CUI_BUTTON_DANGER)) {
+                    enqueue_single_app_removal(page, a);
+                }
+            }
+        }
+    }
+}
 
 static void draw_inspector_sheet(tweak_page_state *page, cui_ctx *ui, bool narrow) {
     if (!page->inspector_open) return;
-    const tweak_def *def = (page->inspector_index >= 0 && (size_t)page->inspector_index < page->item_count)
+
+    const bloat_app *app = page->inspector_is_app
+        ? find_app_by_full_name(page, page->inspector_app_full_name) : NULL;
+    const tweak_def *def = (!page->inspector_is_app &&
+                            page->inspector_index >= 0 &&
+                            (size_t)page->inspector_index < page->item_count)
         ? tweak_catalog_get((size_t)page->inspector_index) : NULL;
-    const char *title = def ? def->name : "Tweak Details";
+
+    const char *title = page->inspector_is_app
+        ? (app ? app->display_name : "Package Details")
+        : (def ? def->name : "Tweak Details");
     float sheet_w = narrow ? 310.0f : 440.0f;
 
     cui_sheet(ui, title, &page->inspector_open, .side = CUI_SIDE_RIGHT, .size = sheet_w) {
         cui_id_scope(ui, "tweak-inspector") {
-            if (!def) {
+            if (page->inspector_is_app) {
+                draw_app_inspector_body(page, ui, app);
+            } else if (!def) {
                 cui_empty_state(ui, "Tweak not found", .icon = CUI_ICON_SLIDERS_HORIZONTAL);
             } else {
                 tweak_state st = page->live_states[page->inspector_index];
@@ -471,6 +877,7 @@ static void draw_category_card(tweak_page_state *page, cui_ctx *ui,
                     cui_tooltip(ui, tip);
                     cui_context_menu(ui, "tweak-ctx") {
                         if (cui_menu_item(ui, "Inspect Registry Keys…", .icon = CUI_ICON_INFO)) {
+                            page->inspector_is_app = false;
                             page->inspector_index = (int)idx;
                             page->inspector_open = true;
                         }
@@ -495,16 +902,238 @@ static void draw_category_card(tweak_page_state *page, cui_ctx *ui,
     cui_pop_id(ui);
 }
 
+/* ---------------- Remove Apps Card ---------------- */
+
+static void draw_apps_card(tweak_page_state *page, cui_ctx *ui,
+                           size_t view_count, size_t total_removable, size_t selected_apps) {
+    if (!page || !ui) return;
+
+    bool apps_queue_busy = page->bloat_status.queue_running || page->bloat_status.queued_count > 0;
+    const char *apps_desc =
+        "Check preinstalled Windows bloatware, promotional apps, OEM utilities, or built-in Windows apps to uninstall. "
+        "User-installed Store apps, core frameworks, and Windows Terminal are excluded.";
+
+    size_t recommended_in_apps = 0;
+    for (size_t i = 0; i < page->bloat_apps.count; ++i) {
+        const bloat_app *a = &page->bloat_apps.items[i];
+        if (is_app_removable(a) && (a->presets & BLOAT_PRESET_RECOMMENDED)) {
+            recommended_in_apps++;
+        }
+    }
+
+    cui_push_id(ui, "tweak-remove-apps-card");
+    cui_card(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 14, .gap = 8, .radius = 10,
+             .border_color = selected_apps > 0 ? CUI_COLOR_ACCENT : CUI_TRANSPARENT) {
+        /* Card header: [Icon] Remove Apps [(?)] */
+        cui_row(ui, .width = CUI_FILL, .pad_x = 6, .gap = 6,
+                .align = CUI_ALIGN_CENTER, .wrap = true) {
+            cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_icon(ui, CUI_ICON_PACKAGE, 17, CUI_COLOR_FOREGROUND);
+                cui_row(ui, .gap = 2, .align = CUI_ALIGN_CENTER) {
+                    cui_text(ui, "Remove Apps", .font = CUI_FONT_MEDIUM, .size = 15.0f);
+                    if (cui_icon_button(ui, CUI_ICON_CIRCLE_HELP, .variant = CUI_BUTTON_GHOST,
+                                        .size = CUI_SIZE_SM, .color = CUI_COLOR_TEXT_MUTED,
+                                        .tooltip = apps_desc)) {
+                        cui_popover_toggle(ui, "apps-help-pop");
+                    }
+                    cui_popover(ui, "apps-help-pop", .placement = CUI_PLACE_BOTTOM_START,
+                                .width = 300, .pad = 12, .gap = 8) {
+                        cui_label(ui, "Remove Apps");
+                        cui_text(ui, apps_desc, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
+
+                        char summary[144];
+                        if (page->bloat_status.apps_loaded) {
+                            if (selected_apps > 0) {
+                                snprintf(summary, sizeof summary,
+                                         "%zu removable · %zu bloatware · %zu OEM · %zu Xbox · %zu staged",
+                                         total_removable, page->bloat_status.default_preset_count,
+                                         page->bloat_status.oem_preset_count,
+                                         page->bloat_status.xbox_preset_count, selected_apps);
+                            } else {
+                                snprintf(summary, sizeof summary,
+                                         "%zu removable · %zu bloatware · %zu OEM · %zu Xbox",
+                                         total_removable, page->bloat_status.default_preset_count,
+                                         page->bloat_status.oem_preset_count,
+                                         page->bloat_status.xbox_preset_count);
+                            }
+                            cui_text(ui, summary, .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED);
+                        }
+
+                        cui_separator(ui);
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true) {
+                            char lbl[48];
+                            if (cui_button(ui, "Check Recommended###apps-rec-btn",
+                                           .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                           .disabled = apps_queue_busy || !page->bloat_status.apps_loaded ||
+                                                       recommended_in_apps == 0)) {
+                                select_preset_apps(page, BLOAT_PRESET_RECOMMENDED, false);
+                                cui_popover_close(ui, "apps-help-pop");
+                            }
+                            if (page->bloat_status.oem_preset_count > 0) {
+                                snprintf(lbl, sizeof lbl, "OEM Bloat (%zu)###apps-oem-btn",
+                                         page->bloat_status.oem_preset_count);
+                                if (cui_button(ui, lbl, .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                               .disabled = apps_queue_busy)) {
+                                    select_preset_apps(page, BLOAT_PRESET_OEM, true);
+                                    cui_popover_close(ui, "apps-help-pop");
+                                }
+                            }
+                            if (page->bloat_status.xbox_preset_count > 0) {
+                                snprintf(lbl, sizeof lbl, "Xbox Apps (%zu)###apps-xbox-btn",
+                                         page->bloat_status.xbox_preset_count);
+                                if (cui_button(ui, lbl, .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                               .disabled = apps_queue_busy)) {
+                                    select_preset_apps(page, BLOAT_PRESET_XBOX, true);
+                                    cui_popover_close(ui, "apps-help-pop");
+                                }
+                            }
+                            if (selected_apps > 0) {
+                                if (cui_button(ui, "Uncheck All###apps-clear-btn", .variant = CUI_BUTTON_GHOST,
+                                               .size = CUI_SIZE_SM, .disabled = apps_queue_busy)) {
+                                    clear_selected_apps(page);
+                                    cui_popover_close(ui, "apps-help-pop");
+                                }
+                            }
+                            if (cui_button(ui, "Rescan###apps-rescan-btn", .icon = CUI_ICON_REFRESH_CW,
+                                           .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                                           .loading = page->bloat_status.apps_busy)) {
+                                if (page->bloat_service) bloat_service_request_apps_scan(page->bloat_service);
+                                cui_popover_close(ui, "apps-help-pop");
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (page->bloat_status.apps_busy) {
+                cui_spacer(ui);
+                cui_spinner(ui, 13);
+            } else if (selected_apps > 0) {
+                cui_spacer(ui);
+                char pbuf[28];
+                snprintf(pbuf, sizeof pbuf, "%zu to remove", selected_apps);
+                cui_badge(ui, pbuf, .tone = CUI_TONE_ACCENT, .size = CUI_SIZE_SM);
+            }
+        }
+
+        /* Card body */
+        if (page->bloat_status.apps_busy && !page->bloat_status.apps_loaded) {
+            cui_row(ui, .width = CUI_FILL, .pad_x = 6, .pad_y = 8, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_spinner(ui, 14);
+                cui_text(ui, "Scanning preinstalled Appx & WinGet apps…",
+                         .size = 12, .color = CUI_COLOR_TEXT_MUTED);
+            }
+        } else if (page->bloat_status.apps_error[0]) {
+            cui_column(ui, .width = CUI_FILL, .pad_x = 6, .pad_y = 4, .gap = 8) {
+                cui_text(ui, page->bloat_status.apps_error, .size = 12, .color = CUI_COLOR_DANGER);
+                if (cui_button(ui, "Retry Scan", .icon = CUI_ICON_REFRESH_CW,
+                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
+                    if (page->bloat_service) bloat_service_request_apps_scan(page->bloat_service);
+                }
+            }
+        } else if (!page->bloat_status.apps_loaded) {
+            cui_column(ui, .width = CUI_FILL, .pad_x = 6, .pad_y = 4, .gap = 8) {
+                cui_text(ui, "Scan this PC to list removable Windows Store, OEM, and preinstalled apps.",
+                         .size = 12, .color = CUI_COLOR_TEXT_MUTED);
+                if (cui_button(ui, "Scan Installed Apps", .icon = CUI_ICON_REFRESH_CW,
+                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
+                    if (page->bloat_service) {
+                        page->bloat_initial_scan_started = true;
+                        bloat_service_request_apps_scan(page->bloat_service);
+                    }
+                }
+            }
+        } else if (view_count == 0) {
+            cui_column(ui, .width = CUI_FILL, .pad_x = 6, .pad_y = 4, .gap = 6) {
+                cui_text(ui, "No preinstalled bloatware apps detected.",
+                         .size = 12, .color = CUI_COLOR_TEXT_MUTED);
+            }
+        } else {
+            cui_column(ui, .width = CUI_FILL, .gap = 3) {
+                for (size_t r = 0; r < view_count; ++r) {
+                    int idx = page->bloat_view_indices[r];
+                    const bloat_app *a = &page->bloat_apps.items[idx];
+                    const bloat_job *job = find_active_bloat_job(page, a->full_name);
+                    bool selected = page->bloat_sel[idx];
+
+                    cui_push_id(ui, a->full_name);
+                    cui_box(ui, .width = CUI_FILL, .pad_x = 6, .pad_y = 4, .radius = 6,
+                            .bg = selected ? CUI_COLOR_ACCENT_SUBTLE : CUI_TRANSPARENT) {
+                        if (job) {
+                            cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                                if (job->status == BLOAT_JOB_RUNNING) cui_spinner(ui, 13);
+                                cui_text(ui, a->display_name, .size = 12.5f,
+                                         .color = CUI_COLOR_TEXT_MUTED, .nowrap = true, .width = CUI_FILL);
+                                cui_badge(ui, job->status == BLOAT_JOB_RUNNING ? "Removing…" : "Queued",
+                                          .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                            }
+                        } else {
+                            cui_checkbox(ui, a->display_name, &page->bloat_sel[idx],
+                                         .disabled = apps_queue_busy);
+                        }
+                        char tip[320];
+                        format_app_tooltip(a, selected, tip, sizeof tip);
+                        cui_tooltip(ui, tip);
+                        cui_context_menu(ui, "app-ctx") {
+                            if (cui_menu_item(ui, "Inspect Package Details…", .icon = CUI_ICON_INFO)) {
+                                page->inspector_is_app = true;
+                                snprintf(page->inspector_app_full_name,
+                                         sizeof page->inspector_app_full_name, "%s", a->full_name);
+                                page->inspector_open = true;
+                            }
+                        }
+                    }
+                    cui_pop_id(ui);
+                }
+            }
+        }
+    }
+    cui_pop_id(ui);
+}
+
 /* ---------------- Main Entry Point ---------------- */
+
+typedef struct {
+    bool is_apps;
+    tweak_category cat;
+    size_t weight;
+} tweak_grid_card;
 
 void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
     if (!page || !ui) return;
     sync_service_state(page, ui, chrome, true);
 
     float pad_x = narrow ? 14.0f : 22.0f;
-    bool busy = page->status.scan_busy || page->status.apply_busy;
+    bool tweak_busy = page->status.scan_busy || page->status.apply_busy;
+    bool apps_queue_busy = page->bloat_status.queue_running || page->bloat_status.queued_count > 0;
+    bool apply_busy = tweak_busy || apps_queue_busy;
 
-    /* Count staged changes */
+    /* Prepare filtered & sorted removable apps view */
+    bool apps_buf_ok = ensure_bool_array(&page->bloat_sel, &page->bloat_sel_cap, page->bloat_apps.count) &&
+                       ensure_int_array(&page->bloat_view_indices, &page->bloat_view_cap, page->bloat_apps.count);
+
+    size_t apps_view_count = 0;
+    size_t apps_total_removable = 0;
+    size_t pending_apps = 0;
+    if (apps_buf_ok) {
+        for (size_t i = 0; i < page->bloat_apps.count; ++i) {
+            const bloat_app *a = &page->bloat_apps.items[i];
+            if (!is_app_removable(a)) {
+                page->bloat_sel[i] = false;
+                continue;
+            }
+            apps_total_removable++;
+            if (page->bloat_sel[i]) pending_apps++;
+            if (!app_matches_query(a, page->filter)) continue;
+            page->bloat_view_indices[apps_view_count++] = (int)i;
+        }
+        if (apps_view_count > 1) {
+            g_sort_apps = &page->bloat_apps;
+            qsort(page->bloat_view_indices, apps_view_count, sizeof(int), cmp_app_indices);
+        }
+    }
+
+    /* Count staged changes across tweaks & apps */
     size_t pending_apply = 0;
     size_t pending_revert = 0;
     size_t pending_needs_admin = 0;
@@ -515,15 +1144,16 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
         else pending_revert++;
         if (def && def->needs_admin && !page->status.is_admin) pending_needs_admin++;
     }
-    size_t pending_total = pending_apply + pending_revert;
+    size_t pending_tweaks = pending_apply + pending_revert;
+    size_t pending_total = pending_tweaks + pending_apps;
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL) {
-        /* Single compact toolbar: Search + Status + Actions (no category filters) */
+        /* Single compact toolbar: Search + Status + Options */
         cui_row(ui, .width = CUI_FILL, .pad_x = pad_x, .pad_y = 10,
                 .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
             cui_box(ui, .width = CUI_FILL, .min_width = narrow ? 150.0f : 220.0f) {
                 cui_search(ui, "tweak-search", page->filter, sizeof page->filter,
-                           .placeholder = "Search tweaks by name, description, or registry key…",
+                           .placeholder = "Search tweaks, registry keys, or preinstalled apps…",
                            .width = CUI_FILL);
                 if (page->focus_search_pending) {
                     cui_set_focus(ui, cui_last_id(ui));
@@ -540,15 +1170,18 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                           .size = CUI_SIZE_SM);
 
                 if (cui_icon_button(ui, CUI_ICON_SLIDERS_HORIZONTAL, .size = CUI_SIZE_SM,
-                                    .tooltip = "Tweak safety options & profile tools")) {
+                                    .tooltip = "Tweak & app removal options")) {
                     cui_popover_toggle(ui, "tweak-options-popover");
                 }
                 cui_popover(ui, "tweak-options-popover", .placement = CUI_PLACE_BOTTOM_END,
                             .width = 300, .pad = 14, .gap = 10) {
                     cui_label(ui, "Tweak options");
                     cui_switch(ui, "Create Restore Point first", &page->create_restore_point,
-                               .description = "Create a System Restore Point before applying tweaks (Admin)",
+                               .description = "Create a System Restore Point before applying tweaks or removing apps (Admin)",
                                .disabled = !page->status.is_admin);
+                    cui_switch(ui, "All Users & deprovision apps", &page->deprovision_all_users,
+                               .description = "Uninstall apps for all accounts and prevent reinstallation for new users (Admin)",
+                               .disabled = !page->bloat_status.is_admin);
                     cui_separator(ui);
                     cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true) {
                         if (cui_button(ui, "Export…", .icon = CUI_ICON_DOWNLOAD,
@@ -561,8 +1194,15 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                             cui_popover_close(ui, "tweak-options-popover");
                             trigger_import_profile(page, ui, chrome);
                         }
+                        if (cui_button(ui, "Rescan", .icon = CUI_ICON_REFRESH_CW,
+                                       .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                       .loading = page->status.scan_busy || page->bloat_status.apps_busy)) {
+                            cui_popover_close(ui, "tweak-options-popover");
+                            if (page->service) tweak_service_request_scan(page->service);
+                            if (page->bloat_service) bloat_service_request_apps_scan(page->bloat_service);
+                        }
                     }
-                    cui_push_disabled(ui, busy || (page->status.applied_count + page->status.partial_count == 0));
+                    cui_push_disabled(ui, tweak_busy || (page->status.applied_count + page->status.partial_count == 0));
                     char rf_opt_lbl[72];
                     if (page->status.partial_count > 0) {
                         snprintf(rf_opt_lbl, sizeof rf_opt_lbl,
@@ -579,7 +1219,7 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                         tweak_service_request_reinforce(page->service);
                     }
                     cui_pop_disabled(ui);
-                    cui_push_disabled(ui, busy || !page->status.has_backup);
+                    cui_push_disabled(ui, tweak_busy || !page->status.has_backup);
                     if (cui_confirm_button(ui, "Restore Backup", .confirm_label = "Confirm Restore",
                                            .icon = CUI_ICON_HISTORY, .variant = CUI_BUTTON_SECONDARY,
                                            .size = CUI_SIZE_SM)) {
@@ -601,7 +1241,7 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                         .bg = CUI_COLOR_SURFACE_MUTED, .border = 1,
                         .border_color = CUI_COLOR_BORDER_SUBTLE, .align = CUI_ALIGN_CENTER, .wrap = true) {
                     cui_icon(ui, CUI_ICON_SHIELD, 15, CUI_COLOR_WARNING);
-                    cui_text(ui, "Running as Standard User — system-wide tweaks are locked until elevated.",
+                    cui_text(ui, "Running as Standard User — system-wide tweaks and all-user app deprovisioning require Admin.",
                              .size = 12, .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL);
                     if (cui_button(ui, "Elevate", .icon = CUI_ICON_SHIELD,
                                    .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
@@ -638,18 +1278,65 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                 }
             }
 
-            /* Staged pending changes action bar */
+            /* Active app removal progress banner */
+            if (apps_queue_busy) {
+                const bloat_job *running = find_running_bloat_job(page);
+                size_t finished = 0;
+                for (size_t i = 0; i < page->bloat_job_count; ++i) {
+                    if (page->bloat_jobs[i].status != BLOAT_JOB_QUEUED &&
+                        page->bloat_jobs[i].status != BLOAT_JOB_RUNNING) {
+                        finished++;
+                    }
+                }
+                cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 8, .gap = 10, .radius = 8,
+                        .bg = CUI_COLOR_SURFACE, .border = 1, .border_color = CUI_COLOR_BORDER_SUBTLE,
+                        .align = CUI_ALIGN_CENTER, .wrap = true) {
+                    cui_spinner(ui, 14);
+                    char prog[192];
+                    if (running) {
+                        snprintf(prog, sizeof prog, "Removing %s (%zu of %zu)…",
+                                 running->name, finished + 1, page->bloat_job_count);
+                    } else {
+                        snprintf(prog, sizeof prog, "Removing queued apps (%zu remaining)…",
+                                 page->bloat_status.queued_count);
+                    }
+                    cui_text(ui, prog, .font = CUI_FONT_MEDIUM, .size = 12.5f, .width = CUI_FILL);
+                    if (cui_button(ui, "Cancel", .icon = CUI_ICON_X,
+                                   .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM)) {
+                        bloat_service_cancel_current(page->bloat_service);
+                    }
+                    if (page->bloat_status.queued_count > 0) {
+                        if (cui_button(ui, "Cancel All", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                            bloat_service_cancel_all(page->bloat_service);
+                        }
+                    }
+                }
+            }
+
+            /* Staged pending changes action bar (tweaks + app removals) */
             if (pending_total > 0) {
                 cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 8, .gap = 10, .radius = 8,
                         .bg = CUI_COLOR_SURFACE, .border = 1, .border_color = CUI_COLOR_ACCENT,
                         .align = CUI_ALIGN_CENTER, .wrap = true) {
-                    cui_icon(ui, CUI_ICON_SLIDERS_HORIZONTAL, 15, CUI_COLOR_ACCENT);
-                    char msg[160];
-                    snprintf(msg, sizeof msg,
-                             "%zu staged change%s (%zu to apply, %zu to revert)%s",
-                             pending_total, pending_total == 1 ? "" : "s",
-                             pending_apply, pending_revert,
-                             pending_needs_admin > 0 ? " · some require Admin" : "");
+                    cui_icon(ui, pending_tweaks == 0 ? CUI_ICON_TRASH_2 : CUI_ICON_SLIDERS_HORIZONTAL,
+                             15, CUI_COLOR_ACCENT);
+                    char msg[192];
+                    if (pending_apps == 0) {
+                        snprintf(msg, sizeof msg,
+                                 "%zu staged change%s (%zu to apply, %zu to revert)%s",
+                                 pending_total, pending_total == 1 ? "" : "s",
+                                 pending_apply, pending_revert,
+                                 pending_needs_admin > 0 ? " · some require Admin" : "");
+                    } else if (pending_tweaks == 0) {
+                        snprintf(msg, sizeof msg, "%zu app%s staged for removal",
+                                 pending_apps, pending_apps == 1 ? "" : "s");
+                    } else {
+                        snprintf(msg, sizeof msg,
+                                 "%zu staged changes (%zu tweak%s, %zu app%s to remove)%s",
+                                 pending_total, pending_tweaks, pending_tweaks == 1 ? "" : "s",
+                                 pending_apps, pending_apps == 1 ? "" : "s",
+                                 pending_needs_admin > 0 ? " · some require Admin" : "");
+                    }
                     cui_text(ui, msg, .font = CUI_FONT_MEDIUM, .size = 12.5f, .width = CUI_FILL);
 
                     if (pending_needs_admin > 0 && !page->status.is_admin) {
@@ -659,28 +1346,47 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                         }
                     }
                     if (cui_button(ui, "Discard", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
-                                   .disabled = busy)) {
+                                   .disabled = apply_busy)) {
                         reset_desired_to_live(page);
+                        clear_selected_apps(page);
                     }
-                    if (cui_button(ui, "Apply Changes", .icon = CUI_ICON_CHECK,
-                                   .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
-                                   .loading = page->status.apply_busy, .disabled = busy)) {
+
+                    bool apps_only = (pending_tweaks == 0);
+                    if (cui_button(ui, apps_only ? "Remove Apps" : "Apply Changes",
+                                   .icon = apps_only ? CUI_ICON_TRASH_2 : CUI_ICON_CHECK,
+                                   .variant = apps_only ? CUI_BUTTON_DANGER : CUI_BUTTON_PRIMARY,
+                                   .size = CUI_SIZE_SM,
+                                   .loading = page->status.apply_busy, .disabled = apply_busy)) {
                         cui_popover_open(ui, "tweak-confirm-apply");
                     }
-                    char confirm_desc[192];
-                    snprintf(confirm_desc, sizeof confirm_desc,
-                             "Commit %zu registry/system change%s? WinKit automatically saves a pre-change backup snapshot before modifying Windows settings.",
-                             pending_total, pending_total == 1 ? "" : "s");
+                    char confirm_desc[256];
+                    if (apps_only) {
+                        snprintf(confirm_desc, sizeof confirm_desc,
+                                 "Uninstall %zu selected app%s%s? Most Store apps can be reinstalled from the Microsoft Store.",
+                                 pending_apps, pending_apps == 1 ? "" : "s",
+                                 (page->deprovision_all_users && page->bloat_status.is_admin)
+                                     ? " for all users & deprovision" : "");
+                    } else if (pending_apps == 0) {
+                        snprintf(confirm_desc, sizeof confirm_desc,
+                                 "Commit %zu registry/system change%s? WinKit automatically saves a pre-change backup snapshot before modifying Windows settings.",
+                                 pending_tweaks, pending_tweaks == 1 ? "" : "s");
+                    } else {
+                        snprintf(confirm_desc, sizeof confirm_desc,
+                                 "Commit %zu tweak%s and uninstall %zu selected app%s? WinKit saves a pre-change tweak backup before modifying Windows settings.",
+                                 pending_tweaks, pending_tweaks == 1 ? "" : "s",
+                                 pending_apps, pending_apps == 1 ? "" : "s");
+                    }
                     if (cui_confirm_popover(ui, "tweak-confirm-apply",
-                                            .title = "Apply System Tweaks",
+                                            .title = apps_only ? "Confirm App Removal" : "Apply System Tweaks",
                                             .description = confirm_desc,
-                                            .confirm_label = "Apply Now")) {
-                        apply_staged_changes(page);
+                                            .confirm_label = apps_only ? "Remove Apps" : "Apply Now",
+                                            .danger = apps_only)) {
+                        apply_staged_changes(page, ui, chrome);
                     }
                 }
             }
 
-            /* Category cards masonry grid */
+            /* Category & Remove Apps cards masonry grid */
             if (page->status.scan_busy && !page->status.scan_loaded) {
                 cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 10,
                            .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
@@ -701,9 +1407,36 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                     total_shown++;
                 }
 
-                size_t visible_cats = 0;
-                for (int c = 0; c < TWEAK_CAT_COUNT; ++c) {
-                    if (cat_counts[c] > 0) visible_cats++;
+                bool show_apps_card = (!page->filter[0]) || (apps_view_count > 0);
+                if (show_apps_card) total_shown += (apps_view_count > 0 ? apps_view_count : 1);
+
+                /* Build ordered card list: 6 tweak categories + Remove Apps */
+                static const tweak_category k_cat_order[TWEAK_CAT_COUNT] = {
+                    TWEAK_CAT_PRIVACY,
+                    TWEAK_CAT_UI,
+                    TWEAK_CAT_PERFORMANCE,
+                    TWEAK_CAT_GAMING,
+                    TWEAK_CAT_NETWORK,
+                    TWEAK_CAT_AI,
+                };
+
+                tweak_grid_card cards[TWEAK_CAT_COUNT + 1];
+                size_t card_count = 0;
+
+                for (int oi = 0; oi < TWEAK_CAT_COUNT; ++oi) {
+                    if (oi == 2 && show_apps_card) {
+                        cards[card_count++] = (tweak_grid_card){
+                            .is_apps = true,
+                            .weight = (apps_view_count > 0 ? apps_view_count : 4) + 3,
+                        };
+                    }
+                    tweak_category cat = k_cat_order[oi];
+                    if (cat_counts[cat] == 0) continue;
+                    cards[card_count++] = (tweak_grid_card){
+                        .is_apps = false,
+                        .cat = cat,
+                        .weight = cat_counts[cat] + 3,
+                    };
                 }
 
                 cui_id wrap_id = cui_make_id(ui, "tweak-grid-wrap");
@@ -714,34 +1447,24 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                 int num_cols = 1;
                 if (avail_w >= 820.0f) num_cols = 3;
                 else if (avail_w >= 580.0f) num_cols = 2;
-                if (visible_cats > 0 && (int)visible_cats < num_cols) {
-                    num_cols = (int)visible_cats;
+                if (card_count > 0 && (int)card_count < num_cols) {
+                    num_cols = (int)card_count;
                 }
 
                 /* Balanced staggered masonry distribution across columns */
-                static const tweak_category k_cat_order[TWEAK_CAT_COUNT] = {
-                    TWEAK_CAT_PRIVACY,
-                    TWEAK_CAT_AI,
-                    TWEAK_CAT_GAMING,
-                    TWEAK_CAT_PERFORMANCE,
-                    TWEAK_CAT_UI,
-                    TWEAK_CAT_NETWORK,
-                };
-                tweak_category col_cats[3][TWEAK_CAT_COUNT];
-                size_t col_cat_counts[3] = { 0 };
+                tweak_grid_card col_cards[3][TWEAK_CAT_COUNT + 1];
+                size_t col_card_counts[3] = { 0 };
                 size_t col_weights[3] = { 0 };
 
-                for (int oi = 0; oi < TWEAK_CAT_COUNT; ++oi) {
-                    tweak_category cat = k_cat_order[oi];
-                    if (cat_counts[cat] == 0) continue;
+                for (size_t ci = 0; ci < card_count; ++ci) {
                     int best_col = 0;
                     for (int col = 1; col < num_cols; ++col) {
                         if (col_weights[col] < col_weights[best_col]) {
                             best_col = col;
                         }
                     }
-                    col_cats[best_col][col_cat_counts[best_col]++] = cat;
-                    col_weights[best_col] += cat_counts[cat] + 3;
+                    col_cards[best_col][col_card_counts[best_col]++] = cards[ci];
+                    col_weights[best_col] += cards[ci].weight;
                 }
 
                 cui_box(ui, .id = "tweak-grid-wrap", .width = CUI_FILL, .height = CUI_FILL) {
@@ -750,9 +1473,9 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                         if (total_shown == 0) {
                             cui_column(ui, .width = CUI_FILL, .pad = 32,
                                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-                                if (cui_empty_state(ui, "No matching tweaks",
+                                if (cui_empty_state(ui, "No matching tweaks or apps",
                                                     .icon = CUI_ICON_SEARCH,
-                                                    .description = "No tweaks matched your search query.",
+                                                    .description = "No tweaks or preinstalled apps matched your search query.",
                                                     .action = page->filter[0] ? "Clear Search" : NULL)) {
                                     page->filter[0] = '\0';
                                 }
@@ -761,11 +1484,17 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                             cui_row(ui, .width = CUI_FILL, .gap = 14, .align = CUI_ALIGN_START) {
                                 for (int col = 0; col < num_cols; ++col) {
                                     cui_column(ui, .width = CUI_FILL, .gap = 14) {
-                                        for (size_t ci = 0; ci < col_cat_counts[col]; ++ci) {
-                                            tweak_category cat = col_cats[col][ci];
-                                            draw_category_card(page, ui, cat,
-                                                               cat_items[cat], cat_counts[cat],
-                                                               busy);
+                                        for (size_t ci = 0; ci < col_card_counts[col]; ++ci) {
+                                            const tweak_grid_card *card = &col_cards[col][ci];
+                                            if (card->is_apps) {
+                                                draw_apps_card(page, ui, apps_view_count,
+                                                               apps_total_removable, pending_apps);
+                                            } else {
+                                                draw_category_card(page, ui, card->cat,
+                                                                   cat_items[card->cat],
+                                                                   cat_counts[card->cat],
+                                                                   tweak_busy);
+                                            }
                                         }
                                     }
                                 }
@@ -785,7 +1514,15 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
 static void cmd_tweak_rescan(cui_ctx *ui, void *user) {
     (void)ui;
     tweak_page_state *page = user;
-    if (page && page->service) tweak_service_request_scan(page->service);
+    if (!page) return;
+    if (page->service) tweak_service_request_scan(page->service);
+    if (page->bloat_service) bloat_service_request_apps_scan(page->bloat_service);
+}
+
+static void cmd_tweak_select_bloat(cui_ctx *ui, void *user) {
+    (void)ui;
+    tweak_page_state *page = user;
+    if (page) select_preset_apps(page, BLOAT_PRESET_RECOMMENDED, false);
 }
 
 static void cmd_tweak_export(cui_ctx *ui, void *user) {
@@ -809,10 +1546,17 @@ static void cmd_tweak_reinforce(cui_ctx *ui, void *user) {
 void tweak_page_provide_palette_commands(tweak_page_state *page, app_palette_builder *builder) {
     if (!page || !builder) return;
     app_palette_add(builder, &(app_palette_command){
-        .title = "Tweak: Rescan Live Windows Settings",
+        .title = "Tweak: Rescan Settings & Installed Apps",
         .icon = CUI_ICON_REFRESH_CW,
         .group = "Tweak",
         .on_trigger = cmd_tweak_rescan,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Tweak: Check Recommended Apps to Remove",
+        .icon = CUI_ICON_PACKAGE,
+        .group = "Tweak",
+        .on_trigger = cmd_tweak_select_bloat,
         .user = page,
     });
     app_palette_add(builder, &(app_palette_command){

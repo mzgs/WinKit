@@ -46,12 +46,10 @@ static void test_publisher_and_classification(void) {
 
     /* Win11Debloat safety corrections: caution packages must not be Recommended or in presets */
     const char *caution_pkgs[] = {
-        "Microsoft.GetHelp",
-        "Microsoft.DesktopAppInstaller",
         "Microsoft.Xbox.TCUI",
         "Microsoft.XboxIdentityProvider",
         "Microsoft.XboxSpeechToTextOverlay",
-        "Microsoft.Edge",
+        "Microsoft.SecHealthUI",
     };
     for (size_t i = 0; i < sizeof caution_pkgs / sizeof caution_pkgs[0]; ++i) {
         memset(&app, 0, sizeof app);
@@ -131,6 +129,97 @@ static void test_publisher_and_classification(void) {
     bloat_classify_package("Microsoft.WindowsTerminalPreview", false, false, &app);
     CHECK(app.tier == BLOAT_TIER_PROTECTED);
     CHECK(app.presets == 0);
+
+    /* Store, App Installer (WinGet), Edge, WinAppRuntime & Winget.Source stay protected and out of catalog */
+    const char *protected_store_pkgs[] = {
+        "MicrosoftCorporationII.WinAppRuntime.Main.2",
+        "Microsoft.DesktopAppInstaller",
+        "Microsoft.Winget.Source",
+        "Microsoft.WindowsStore",
+        "Microsoft.StorePurchaseApp",
+        "Microsoft.Edge",
+        "Microsoft.MicrosoftEdge.Stable",
+    };
+    for (size_t i = 0; i < sizeof protected_store_pkgs / sizeof protected_store_pkgs[0]; ++i) {
+        memset(&app, 0, sizeof app);
+        bloat_classify_package(protected_store_pkgs[i], false, false, &app);
+        CHECK(!app.in_catalog);
+        CHECK(app.tier == BLOAT_TIER_PROTECTED);
+        CHECK(app.presets == 0);
+    }
+
+    /* Built-in media/image codec extensions stay protected and out of the bloat catalog */
+    const char *codec_pkgs[] = {
+        "Microsoft.HEIFImageExtension",
+        "Microsoft.HEVCVideoExtension",
+        "Microsoft.VP9VideoExtensions",
+        "Microsoft.WebMediaExtensions",
+        "Microsoft.WebpImageExtension",
+        "Microsoft.AV1VideoExtension",
+        "Microsoft.RawImageExtension",
+        "Microsoft.MPEG2VideoExtension",
+    };
+    for (size_t i = 0; i < sizeof codec_pkgs / sizeof codec_pkgs[0]; ++i) {
+        memset(&app, 0, sizeof app);
+        bloat_classify_package(codec_pkgs[i], false, false, &app);
+        CHECK(!app.in_catalog);
+        CHECK(app.tier == BLOAT_TIER_PROTECTED);
+        CHECK(app.presets == 0);
+    }
+
+    memset(&app, 0, sizeof app);
+    bloat_classify_package("Mozilla.Firefox", false, false, &app);
+    CHECK(!app.in_catalog);
+    CHECK(app.presets == 0);
+
+    memset(&app, 0, sizeof app);
+    bloat_classify_package("Microsoft.BingNews", false, false, &app);
+    CHECK(app.in_catalog);
+    CHECK((app.presets & BLOAT_PRESET_RECOMMENDED) != 0);
+
+    /* Apps kept in list for manual removal, excluded from "Check Recommended" */
+    const char *kept_apps[] = {
+        "Microsoft.WindowsCalculator",
+        "Microsoft.WindowsCamera",
+        "Microsoft.WindowsNotepad",
+        "Microsoft.Paint",
+        "Microsoft.Windows.Photos",
+        "Microsoft.MicrosoftStickyNotes",
+        "Microsoft.PowerAutomateDesktop",
+        "Microsoft.ZuneMusic",
+        "Microsoft.YourPhone",
+        "MicrosoftWindows.CrossDevice",
+        "Microsoft.RemoteDesktop",
+        "MicrosoftCorporationII.Windows365",
+    };
+    for (size_t i = 0; i < sizeof kept_apps / sizeof kept_apps[0]; ++i) {
+        memset(&app, 0, sizeof app);
+        bloat_classify_package(kept_apps[i], false, false, &app);
+        CHECK(app.in_catalog);
+        CHECK(app.tier == BLOAT_TIER_OPTIONAL);
+        CHECK((app.presets & BLOAT_PRESET_RECOMMENDED) == 0);
+        CHECK((app.presets & BLOAT_PRESET_DEFAULT) == 0);
+    }
+
+    /* Key apps included in "Check Recommended" */
+    const char *rec_apps[] = {
+        "Clipchamp.Clipchamp",
+        "Microsoft.Windows.DevHome",
+        "Microsoft.BingSearch",
+        "Microsoft.OneDrive",
+        "Microsoft.OutlookForWindows",
+        "Microsoft.ScreenSketch",
+        "Microsoft.MSPaint",
+        "Microsoft.GetHelp",
+        "Microsoft.WindowsSoundRecorder",
+        "Microsoft.GamingApp",
+    };
+    for (size_t i = 0; i < sizeof rec_apps / sizeof rec_apps[0]; ++i) {
+        memset(&app, 0, sizeof app);
+        bloat_classify_package(rec_apps[i], false, false, &app);
+        CHECK(app.in_catalog);
+        CHECK((app.presets & BLOAT_PRESET_RECOMMENDED) != 0);
+    }
 }
 
 static void test_winget_list_merge(void) {
@@ -146,18 +235,16 @@ static void test_winget_list_merge(void) {
     bloat_app_list list;
     bloat_app_list_init(&list);
     size_t added = bloat_merge_winget_list(wg_sample, &list);
-    CHECK(added == 3);
-    CHECK(list.count == 3);
+    CHECK(added == 2);
+    CHECK(list.count == 2);
     CHECK(list.items[0].method == BLOAT_METHOD_WINGET);
     CHECK(strcmp(list.items[0].name, "Microsoft.OneDrive") == 0);
     CHECK(strcmp(list.items[1].name, "XP9CXNGPPJ97XX") == 0);
     CHECK(list.items[1].tier == BLOAT_TIER_RECOMMENDED);
-    CHECK(strcmp(list.items[2].name, "Microsoft.Edge") == 0);
-    CHECK(list.items[2].tier == BLOAT_TIER_CAUTION);
 
     /* Calling again should not duplicate */
     CHECK(bloat_merge_winget_list(wg_sample, &list) == 0);
-    CHECK(list.count == 3);
+    CHECK(list.count == 2);
     bloat_app_list_free(&list);
 
     /* Deduplicate XP9CXNGPPJ97XX if Microsoft.Copilot Appx is already present */
@@ -170,7 +257,7 @@ static void test_winget_list_merge(void) {
     bloat_app_list_push(&list, &existing);
 
     added = bloat_merge_winget_list(wg_sample, &list);
-    CHECK(added == 2); /* OneDrive + Edge only; Copilot deduplicated */
+    CHECK(added == 1); /* OneDrive only; Copilot deduplicated and Edge excluded */
     bloat_app_list_free(&list);
 }
 
@@ -206,40 +293,11 @@ static void test_appx_and_provisioned_json_parsing(void) {
     bloat_app_list_free(&list);
 }
 
-static void test_capabilities_parser_and_startup_approved(void) {
-    const char *caps_json =
-        "["
-        "{\"Name\":\"App.StepsRecorder~~~~0.0.1.0\",\"State\":\"Installed\"},"
-        "{\"Name\":\"Language.Basic~~~en-US~0.0.1.0\",\"State\":\"Installed\"},"
-        "{\"Name\":\"Browser.InternetExplorer~~~~0.0.11.0\",\"State\":\"NotPresent\"},"
-        "{\"Name\":\"Media.WindowsMediaPlayer~~~~0.0.12.0\",\"State\":\"Installed\"}"
-        "]";
-    bloat_feature_list feats;
-    bloat_feature_list_init(&feats);
-    CHECK(bloat_parse_capabilities_json(caps_json, &feats));
-    /* Language.* and NotPresent filtered out; StepsRecorder & WMP kept */
-    CHECK(feats.count == 2);
-    CHECK(feats.items[0].tier == BLOAT_TIER_RECOMMENDED);
-    CHECK(strcmp(feats.items[0].display_name, "Steps Recorder") == 0);
-    CHECK(strcmp(feats.items[1].display_name, "Windows Media Player (Legacy)") == 0);
-    bloat_feature_list_free(&feats);
-
-    /* StartupApproved 12-byte format */
-    uint8_t blob[12];
-    bloat_startup_approved_make(true, blob);
-    CHECK(bloat_startup_approved_is_enabled(blob, sizeof blob));
-    bloat_startup_approved_make(false, blob);
-    CHECK(!bloat_startup_approved_is_enabled(blob, sizeof blob));
-    /* Empty/missing defaults to enabled */
-    CHECK(bloat_startup_approved_is_enabled(NULL, 0));
-}
-
 int main(void) {
     test_identifier_sanitization();
     test_publisher_and_classification();
     test_winget_list_merge();
     test_appx_and_provisioned_json_parsing();
-    test_capabilities_parser_and_startup_approved();
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed.\n", failures);
         return 1;
