@@ -386,148 +386,80 @@ typedef enum {
     OP_EVAL_NOT_APPLICABLE,
 } op_eval_result;
 
-static op_eval_result eval_reg_subkeys_dword_op(const tweak_op *op) {
+static op_eval_result visit_reg_subkeys_dword(tweak_service *s, const tweak_op *op,
+                                              bool write, bool apply,
+                                              char *err_out, size_t err_cap) {
     if (!op || !op->subkey || !op->value_name) return OP_EVAL_NOT_MATCHED;
 
-    HKEY root = hive_to_hkey(op->hive);
     wchar_t *wsub = utf8_to_wide_alloc(op->subkey);
     wchar_t *wval = utf8_to_wide_alloc(op->value_name);
-    if (!wsub || !wval) {
-        free(wsub);
-        free(wval);
-        return OP_EVAL_NOT_MATCHED;
-    }
-
     HKEY parent = NULL;
-    LONG r = RegOpenKeyExW(root, wsub, 0, KEY_READ | KEY_WOW64_64KEY, &parent);
+    LONG r = (wsub && wval)
+        ? RegOpenKeyExW(hive_to_hkey(op->hive), wsub, 0,
+                        (write ? KEY_ENUMERATE_SUB_KEYS : KEY_READ) | KEY_WOW64_64KEY, &parent)
+        : ERROR_OUTOFMEMORY;
     free(wsub);
-    if (r == ERROR_FILE_NOT_FOUND) {
-        free(wval);
-        return OP_EVAL_NOT_APPLICABLE;
-    }
     if (r != ERROR_SUCCESS) {
         free(wval);
+        if (r == ERROR_FILE_NOT_FOUND) {
+            if (write) {
+                output_printf(s, "  \x1b[2m[INFO] %s\\%s not present — skipped.\x1b[0m\n",
+                              tweak_hive_label(op->hive), op->subkey);
+            }
+            return OP_EVAL_NOT_APPLICABLE;
+        }
+        if (write && err_out && err_cap > 0) snprintf(err_out, err_cap, "RegOpenKeyExW failed (%ld).", r);
         return OP_EVAL_NOT_MATCHED;
     }
 
-    size_t total_subkeys = 0;
-    size_t matched_subkeys = 0;
+    size_t total = 0, ok_count = 0;
+    LONG first_err = ERROR_SUCCESS;
+    REGSAM child_access = (write ? KEY_SET_VALUE : KEY_READ) | KEY_WOW64_64KEY;
+    DWORD target = apply ? (DWORD)op->apply_dword : (DWORD)op->revert_dword;
+
     for (DWORD idx = 0; ; ++idx) {
-        wchar_t child_name[260];
-        DWORD name_len = (DWORD)(sizeof child_name / sizeof child_name[0]);
-        LONG er = RegEnumKeyExW(parent, idx, child_name, &name_len, NULL, NULL, NULL, NULL);
+        wchar_t name[260];
+        DWORD nlen = (DWORD)(sizeof name / sizeof name[0]);
+        LONG er = RegEnumKeyExW(parent, idx, name, &nlen, NULL, NULL, NULL, NULL);
         if (er == ERROR_NO_MORE_ITEMS) break;
-        if (er != ERROR_SUCCESS) {
-            total_subkeys++;
-            break;
-        }
-        total_subkeys++;
+        total++;
+        if (er != ERROR_SUCCESS) { if (!first_err) first_err = er; break; }
 
         HKEY child = NULL;
-        if (RegOpenKeyExW(parent, child_name, 0, KEY_READ | KEY_WOW64_64KEY, &child) == ERROR_SUCCESS) {
+        LONG cr = RegOpenKeyExW(parent, name, 0, child_access, &child);
+        if (cr != ERROR_SUCCESS) { if (!first_err) first_err = cr; continue; }
+
+        if (write) {
+            LONG vr = RegSetValueExW(child, wval, 0, REG_DWORD, (const BYTE *)&target, sizeof target);
+            if (vr == ERROR_SUCCESS) ok_count++;
+            else if (!first_err) first_err = vr;
+        } else {
             DWORD v = 0, type = 0, sz = sizeof v;
             if (RegQueryValueExW(child, wval, NULL, &type, (LPBYTE)&v, &sz) == ERROR_SUCCESS &&
                 type == REG_DWORD && v == op->apply_dword) {
-                matched_subkeys++;
+                ok_count++;
             }
-            RegCloseKey(child);
-        }
-    }
-
-    RegCloseKey(parent);
-    free(wval);
-
-    if (total_subkeys == 0) return OP_EVAL_NOT_APPLICABLE;
-    return matched_subkeys == total_subkeys ? OP_EVAL_MATCHED : OP_EVAL_NOT_MATCHED;
-}
-
-static bool apply_reg_subkeys_dword_op(tweak_service *s, const tweak_op *op, bool apply,
-                                       char *err_out, size_t err_cap) {
-    if (!op || !op->subkey || !op->value_name) return false;
-
-    HKEY root = hive_to_hkey(op->hive);
-    wchar_t *wsub = utf8_to_wide_alloc(op->subkey);
-    wchar_t *wval = utf8_to_wide_alloc(op->value_name);
-    if (!wsub || !wval) {
-        free(wsub);
-        free(wval);
-        return false;
-    }
-
-    HKEY parent = NULL;
-    LONG r = RegOpenKeyExW(root, wsub, 0, KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY, &parent);
-    free(wsub);
-    if (r == ERROR_FILE_NOT_FOUND) {
-        free(wval);
-        output_printf(s, "  \x1b[2m[INFO] %s\\%s not present on this Windows build — skipped.\x1b[0m\n",
-                      tweak_hive_label(op->hive), op->subkey);
-        return true;
-    }
-    if (r != ERROR_SUCCESS) {
-        free(wval);
-        snprintf(err_out, err_cap, "RegOpenKeyExW failed (%ld).", r);
-        return false;
-    }
-
-    size_t updated = 0;
-    size_t failed = 0;
-    LONG first_err = ERROR_SUCCESS;
-
-    for (DWORD idx = 0; ; ++idx) {
-        wchar_t child_name[260];
-        DWORD name_len = (DWORD)(sizeof child_name / sizeof child_name[0]);
-        LONG er = RegEnumKeyExW(parent, idx, child_name, &name_len, NULL, NULL, NULL, NULL);
-        if (er == ERROR_NO_MORE_ITEMS) break;
-        if (er != ERROR_SUCCESS) {
-            failed++;
-            if (first_err == ERROR_SUCCESS) first_err = er;
-            break;
-        }
-
-        HKEY child = NULL;
-        LONG cr = RegOpenKeyExW(parent, child_name, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &child);
-        if (cr != ERROR_SUCCESS) {
-            failed++;
-            if (first_err == ERROR_SUCCESS) first_err = cr;
-            continue;
-        }
-
-        LONG vr = ERROR_SUCCESS;
-        if (!apply && !op->has_revert_value) {
-            vr = RegDeleteValueW(child, wval);
-            if (vr == ERROR_FILE_NOT_FOUND) vr = ERROR_SUCCESS;
-        } else {
-            DWORD v = apply ? (DWORD)op->apply_dword : (DWORD)op->revert_dword;
-            vr = RegSetValueExW(child, wval, 0, REG_DWORD, (const BYTE *)&v, sizeof v);
         }
         RegCloseKey(child);
-
-        if (vr == ERROR_SUCCESS) {
-            updated++;
-        } else {
-            failed++;
-            if (first_err == ERROR_SUCCESS) first_err = vr;
-        }
     }
 
     RegCloseKey(parent);
     free(wval);
 
-    if (updated == 0 && failed == 0) {
-        output_printf(s, "  \x1b[2m[INFO] No subkeys under %s\\%s — skipped.\x1b[0m\n",
-                      tweak_hive_label(op->hive), op->subkey);
-    } else if (updated > 0) {
-        output_printf(s, "  \x1b[2m[INFO] Updated %zu subkey%s under %s\\%s.\x1b[0m\n",
-                      updated, updated == 1 ? "" : "s",
-                      tweak_hive_label(op->hive), op->subkey);
+    if (!write) {
+        if (total == 0) return OP_EVAL_NOT_APPLICABLE;
+        return ok_count == total ? OP_EVAL_MATCHED : OP_EVAL_NOT_MATCHED;
     }
-
-    if (failed > 0) {
-        snprintf(err_out, err_cap, "Failed to update %zu subkey%s (error %ld).",
-                 failed, failed == 1 ? "" : "s", first_err);
-        return false;
+    if (ok_count < total) {
+        if (err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "Failed to update %zu subkey(s) (error %ld).",
+                     total - ok_count, first_err);
+        }
+        return OP_EVAL_NOT_MATCHED;
     }
-    return true;
+    output_printf(s, "  \x1b[2m[INFO] Updated %zu subkey(s) under %s\\%s.\x1b[0m\n",
+                  ok_count, tweak_hive_label(op->hive), op->subkey);
+    return OP_EVAL_MATCHED;
 }
 
 static op_eval_result eval_single_op(const tweak_op *op) {
@@ -538,7 +470,7 @@ static op_eval_result eval_single_op(const tweak_op *op) {
     }
 
     if (op->kind == TWEAK_OP_REG_SUBKEYS_DWORD) {
-        return eval_reg_subkeys_dword_op(op);
+        return visit_reg_subkeys_dword(NULL, op, false, true, NULL, 0);
     }
 
     if (op->kind == TWEAK_OP_POWER_HIGH_PERF) {
@@ -635,7 +567,7 @@ static bool apply_single_op(tweak_service *s, const tweak_op *op, bool apply, ch
     }
 
     if (op->kind == TWEAK_OP_REG_SUBKEYS_DWORD) {
-        return apply_reg_subkeys_dword_op(s, op, apply, err_out, err_cap);
+        return visit_reg_subkeys_dword(s, op, true, apply, err_out, err_cap) != OP_EVAL_NOT_MATCHED;
     }
 
     if (op->kind == TWEAK_OP_TELEMETRY_TASKS) {

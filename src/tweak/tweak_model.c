@@ -1431,14 +1431,9 @@ void tweak_format_op_summary(const tweak_op *op, bool for_apply, char *out, size
         return;
     }
     if (op->kind == TWEAK_OP_REG_SUBKEYS_DWORD) {
-        if (!for_apply && !op->has_revert_value) {
-            snprintf(out, cap, "Delete %s\\%s\\*\\%s",
-                     tweak_hive_label(op->hive), op->subkey, op->value_name);
-        } else {
-            uint32_t v = for_apply ? op->apply_dword : op->revert_dword;
-            snprintf(out, cap, "%s\\%s\\*\\%s = %u (DWORD, all subkeys)",
-                     tweak_hive_label(op->hive), op->subkey, op->value_name, (unsigned)v);
-        }
+        uint32_t v = for_apply ? op->apply_dword : op->revert_dword;
+        snprintf(out, cap, "%s\\%s\\*\\%s = %u (DWORD, all subkeys)",
+                 tweak_hive_label(op->hive), op->subkey, op->value_name, (unsigned)v);
         return;
     }
     if (op->kind == TWEAK_OP_REG_KEY_DEFAULT_EMPTY) {
