@@ -145,6 +145,7 @@ target_link_libraries(app_sysinfo PUBLIC app_chrome PRIVATE app_common yyjson se
 
 add_library(app_cleaner STATIC
     src/cleaner/cleaner_model.c
+    src/cleaner/cleaner_analyzer.c
     src/cleaner/cleaner_service.c
     src/cleaner/cleaner_page.c)
 target_include_directories(app_cleaner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/cleaner")
@@ -164,8 +165,15 @@ add_library(app_tweak STATIC
 target_include_directories(app_tweak PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/tweak")
 target_link_libraries(app_tweak PUBLIC app_chrome PRIVATE app_common yyjson advapi32 shell32 user32)
 
+add_library(app_repair STATIC
+    src/repair/repair_model.c
+    src/repair/repair_service.c
+    src/repair/repair_page.c)
+target_include_directories(app_repair PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/repair")
+target_link_libraries(app_repair PUBLIC app_chrome PRIVATE app_common yyjson advapi32 shell32)
+
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_apps app_tweak app_cleaner app_drivers app_bloat app_sysinfo app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_apps app_tweak app_cleaner app_drivers app_bloat app_repair app_sysinfo app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -246,6 +254,10 @@ if(BUILD_TESTING)
     add_executable(tweak_tests tests/tweak_tests.c)
     target_link_libraries(tweak_tests PRIVATE app_tweak app_common)
     add_test(NAME tweak_tests COMMAND tweak_tests)
+
+    add_executable(repair_tests tests/repair_tests.c)
+    target_link_libraries(repair_tests PRIVATE app_repair app_common)
+    add_test(NAME repair_tests COMMAND repair_tests)
 
     add_test(NAME window_smoke COMMAND ${CMAKE_COMMAND} -E env
         "CUI_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window-smoke.png"

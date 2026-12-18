@@ -24,9 +24,10 @@ Useful options:
 
 - **Apps** (`src/apps/`): Installed app inventory with local app icons, available updates, WinGet/Store discovery search, batch install/upgrade/uninstall queue, and live terminal output drawer.
 - **Tweak** (`src/tweak/`): 70+ categorized Privacy, AI, UI & Explorer, Performance, Gaming, and Network/Update tweaks (informed by `hellzerg/optimizer` and `Raphire/Win11Debloat`) with live Windows Registry, SCM service, NTFS, scheduled-task, and power-plan detection — including Copilot, Recall, Edge/Paint/Notepad AI, and telemetry scheduled tasks, presets (*Recommended*, *Privacy*, *Gaming*, *Minimal*, *Windows Defaults*), staged apply/discard review, one-click **Reinforce** policy re-application, automatic pre-change backup snapshot (`tweak-backup.json`), optional System Restore Point, Explorer restart helper, and JSON profile export/import (`Ctrl+S`).
-- **Cleaner** (`src/cleaner/`): Async disk space analysis and safe cleanup across User/Windows Temp, Recycle Bin, Windows Update & Delivery Optimization caches, DirectX/GPU shader caches, crash dumps, logs, browser caches, app caches, DISM component cleanup, and DNS cache — with path safety guards, reparse-point skipping, dry-run preview, 24h recent-file protection, and target folder inspection.
+- **Cleaner** (`src/cleaner/`): Async disk space analysis and safe cleanup across User/Windows Temp, Recycle Bin, Windows Update & Delivery Optimization caches, DirectX/GPU shader caches, crash dumps, logs, browser caches, app caches, DISM component cleanup, and DNS cache — plus an integrated **Disk Space Analyzer** folder-size drilldown with breadcrumb path bar, breakdown bar & treemap visualizations, largest-files finder, Explorer reveal, and safe Recycle Bin deletion.
 - **Drivers** (`src/drivers/`): PnP hardware & Driver Store inventory, Windows Update Agent (WUA) WHQL driver update scan and install, driver backup/restore/cleanup via `pnputil`, device inspector sheet with Hardware IDs & vendor download links, and restore-point integration.
 - **Remove Bloat** (`src/bloat/`): Preinstalled Appx & WinGet bloat scanner with 120+ Win11Debloat-informed rules across Microsoft promos, 3rd-party games, and OEM utilities (Acer, ASUS, Dell, HP, Lenovo, LG, MSI, Samsung), protected core runtimes & Windows Terminal, one-click *Default Bloat*, *OEM Bloat*, and *Xbox Apps* presets, hybrid Appx + WinGet removal (OneDrive, Copilot, Edge) with all-user deprovisioning, Windows Optional Capabilities removal, and reversible native Startup App toggles (`StartupApproved`).
+- **Repair** (`src/repair/`): Windows Repair & Maintenance hub for `sfc /scannow`, `DISM` (`CheckHealth`, `ScanHealth`, `RestoreHealth`, and combined DISM+SFC), Windows Update service/cache reset (`SoftwareDistribution` & `catroot2`), network stack reset (`ipconfig /flushdns`, DHCP release/renew, Winsock & TCP/IP reset), live UTF-16/UTF-8 terminal streaming, and a **System Restore Point Manager** (list, create, delete via `SRRemoveRestorePoint`, shadow storage quota, and native `rstrui.exe` launcher).
 - **System Info** (`src/sysinfo/`): Detailed OS, CPU, RAM DIMM, motherboard/BIOS, GPU, display, storage, network, and battery specs with live utilization telemetry, PawnIO hardware temperature sensors, global search (`Ctrl+F`), clipboard summary copy, and `.txt`/`.md`/`.json` report export (`Ctrl+S`).
 
 ## Project layout
@@ -39,16 +40,17 @@ resources/             Windows icon (app.png, app.ico, generate_icon.ps1) & vers
 src/
   apps/                WinGet parser, local icon cache, async queue, Apps page
   tweak/               Registry/power tweak catalog, live evaluator, backup/profile service, Tweak page
-  cleaner/             Cleanup targets & path guards, async scan/clean service, Cleaner page
+  cleaner/             Cleanup targets & path guards, Disk Space Analyzer drilldown, async service, Cleaner page
   drivers/             PnP/WUA/Driver Store model, service, and Drivers page
   bloat/               Appx/Capabilities/Startup model, curated bloat catalog, service, Remove Bloat page
+  repair/              SFC/DISM/WU/Network repair queue, System Restore Point manager, Repair page
   sysinfo/             Hardware/OS snapshot, PawnIO & thermal sensors, live telemetry, System Info page
   chrome/              Lifecycle, CLI parsing, Settings dialog, Command Palette, update checker
   common/              Shared string helpers, byte formatters, and System Restore Point runner
   log/                 Thread-safe, size-capped file logger & Windows crash handlers (`app_log_*`)
   settings/            JSON persistence, atomic writes, keybinding dispatch & conflicts
   platform/            Windows dark mode (DWM), window positioning, UAC elevation, WinHTTP update checks
-tests/                 Unit tests (`common`, `log`, `updater`, `actions`, `apps`, `tweak`, `cleaner`, `drivers`, `bloat`, `sysinfo`)
+tests/                 Unit tests (`common`, `log`, `updater`, `actions`, `apps`, `tweak`, `cleaner`, `drivers`, `bloat`, `repair`, `sysinfo`)
 ```
 
 ## App chrome & settings
@@ -56,7 +58,7 @@ tests/                 Unit tests (`common`, `log`, `updater`, `actions`, `apps`
 - **Menu bar & shortcuts**: **File**, **Edit**, **View**, and **Help** menus, **Ctrl+K** Command Palette (searchable across navigation and every tool's commands), **Ctrl+F** search focus on every page, **Ctrl+S** export on **System Info** and **Tweak**, **Ctrl+B** sidebar toggle, **Ctrl+,** Settings, **Ctrl+Q** quit, and **F11** fullscreen.
 - **General & Appearance settings**: Default startup page, automatic System Restore Point preference, silent WinGet default, auto-open output log, theme (**System** / **Light** / **Dark** with DWM dark titlebar), accent color, text scale (`85%`–`135%`), reduce motion, and rebindable keybindings.
 - **Persistence & Diagnostics**: Settings autosave atomically to `%LOCALAPPDATA%\WinKit\settings.json`; logs write to `app.log` (1 MiB rotating) alongside `settings.json` with Windows crash handlers; pre-change tweak backups save to `tweak-backup.json`.
-- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--page <apps|tweak|cleaner|drivers|bloat|system-info>`, `--settings <path>`, and `--software` (force software renderer).
+- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--page <apps|tweak|cleaner|drivers|bloat|repair|system-info>`, `--settings <path>`, and `--software` (force software renderer).
 
 ## Build and test
 

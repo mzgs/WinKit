@@ -1,5 +1,8 @@
 #include "cleaner_model.h"
+#include "cleaner_analyzer.h"
 #include "cleaner_service.h"
+#include "cleaner_page.h"
+#include <cui/cui.h>
 #include <windows.h>
 #include <direct.h>
 #include <process.h>
@@ -160,11 +163,161 @@ static void test_sandbox_scan_dryrun_and_clean(void) {
     _rmdir(sandbox);
 }
 
+static void test_analyzer_recycle_safety_guards(void) {
+    /* Must reject drive roots, OS roots, system folders, and user shell roots */
+    CHECK(!cleaner_is_safe_recycle_path(NULL));
+    CHECK(!cleaner_is_safe_recycle_path(""));
+    CHECK(!cleaner_is_safe_recycle_path("relative\\file.bin"));
+    CHECK(!cleaner_is_safe_recycle_path("\\\\server\\share\\file.bin"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Windows"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Windows\\System32"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Windows\\System32\\cmd.exe"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Windows\\WinSxS\\manifest"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Program Files"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Program Files (x86)"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\ProgramData"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Users"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Users\\Alice"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Users\\Alice\\Desktop"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Users\\Alice\\Downloads"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Users\\Alice\\AppData"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Users\\Alice\\AppData\\Local"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\pagefile.sys"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\hiberfil.sys"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\$Recycle.Bin\\S-1-5-21"));
+    CHECK(!cleaner_is_safe_recycle_path("C:\\Users\\Alice\\Downloads\\..\\Desktop"));
+
+    /* Specific user files/subfolders inside Downloads/Videos/Projects ARE allowed */
+    CHECK(cleaner_is_safe_recycle_path("C:\\Users\\Alice\\Downloads\\big-installer.iso"));
+    CHECK(cleaner_is_safe_recycle_path("C:\\Users\\Alice\\Videos\\old_capture"));
+    CHECK(cleaner_is_safe_recycle_path("D:\\Games\\OldGame"));
+    CHECK(cleaner_is_safe_recycle_path("C:\\Users\\Alice\\AppData\\Local\\SomeCache"));
+}
+
+static void test_analyzer_sandbox_tree_and_drilldown(void) {
+    char temp_base[MAX_PATH] = { 0 };
+    DWORD n = GetTempPathA(sizeof temp_base, temp_base);
+    CHECK(n > 0 && n < sizeof temp_base);
+
+    char root[512], dir_a[544], dir_b[544], dir_a_sub[580];
+    snprintf(root, sizeof root, "%swinkit_analyzer_test_%d", temp_base, (int)_getpid());
+    snprintf(dir_a, sizeof dir_a, "%s\\Alpha", root);
+    snprintf(dir_b, sizeof dir_b, "%s\\Beta", root);
+    snprintf(dir_a_sub, sizeof dir_a_sub, "%s\\Nested", dir_a);
+
+    CHECK(_mkdir(root) == 0);
+    CHECK(_mkdir(dir_a) == 0);
+    CHECK(_mkdir(dir_b) == 0);
+    CHECK(_mkdir(dir_a_sub) == 0);
+
+    char f_root[580], f_a[580], f_a_sub[620], f_b[580];
+    snprintf(f_root, sizeof f_root, "%s\\root.dat", root);
+    snprintf(f_a, sizeof f_a, "%s\\a.bin", dir_a);
+    snprintf(f_a_sub, sizeof f_a_sub, "%s\\huge.bin", dir_a_sub);
+    snprintf(f_b, sizeof f_b, "%s\\b.bin", dir_b);
+
+    CHECK(write_bytes(f_root, 100));
+    CHECK(write_bytes(f_a, 300));
+    CHECK(write_bytes(f_a_sub, 1200));
+    CHECK(write_bytes(f_b, 400));
+
+    cleaner_disk_tree tree;
+    cleaner_disk_tree_init(&tree);
+    CHECK(cleaner_analyzer_scan_sync(root, NULL, &tree));
+    CHECK(!tree.cancelled);
+    CHECK(tree.total_bytes == 2000);
+    CHECK(tree.total_files == 4);
+    CHECK(tree.total_dirs == 3);
+    CHECK(tree.node_count == 4); /* root + Alpha + Nested + Beta */
+    CHECK(tree.top_file_count == 4);
+    CHECK(tree.top_files[0].size_bytes == 1200);
+    CHECK(strcmp(tree.top_files[0].name, "huge.bin") == 0);
+
+    /* List root children: Alpha (1500), Beta (400), root.dat (100) */
+    cleaner_analyzer_entry_list entries;
+    cleaner_analyzer_entry_list_init(&entries);
+    cleaner_analyzer_node_info info;
+    CHECK(cleaner_disk_tree_list_children(&tree, 0, &entries, &info));
+    CHECK(info.valid);
+    CHECK(info.size_bytes == 2000);
+    CHECK(entries.count == 3);
+
+    int alpha_idx = -1;
+    bool saw_root_file = false;
+    for (size_t i = 0; i < entries.count; ++i) {
+        if (entries.items[i].is_dir && strcmp(entries.items[i].name, "Alpha") == 0) {
+            CHECK(entries.items[i].size_bytes == 1500);
+            CHECK(entries.items[i].file_count == 2);
+            alpha_idx = entries.items[i].tree_node_index;
+        }
+        if (!entries.items[i].is_dir && strcmp(entries.items[i].name, "root.dat") == 0) {
+            CHECK(entries.items[i].size_bytes == 100);
+            saw_root_file = true;
+        }
+    }
+    CHECK(alpha_idx > 0);
+    CHECK(saw_root_file);
+
+    /* Drill into Alpha: Nested (1200) + a.bin (300) */
+    char built[512];
+    CHECK(cleaner_disk_tree_build_path(&tree, alpha_idx, built, sizeof built));
+    CHECK(cleaner_str_eq_ci(built, dir_a));
+
+    CHECK(cleaner_disk_tree_list_children(&tree, alpha_idx, &entries, &info));
+    CHECK(info.parent_index == 0);
+    CHECK(info.size_bytes == 1500);
+    CHECK(entries.count == 2);
+
+    cleaner_analyzer_entry_list_free(&entries);
+    cleaner_disk_tree_free(&tree);
+
+    /* Cleanup temp sandbox */
+    remove(f_a_sub);
+    remove(f_a);
+    remove(f_b);
+    remove(f_root);
+    _rmdir(dir_a_sub);
+    _rmdir(dir_a);
+    _rmdir(dir_b);
+    _rmdir(root);
+}
+
+static void test_cleaner_page_headless_render(void) {
+    cleaner_page_state page;
+    cleaner_page_init(&page, true);
+
+    cui_ctx *ui = cui_create(NULL);
+    CHECK(ui != NULL);
+    cui_set_reduced_motion(ui, true);
+
+    static const float widths[] = { 1000.0f, 520.0f };
+    static const cui_theme_mode themes[] = { CUI_THEME_LIGHT, CUI_THEME_DARK };
+    for (int t = 0; t < 2; ++t) {
+        cui_set_theme(ui, themes[t]);
+        for (int w = 0; w < 2; ++w) {
+            cui_set_viewport(ui, widths[w], 700.0f, 1.0f);
+            for (int tab = 0; tab < CLEANER_TAB_COUNT; ++tab) {
+                page.active_tab = tab;
+                cui_begin_frame(ui, 1.0f / 60.0f);
+                cleaner_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+                cui_end_frame(ui);
+            }
+        }
+    }
+
+    cui_destroy(ui);
+    cleaner_page_shutdown(&page);
+}
+
 int main(void) {
     test_path_safety_guards();
     test_wildcard_and_formatting();
     test_default_targets();
     test_sandbox_scan_dryrun_and_clean();
+    test_analyzer_recycle_safety_guards();
+    test_analyzer_sandbox_tree_and_drilldown();
+    test_cleaner_page_headless_render();
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed.\n", failures);
         return 1;
