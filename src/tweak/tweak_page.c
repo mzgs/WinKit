@@ -24,23 +24,6 @@ static void reset_desired_to_live(tweak_page_state *page) {
     page->desired_initialized = true;
 }
 
-static void stage_preset(tweak_page_state *page, uint32_t preset_bit) {
-    if (!page) return;
-    for (size_t i = 0; i < page->item_count; ++i) {
-        const tweak_def *def = tweak_catalog_get(i);
-        if (!def) continue;
-        if (preset_bit == 0) {
-            /* Windows Defaults: stage all tweaks off (or only those currently applied/partial) */
-            page->desired[i] = false;
-        } else if (def->presets & preset_bit) {
-            if (!def->needs_admin || page->status.is_admin) {
-                page->desired[i] = true;
-            }
-        }
-    }
-    page->desired_initialized = true;
-}
-
 void tweak_page_trigger_export(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome) {
     if (!page || !ui) return;
     char path[1024] = { 0 };
@@ -470,72 +453,6 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
         /* Body */
         cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
                    .pad_x = pad_x, .pad_top = 12, .pad_bottom = 12, .gap = 10) {
-            /* Presets & Backup strip */
-            cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 8, .gap = 8, .radius = 8,
-                    .bg = CUI_COLOR_SURFACE, .border = 1, .border_color = CUI_COLOR_BORDER_SUBTLE,
-                    .align = CUI_ALIGN_CENTER, .wrap = true) {
-                cui_text(ui, "Presets:", .font = CUI_FONT_MEDIUM, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
-                if (cui_button(ui, "Recommended", .icon = CUI_ICON_SPARKLES,
-                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM, .disabled = busy,
-                               .tooltip = "Stage safe privacy, Explorer, Long Paths, and responsiveness tweaks")) {
-                    stage_preset(page, TWEAK_PRESET_RECOMMENDED);
-                }
-                if (cui_button(ui, "Privacy", .icon = CUI_ICON_SHIELD,
-                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM, .disabled = busy,
-                               .tooltip = "Stage Windows, telemetry service, and browser privacy hardening tweaks")) {
-                    stage_preset(page, TWEAK_PRESET_PRIVACY);
-                }
-                if (cui_button(ui, "Gaming", .icon = CUI_ICON_ROCKET,
-                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM, .disabled = busy,
-                               .tooltip = "Stage MMCSS priority, Game DVR off, FSE, input, and low-latency tweaks")) {
-                    stage_preset(page, TWEAK_PRESET_GAMING);
-                }
-                if (cui_button(ui, "Minimal", .icon = CUI_ICON_LAYERS,
-                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM, .disabled = busy,
-                               .tooltip = "Stage clean taskbar, privacy, and low-overhead visuals")) {
-                    stage_preset(page, TWEAK_PRESET_MINIMAL);
-                }
-                if (cui_button(ui, "Windows Defaults", .icon = CUI_ICON_ROTATE_CCW,
-                               .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM, .disabled = busy,
-                               .tooltip = "Stage reverting all tweaks back to stock Windows defaults")) {
-                    stage_preset(page, 0);
-                }
-
-                cui_spacer(ui);
-
-                if (page->status.partial_count > 0) {
-                    char rf_lbl[48];
-                    snprintf(rf_lbl, sizeof rf_lbl, "Reinforce (%zu)###twk-reinforce",
-                             page->status.partial_count);
-                    cui_push_disabled(ui, busy);
-                    if (cui_confirm_button(ui, rf_lbl, .confirm_label = "Confirm Reinforce",
-                                           .icon = CUI_ICON_SHIELD, .variant = CUI_BUTTON_SECONDARY,
-                                           .size = CUI_SIZE_SM)) {
-                        if (tweak_service_request_reinforce(page->service) && page->auto_open_log) {
-                            page->drawer_open = true;
-                        }
-                    }
-                    cui_pop_disabled(ui);
-                }
-                if (page->status.has_backup) {
-                    cui_push_disabled(ui, busy);
-                    if (cui_confirm_button(ui, "Restore Backup", .confirm_label = "Confirm Restore",
-                                           .icon = CUI_ICON_HISTORY, .variant = CUI_BUTTON_GHOST,
-                                           .size = CUI_SIZE_SM)) {
-                        if (tweak_service_request_restore_backup(page->service) && page->auto_open_log) {
-                            page->drawer_open = true;
-                        }
-                    }
-                    cui_pop_disabled(ui);
-                }
-                char stat_badge[48];
-                snprintf(stat_badge, sizeof stat_badge, "%zu / %zu Applied",
-                         page->status.applied_count, page->item_count);
-                cui_badge(ui, stat_badge,
-                          .tone = page->status.applied_count > 0 ? CUI_TONE_ACCENT : CUI_TONE_NEUTRAL,
-                          .size = CUI_SIZE_SM);
-            }
-
             /* Explorer / Reboot banners */
             if (page->status.explorer_restart_recommended && !page->explorer_banner_dismissed) {
                 cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 8, .gap = 10, .radius = 8,
@@ -603,7 +520,7 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                 }
             }
 
-            /* Search & Filter Toolbar */
+            /* Search, Filter & Status Toolbar */
             cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
                 cui_box(ui, .width = CUI_FILL, .min_width = narrow ? 160.0f : 200.0f) {
                     cui_search(ui, "tweak-search", page->filter, sizeof page->filter,
@@ -616,6 +533,37 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                 }
                 static const char *const st_filters[] = { "All", "Applied", "Pending", "Safe Only" };
                 cui_segmented(ui, "tweak-state-filter", st_filters, 4, &page->state_filter, .size = CUI_SIZE_SM);
+                if (page->status.partial_count > 0) {
+                    char rf_lbl[48];
+                    snprintf(rf_lbl, sizeof rf_lbl, "Reinforce (%zu)###twk-reinforce",
+                             page->status.partial_count);
+                    cui_push_disabled(ui, busy);
+                    if (cui_confirm_button(ui, rf_lbl, .confirm_label = "Confirm Reinforce",
+                                           .icon = CUI_ICON_SHIELD, .variant = CUI_BUTTON_SECONDARY,
+                                           .size = CUI_SIZE_SM)) {
+                        if (tweak_service_request_reinforce(page->service) && page->auto_open_log) {
+                            page->drawer_open = true;
+                        }
+                    }
+                    cui_pop_disabled(ui);
+                }
+                if (page->status.has_backup) {
+                    cui_push_disabled(ui, busy);
+                    if (cui_confirm_button(ui, "Restore Backup", .confirm_label = "Confirm Restore",
+                                           .icon = CUI_ICON_HISTORY, .variant = CUI_BUTTON_GHOST,
+                                           .size = CUI_SIZE_SM)) {
+                        if (tweak_service_request_restore_backup(page->service) && page->auto_open_log) {
+                            page->drawer_open = true;
+                        }
+                    }
+                    cui_pop_disabled(ui);
+                }
+                char stat_badge[48];
+                snprintf(stat_badge, sizeof stat_badge, "%zu / %zu Applied",
+                         page->status.applied_count, page->item_count);
+                cui_badge(ui, stat_badge,
+                          .tone = page->status.applied_count > 0 ? CUI_TONE_ACCENT : CUI_TONE_NEUTRAL,
+                          .size = CUI_SIZE_SM);
             }
 
             /* Tweak list */
@@ -758,12 +706,6 @@ static void cmd_tweak_reinforce(cui_ctx *ui, void *user) {
     }
 }
 
-static void cmd_tweak_preset_privacy(cui_ctx *ui, void *user) {
-    (void)ui;
-    tweak_page_state *page = user;
-    if (page) stage_preset(page, TWEAK_PRESET_PRIVACY);
-}
-
 static void cmd_tweak_toggle_log(cui_ctx *ui, void *user) {
     (void)ui;
     tweak_page_state *page = user;
@@ -777,13 +719,6 @@ void tweak_page_provide_palette_commands(tweak_page_state *page, app_palette_bui
         .icon = CUI_ICON_REFRESH_CW,
         .group = "Tweak",
         .on_trigger = cmd_tweak_rescan,
-        .user = page,
-    });
-    app_palette_add(builder, &(app_palette_command){
-        .title = "Tweak: Stage Privacy Hardening Preset",
-        .icon = CUI_ICON_SHIELD,
-        .group = "Tweak",
-        .on_trigger = cmd_tweak_preset_privacy,
         .user = page,
     });
     app_palette_add(builder, &(app_palette_command){
