@@ -373,6 +373,36 @@ static bool enqueue_single_app_removal(tweak_page_state *page, const bloat_app *
                                             NULL);
 }
 
+static size_t check_all_recommended(tweak_page_state *page) {
+    if (!page) return 0;
+    size_t newly_checked = 0;
+
+    for (size_t i = 0; i < page->item_count; ++i) {
+        const tweak_def *def = tweak_catalog_get(i);
+        if (!def) continue;
+        if (def->needs_admin && !page->status.is_admin) continue;
+        if ((def->presets & TWEAK_PRESET_RECOMMENDED) && !page->desired[i]) {
+            page->desired[i] = true;
+            page->desired_initialized = true;
+            newly_checked++;
+        }
+    }
+
+    bool apps_queue_busy = page->bloat_status.queue_running || page->bloat_status.queued_count > 0;
+    if (page->bloat_status.apps_loaded && !apps_queue_busy &&
+        ensure_bool_array(&page->bloat_sel, &page->bloat_sel_cap, page->bloat_apps.count)) {
+        for (size_t i = 0; i < page->bloat_apps.count; ++i) {
+            const bloat_app *a = &page->bloat_apps.items[i];
+            if (is_app_removable(a) && (a->presets & BLOAT_PRESET_RECOMMENDED) && !page->bloat_sel[i]) {
+                page->bloat_sel[i] = true;
+                newly_checked++;
+            }
+        }
+    }
+
+    return newly_checked;
+}
+
 static void apply_staged_changes(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome) {
     if (!page) return;
 
@@ -1169,6 +1199,16 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                           .tone = page->status.applied_count > 0 ? CUI_TONE_ACCENT : CUI_TONE_NEUTRAL,
                           .size = CUI_SIZE_SM);
 
+                if (cui_icon_button(ui, CUI_ICON_SPARKLES, .size = CUI_SIZE_SM,
+                                    .disabled = apply_busy,
+                                    .tooltip = "Check all recommended tweaks & apps")) {
+                    if (check_all_recommended(page) == 0 && chrome) {
+                        app_chrome_notify(chrome, ui,
+                                          "All recommended tweaks and apps are already selected.",
+                                          CUI_TONE_INFO);
+                    }
+                }
+
                 if (cui_icon_button(ui, CUI_ICON_SLIDERS_HORIZONTAL, .size = CUI_SIZE_SM,
                                     .tooltip = "Tweak & app removal options")) {
                     cui_popover_toggle(ui, "tweak-options-popover");
@@ -1519,6 +1559,12 @@ static void cmd_tweak_rescan(cui_ctx *ui, void *user) {
     if (page->bloat_service) bloat_service_request_apps_scan(page->bloat_service);
 }
 
+static void cmd_tweak_check_all_rec(cui_ctx *ui, void *user) {
+    (void)ui;
+    tweak_page_state *page = user;
+    if (page) check_all_recommended(page);
+}
+
 static void cmd_tweak_select_bloat(cui_ctx *ui, void *user) {
     (void)ui;
     tweak_page_state *page = user;
@@ -1550,6 +1596,13 @@ void tweak_page_provide_palette_commands(tweak_page_state *page, app_palette_bui
         .icon = CUI_ICON_REFRESH_CW,
         .group = "Tweak",
         .on_trigger = cmd_tweak_rescan,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Tweak: Check All Recommended",
+        .icon = CUI_ICON_SPARKLES,
+        .group = "Tweak",
+        .on_trigger = cmd_tweak_check_all_rec,
         .user = page,
     });
     app_palette_add(builder, &(app_palette_command){

@@ -786,7 +786,7 @@ static const tweak_def k_tweaks[] = {
         "disable_telemetry_services", "Disable Telemetry Services (DiagTrack & WAP Push)",
         "Stops and disables DiagTrack, dmwappushservice, Diagnostics Hub, SQMLogger, and AppCompat inventory.",
         TWEAK_CAT_PRIVACY, TWEAK_RISK_ADVANCED,
-        TWEAK_PRESET_PRIVACY,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_telemetry_services)
     },
     {
@@ -821,7 +821,7 @@ static const tweak_def k_tweaks[] = {
         "disable_cloud_clipboard", "Disable Cloud Clipboard & Cross-Device Sync",
         "Disables clipboard history and prevents clipboard items from syncing across Microsoft accounts.",
         TWEAK_CAT_PRIVACY, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_PRIVACY,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_cloud_clipboard)
     },
     {
@@ -835,7 +835,7 @@ static const tweak_def k_tweaks[] = {
         "disable_location_tracking", "Disable Location Tracking & Find My Device",
         "Blocks Windows location services, location scripting, and Find My Device reporting via policy.",
         TWEAK_CAT_PRIVACY, TWEAK_RISK_ADVANCED,
-        0,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_location_tracking)
     },
     {
@@ -863,28 +863,28 @@ static const tweak_def k_tweaks[] = {
         "disable_chrome_telemetry", "Disable Google Chrome Telemetry & Reporter",
         "Disables Chrome metrics reporting, feedback prompts, and the Chrome Software Reporter background scanner.",
         TWEAK_CAT_PRIVACY, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_PRIVACY,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_chrome_telemetry)
     },
     {
         "disable_firefox_telemetry", "Disable Mozilla Firefox Telemetry",
         "Turns off Firefox telemetry and the background Default Browser Agent via Mozilla enterprise policy.",
         TWEAK_CAT_PRIVACY, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_PRIVACY,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_firefox_telemetry)
     },
     {
         "disable_vs_telemetry", "Disable Visual Studio Telemetry",
         "Disables Visual Studio telemetry opt-in, SQM reporting, and feedback screenshot/email dialogs.",
         TWEAK_CAT_PRIVACY, TWEAK_RISK_SAFE,
-        0,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_vs_telemetry)
     },
     {
         "disable_nvidia_telemetry", "Disable NVIDIA Telemetry Container Service",
         "Stops and disables NvTelemetryContainer if an NVIDIA driver is installed (safe no-op on AMD/Intel GPUs).",
         TWEAK_CAT_PRIVACY, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_PRIVACY,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_nvidia_telemetry)
     },
 
@@ -907,7 +907,7 @@ static const tweak_def k_tweaks[] = {
         "disable_ai_svc", "Stop Windows AI Fabric Service Auto-Start",
         "Sets Windows AI Fabric Service (WSAIFabricSvc) startup to Manual instead of Automatic (safe no-op if absent).",
         TWEAK_CAT_AI, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_MINIMAL | TWEAK_PRESET_PRIVACY,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_MINIMAL | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_ai_svc)
     },
     {
@@ -921,14 +921,14 @@ static const tweak_def k_tweaks[] = {
         "disable_paint_ai", "Disable Paint AI Features",
         "Disables Cocreator, Generative Fill, Image Creator, Generative Erase, and Remove Background in Windows Paint.",
         TWEAK_CAT_AI, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_PRIVACY,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_paint_ai)
     },
     {
         "disable_notepad_ai", "Disable Notepad AI Features",
         "Disables Rewrite / Copilot AI features inside Windows 11 Notepad via WindowsNotepad policy.",
         TWEAK_CAT_AI, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_PRIVACY,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_notepad_ai)
     },
 
@@ -937,7 +937,7 @@ static const tweak_def k_tweaks[] = {
         "show_file_extensions", "Show File Extensions",
         "Always display file name extensions (.exe, .txt, .json) in File Explorer.",
         TWEAK_CAT_UI, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_GAMING | TWEAK_PRESET_MINIMAL,
+        TWEAK_PRESET_GAMING | TWEAK_PRESET_MINIMAL,
         false, false, false, TWEAK_OPS(op_show_file_ext)
     },
     {
@@ -965,7 +965,7 @@ static const tweak_def k_tweaks[] = {
         "disable_quick_access_history", "Hide Recent Files & Enable Detailed File Copy",
         "Hides Quick Access recent/frequent files and OneDrive ads, and always expands the file copy speed graph.",
         TWEAK_CAT_UI, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_PRIVACY,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         false, false, false, TWEAK_OPS(op_quick_access_history)
     },
     {
@@ -1163,7 +1163,7 @@ static const tweak_def k_tweaks[] = {
         "disable_fax_service", "Disable Legacy Fax Service",
         "Stops and disables the unused Windows Fax background service.",
         TWEAK_CAT_PERFORMANCE, TWEAK_RISK_SAFE,
-        0,
+        TWEAK_PRESET_RECOMMENDED,
         true, false, false, TWEAK_OPS(op_disable_fax_service)
     },
 
@@ -1214,7 +1214,7 @@ static const tweak_def k_tweaks[] = {
         "disable_gamebar_tips", "Disable Game Bar Popups & Tips",
         "Suppresses \"Press Win+G to open Game Bar\" startup banners when launching games.",
         TWEAK_CAT_GAMING, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_GAMING,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_GAMING,
         false, false, false, TWEAK_OPS(op_gamebar_tips)
     },
     {
@@ -1258,7 +1258,7 @@ static const tweak_def k_tweaks[] = {
         "disable_store_auto_updates", "Disable Store Auto-Updates & Silent Installs",
         "Stops Microsoft Store from silently installing promoted apps or auto-updating apps in the background.",
         TWEAK_CAT_NETWORK, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_PRIVACY,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_store_auto_updates)
     },
     {

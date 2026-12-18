@@ -124,10 +124,17 @@ static void test_catalog_integrity(void) {
         CHECK(tweak_catalog_find(must_exist[i]) >= 0);
     }
 
+    /* All Privacy & Telemetry and AI Features tweaks are included in the Recommended preset */
+    for (size_t i = 0; i < n; ++i) {
+        const tweak_def *d = tweak_catalog_get(i);
+        if (d && (d->category == TWEAK_CAT_PRIVACY || d->category == TWEAK_CAT_AI)) {
+            CHECK((d->presets & TWEAK_PRESET_RECOMMENDED) != 0);
+        }
+    }
+
     /* High-impact / security-tradeoff tweaks stay Advanced & out of Recommended preset */
     const char *adv_only[] = {
         "disable_vbs",
-        "disable_location_tracking",
         "disable_modern_standby",
         "disable_auto_updates_notify",
         "disable_superfetch",
