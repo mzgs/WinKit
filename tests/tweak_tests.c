@@ -22,7 +22,7 @@ static void test_catalog_integrity(void) {
 
     size_t cat_counts[TWEAK_CAT_COUNT] = { 0 };
     size_t preset_rec = 0, preset_gaming = 0, preset_minimal = 0, preset_privacy = 0;
-    size_t svc_ops = 0, fsutil_ops = 0, task_ops = 0;
+    size_t svc_ops = 0, fsutil_ops = 0, task_ops = 0, fw_ops = 0;
 
     for (size_t i = 0; i < n; ++i) {
         const tweak_def *d = tweak_catalog_get(i);
@@ -53,6 +53,9 @@ static void test_catalog_integrity(void) {
             } else if (op->kind == TWEAK_OP_TELEMETRY_TASKS) {
                 task_ops++;
                 CHECK(d->needs_admin);
+            } else if (op->kind == TWEAK_OP_FIREWALL_RULE_GROUP) {
+                fw_ops++;
+                CHECK(d->needs_admin);
             } else if (op->kind != TWEAK_OP_POWER_HIGH_PERF && op->hive == TWEAK_HIVE_HKLM) {
                 CHECK(d->needs_admin);
             }
@@ -61,14 +64,29 @@ static void test_catalog_integrity(void) {
             CHECK(buf[0] != '\0');
             if (op->kind == TWEAK_OP_SERVICE_START) {
                 CHECK(strstr(buf, "Service \"") != NULL);
+            } else if (op->kind == TWEAK_OP_FIREWALL_RULE_GROUP) {
+                CHECK(strstr(buf, "Firewall rule group \"") != NULL);
             }
             tweak_format_op_summary(op, false, buf, sizeof buf);
             CHECK(buf[0] != '\0');
         }
 
-        /* Unique IDs */
+        /* Unique IDs & disjoint registry values across catalog */
         for (size_t j = i + 1; j < n; ++j) {
-            CHECK(!tweak_str_eq_ci(d->id, tweak_catalog_get(j)->id));
+            const tweak_def *o = tweak_catalog_get(j);
+            CHECK(!tweak_str_eq_ci(d->id, o->id));
+            for (size_t a = 0; a < d->op_count; ++a) {
+                const tweak_op *oa = &d->ops[a];
+                if (oa->kind != TWEAK_OP_REG_DWORD && oa->kind != TWEAK_OP_REG_SZ) continue;
+                for (size_t b = 0; b < o->op_count; ++b) {
+                    const tweak_op *ob = &o->ops[b];
+                    if (ob->kind != TWEAK_OP_REG_DWORD && ob->kind != TWEAK_OP_REG_SZ) continue;
+                    bool same_reg = (oa->hive == ob->hive) &&
+                                    tweak_str_eq_ci(oa->subkey, ob->subkey) &&
+                                    tweak_str_eq_ci(oa->value_name, ob->value_name);
+                    CHECK(!same_reg);
+                }
+            }
         }
     }
 
@@ -82,6 +100,7 @@ static void test_catalog_integrity(void) {
     CHECK(svc_ops >= 9);
     CHECK(fsutil_ops >= 1);
     CHECK(task_ops == 1);
+    CHECK(fw_ops >= 1);
     CHECK(cat_counts[TWEAK_CAT_AI] >= 6);
 
     /* Telemetry scheduled tasks table */
@@ -122,6 +141,12 @@ static void test_catalog_integrity(void) {
         "enable_utc_time",
         "disable_modern_standby",
         "show_all_tray_icons",
+        "hide_edge_first_run",
+        "disable_edge_startup_boost",
+        "allow_powershell_scripts",
+        "disable_uac",
+        "disable_smartscreen",
+        "enable_rdp",
     };
     for (size_t i = 0; i < sizeof must_exist / sizeof must_exist[0]; ++i) {
         CHECK(tweak_catalog_find(must_exist[i]) >= 0);
@@ -135,6 +160,16 @@ static void test_catalog_integrity(void) {
         CHECK(strstr(sum, "NotifyIconSettings\\*\\IsPromoted = 1") != NULL);
     }
 
+    const tweak_def *rdp = tweak_catalog_get((size_t)tweak_catalog_find("enable_rdp"));
+    CHECK(rdp && rdp->op_count == 2 && rdp->ops[1].kind == TWEAK_OP_FIREWALL_RULE_GROUP);
+    if (rdp && rdp->op_count == 2) {
+        char sum[320];
+        tweak_format_op_summary(&rdp->ops[1], true, sum, sizeof sum);
+        CHECK(strstr(sum, "Remote Desktop") != NULL && strstr(sum, "Enable") != NULL);
+        tweak_format_op_summary(&rdp->ops[1], false, sum, sizeof sum);
+        CHECK(strstr(sum, "Disable") != NULL);
+    }
+
     /* All Privacy & Telemetry and AI Features tweaks are included in the Recommended preset */
     for (size_t i = 0; i < n; ++i) {
         const tweak_def *d = tweak_catalog_get(i);
@@ -143,7 +178,7 @@ static void test_catalog_integrity(void) {
         }
     }
 
-    /* High-impact / security-tradeoff tweaks stay Advanced & out of Recommended preset */
+    /* High-impact tweaks that stay Advanced & out of Recommended preset */
     const char *adv_only[] = {
         "disable_vbs",
         "disable_modern_standby",
@@ -158,6 +193,26 @@ static void test_catalog_integrity(void) {
             const tweak_def *d = tweak_catalog_get((size_t)idx);
             CHECK(d->risk == TWEAK_RISK_ADVANCED);
             CHECK((d->presets & TWEAK_PRESET_RECOMMENDED) == 0);
+        }
+    }
+
+    /* Requested system, Edge, and NTFS tweaks are included in Recommended */
+    const char *in_recommended[] = {
+        "disable_uac",
+        "disable_smartscreen",
+        "enable_rdp",
+        "allow_powershell_scripts",
+        "disable_ntfs_timestamp",
+        "disable_start_suggestions",
+        "hide_edge_first_run",
+        "disable_edge_startup_boost",
+    };
+    for (size_t i = 0; i < sizeof in_recommended / sizeof in_recommended[0]; ++i) {
+        int idx = tweak_catalog_find(in_recommended[i]);
+        CHECK(idx >= 0);
+        if (idx >= 0) {
+            const tweak_def *d = tweak_catalog_get((size_t)idx);
+            CHECK((d->presets & TWEAK_PRESET_RECOMMENDED) != 0);
         }
     }
 }
@@ -267,6 +322,35 @@ static void test_reg_subkeys_dword_live(void) {
     CHECK(RegDeleteTreeW(HKEY_CURRENT_USER, root_w) == ERROR_SUCCESS);
 }
 
+static void test_firewall_rule_group_eval(void) {
+    tweak_op op_want_on = {
+        TWEAK_OP_FIREWALL_RULE_GROUP, TWEAK_HIVE_HKLM,
+        "@FirewallAPI.dll,-999999", "WinKit Missing Group", 1, 0, NULL, NULL, true
+    };
+    tweak_def def_on = {
+        "test_fw_on", "Test FW On", "Test", TWEAK_CAT_NETWORK, TWEAK_RISK_ADVANCED, 0,
+        true, false, false, &op_want_on, 1
+    };
+    CHECK(tweak_service_evaluate_def(&def_on) == TWEAK_STATE_DEFAULT);
+
+    tweak_op op_want_off = {
+        TWEAK_OP_FIREWALL_RULE_GROUP, TWEAK_HIVE_HKLM,
+        "@FirewallAPI.dll,-999999", "WinKit Missing Group", 0, 1, NULL, NULL, true
+    };
+    tweak_def def_off = {
+        "test_fw_off", "Test FW Off", "Test", TWEAK_CAT_NETWORK, TWEAK_RISK_ADVANCED, 0,
+        true, false, false, &op_want_off, 1
+    };
+    CHECK(tweak_service_evaluate_def(&def_off) == TWEAK_STATE_APPLIED);
+
+    const tweak_def *rdp = tweak_catalog_get((size_t)tweak_catalog_find("enable_rdp"));
+    CHECK(rdp != NULL);
+    if (rdp) {
+        tweak_state st = tweak_service_evaluate_def(rdp);
+        CHECK(st == TWEAK_STATE_DEFAULT || st == TWEAK_STATE_PARTIAL || st == TWEAK_STATE_APPLIED);
+    }
+}
+
 static void test_page_headless_render(void) {
     cui_ctx *ui = cui_create(&(cui_ctx_desc){ .theme = CUI_THEME_LIGHT, .no_system_fonts = true });
     CHECK(ui != NULL);
@@ -371,6 +455,13 @@ static void test_page_headless_render(void) {
     tweak_page_draw(&page, ui, NULL, false);
     cui_end_frame(ui);
 
+    snprintf(page.filter, sizeof page.filter, "remote desktop");
+    page.inspector_is_app = false;
+    page.inspector_index = tweak_catalog_find("enable_rdp");
+    cui_begin_frame(ui, 0.016f);
+    tweak_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
     snprintf(page.filter, sizeof page.filter, "no-matching-entry-xyz");
     page.inspector_is_app = false;
     page.inspector_index = 0;
@@ -386,6 +477,7 @@ int main(void) {
     test_catalog_integrity();
     test_state_eval_and_profile_roundtrip();
     test_reg_subkeys_dword_live();
+    test_firewall_rule_group_eval();
     test_page_headless_render();
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed.\n", failures);

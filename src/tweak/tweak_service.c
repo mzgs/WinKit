@@ -1,9 +1,19 @@
+#define COBJMACROS
 #if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
 #endif
 
 #include <windows.h>
+#include <oleauto.h>
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4201)
+#endif
+#include <netfw.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 #include <shellapi.h>
 #include <shlobj.h>
 #include <yyjson.h>
@@ -462,6 +472,71 @@ static op_eval_result visit_reg_subkeys_dword(tweak_service *s, const tweak_op *
     return OP_EVAL_MATCHED;
 }
 
+static bool firewall_rule_group_exec(const tweak_op *op, bool write, bool apply,
+                                     bool *matched_out, char *err_out, size_t err_cap) {
+    if (matched_out) *matched_out = false;
+    if (!op || !op->subkey || !op->subkey[0]) return false;
+
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool did_coinit = SUCCEEDED(hr_co);
+    if (FAILED(hr_co) && hr_co != RPC_E_CHANGED_MODE) {
+        if (write && err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "CoInitializeEx failed (0x%08lX).", (unsigned long)hr_co);
+        }
+        return false;
+    }
+
+    INetFwPolicy2 *policy = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_NetFwPolicy2, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_INetFwPolicy2, (void **)&policy);
+    if (FAILED(hr) || !policy) {
+        if (write && err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "Could not open Windows Firewall policy (0x%08lX).",
+                     (unsigned long)hr);
+        }
+        if (did_coinit) CoUninitialize();
+        return false;
+    }
+
+    wchar_t *wgrp = utf8_to_wide_alloc(op->subkey);
+    BSTR bgrp = wgrp ? SysAllocString(wgrp) : NULL;
+    free(wgrp);
+    if (!bgrp) {
+        INetFwPolicy2_Release(policy);
+        if (did_coinit) CoUninitialize();
+        if (write && err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "Out of memory allocating firewall rule group.");
+        }
+        return false;
+    }
+
+    bool ok = false;
+    if (write) {
+        bool want_enable = apply ? (op->apply_dword != 0) : (op->revert_dword != 0);
+        hr = INetFwPolicy2_EnableRuleGroup(policy, NET_FW_PROFILE2_ALL, bgrp,
+                                           want_enable ? VARIANT_TRUE : VARIANT_FALSE);
+        if (SUCCEEDED(hr)) {
+            ok = true;
+        } else if (err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "Firewall EnableRuleGroup(\"%s\") failed (0x%08lX).",
+                     op->value_name ? op->value_name : op->subkey, (unsigned long)hr);
+        }
+    } else {
+        VARIANT_BOOL enabled = VARIANT_FALSE;
+        hr = INetFwPolicy2_IsRuleGroupEnabled(policy, NET_FW_PROFILE2_ALL, bgrp, &enabled);
+        if (SUCCEEDED(hr)) {
+            bool is_enabled = (enabled != VARIANT_FALSE);
+            if (matched_out) *matched_out = (is_enabled == (op->apply_dword != 0));
+            ok = true;
+        }
+    }
+
+    SysFreeString(bgrp);
+    INetFwPolicy2_Release(policy);
+    if (did_coinit) CoUninitialize();
+    return ok;
+}
+
 static op_eval_result eval_single_op(const tweak_op *op) {
     if (!op) return OP_EVAL_NOT_MATCHED;
 
@@ -471,6 +546,12 @@ static op_eval_result eval_single_op(const tweak_op *op) {
 
     if (op->kind == TWEAK_OP_REG_SUBKEYS_DWORD) {
         return visit_reg_subkeys_dword(NULL, op, false, true, NULL, 0);
+    }
+
+    if (op->kind == TWEAK_OP_FIREWALL_RULE_GROUP) {
+        bool matched = false;
+        return (firewall_rule_group_exec(op, false, true, &matched, NULL, 0) && matched)
+            ? OP_EVAL_MATCHED : OP_EVAL_NOT_MATCHED;
     }
 
     if (op->kind == TWEAK_OP_POWER_HIGH_PERF) {
@@ -568,6 +649,10 @@ static bool apply_single_op(tweak_service *s, const tweak_op *op, bool apply, ch
 
     if (op->kind == TWEAK_OP_REG_SUBKEYS_DWORD) {
         return visit_reg_subkeys_dword(s, op, true, apply, err_out, err_cap) != OP_EVAL_NOT_MATCHED;
+    }
+
+    if (op->kind == TWEAK_OP_FIREWALL_RULE_GROUP) {
+        return firewall_rule_group_exec(op, true, apply, NULL, err_out, err_cap);
     }
 
     if (op->kind == TWEAK_OP_TELEMETRY_TASKS) {

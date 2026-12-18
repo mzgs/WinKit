@@ -321,6 +321,12 @@ static const tweak_op op_edge_telemetry[] = {
       "DefaultBrowserSettingsCampaignEnabled", 0, 1, NULL, NULL, false },
 };
 
+static const tweak_op op_edge_first_run[] = {
+    { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKLM,
+      "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "HideFirstRunExperience", 1, 0, NULL, NULL, false },
+};
+
 static const tweak_op op_chrome_telemetry[] = {
     { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKLM,
       "SOFTWARE\\Policies\\Google\\Chrome",
@@ -600,6 +606,51 @@ static const tweak_op op_disable_fax_service[] = {
       4, 3, NULL, NULL, true },
 };
 
+static const tweak_op op_edge_startup_boost[] = {
+    { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKLM,
+      "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "StartupBoostEnabled", 0, 1, NULL, NULL, false },
+    { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKLM,
+      "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "BackgroundModeEnabled", 0, 1, NULL, NULL, false },
+};
+
+static const tweak_op op_powershell_scripts[] = {
+    { TWEAK_OP_REG_SZ, TWEAK_HIVE_HKLM,
+      "SOFTWARE\\Microsoft\\PowerShell\\1\\ShellIds\\Microsoft.PowerShell",
+      "ExecutionPolicy", 0, 0, "RemoteSigned", NULL, false },
+};
+
+static const tweak_op op_disable_uac[] = {
+    { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKLM,
+      "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+      "EnableLUA", 0, 1, NULL, NULL, true },
+    { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKLM,
+      "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+      "ConsentPromptBehaviorAdmin", 0, 5, NULL, NULL, true },
+    { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKLM,
+      "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+      "PromptOnSecureDesktop", 0, 1, NULL, NULL, true },
+};
+
+static const tweak_op op_disable_smartscreen[] = {
+    { TWEAK_OP_REG_SZ, TWEAK_HIVE_HKLM,
+      "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer",
+      "SmartScreenEnabled", 0, 0, "Off", "Warn", true },
+    { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKLM,
+      "SOFTWARE\\Policies\\Microsoft\\Windows\\System",
+      "EnableSmartScreen", 0, 1, NULL, NULL, false },
+    { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKCU,
+      "Software\\Microsoft\\Windows\\CurrentVersion\\AppHost",
+      "EnableWebContentEvaluation", 0, 1, NULL, NULL, true },
+    { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKLM,
+      "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "SmartScreenEnabled", 0, 1, NULL, NULL, false },
+    { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKLM,
+      "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "SmartScreenPuaEnabled", 0, 1, NULL, NULL, false },
+};
+
 /* --- Gaming & Input --- */
 
 static const tweak_op op_game_mode[] = {
@@ -753,6 +804,14 @@ static const tweak_op op_disable_smbv1[] = {
       "SMB1", 0, 1, NULL, NULL, false },
 };
 
+static const tweak_op op_enable_rdp[] = {
+    { TWEAK_OP_REG_DWORD, TWEAK_HIVE_HKLM,
+      "SYSTEM\\CurrentControlSet\\Control\\Terminal Server",
+      "fDenyTSConnections", 0, 1, NULL, NULL, true },
+    { TWEAK_OP_FIREWALL_RULE_GROUP, TWEAK_HIVE_HKLM,
+      "@FirewallAPI.dll,-28752", "Remote Desktop", 1, 0, NULL, NULL, true },
+};
+
 #define TWEAK_OPS(arr) (arr), (sizeof(arr) / sizeof((arr)[0]))
 
 static const tweak_def k_tweaks[] = {
@@ -861,6 +920,13 @@ static const tweak_def k_tweaks[] = {
         TWEAK_CAT_PRIVACY, TWEAK_RISK_SAFE,
         TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
         true, false, false, TWEAK_OPS(op_edge_telemetry)
+    },
+    {
+        "hide_edge_first_run", "Hide Edge First Run Experience",
+        "Suppresses the Microsoft Edge welcome wizard, sign-in prompts, and first-launch setup splash screen via Edge policy.",
+        TWEAK_CAT_PRIVACY, TWEAK_RISK_SAFE,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_PRIVACY,
+        true, false, false, TWEAK_OPS(op_edge_first_run)
     },
     {
         "disable_chrome_telemetry", "Disable Google Chrome Telemetry & Reporter",
@@ -1103,7 +1169,7 @@ static const tweak_def k_tweaks[] = {
         "disable_ntfs_timestamp", "Disable NTFS Last-Access Timestamp",
         "Stops NTFS from writing a timestamp update on every file read, reducing background SSD/HDD writes.",
         TWEAK_CAT_PERFORMANCE, TWEAK_RISK_SAFE,
-        TWEAK_PRESET_GAMING,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_GAMING,
         true, false, true, TWEAK_OPS(op_ntfs_timestamp)
     },
     {
@@ -1168,6 +1234,34 @@ static const tweak_def k_tweaks[] = {
         TWEAK_CAT_PERFORMANCE, TWEAK_RISK_SAFE,
         TWEAK_PRESET_RECOMMENDED,
         true, false, false, TWEAK_OPS(op_disable_fax_service)
+    },
+    {
+        "disable_edge_startup_boost", "Disable Edge Startup Boost & Background Mode",
+        "Stops Microsoft Edge from pre-launching at sign-in and from staying resident in the background after closing all windows.",
+        TWEAK_CAT_PERFORMANCE, TWEAK_RISK_SAFE,
+        TWEAK_PRESET_RECOMMENDED | TWEAK_PRESET_GAMING | TWEAK_PRESET_MINIMAL,
+        true, false, false, TWEAK_OPS(op_edge_startup_boost)
+    },
+    {
+        "allow_powershell_scripts", "Allow PowerShell Script Execution (RemoteSigned)",
+        "Sets the machine-wide PowerShell execution policy to RemoteSigned so local .ps1 scripts can run while downloaded scripts still require a signature.",
+        TWEAK_CAT_PERFORMANCE, TWEAK_RISK_ADVANCED,
+        TWEAK_PRESET_RECOMMENDED,
+        true, false, false, TWEAK_OPS(op_powershell_scripts)
+    },
+    {
+        "disable_uac", "Disable User Account Control (UAC)",
+        "Disables UAC elevation prompts and Admin Approval Mode (reduces security; may affect Store/UWP apps and Windows Hello; reboot required).",
+        TWEAK_CAT_PERFORMANCE, TWEAK_RISK_ADVANCED,
+        TWEAK_PRESET_RECOMMENDED,
+        true, false, true, TWEAK_OPS(op_disable_uac)
+    },
+    {
+        "disable_smartscreen", "Disable SmartScreen in Windows & Edge",
+        "Turns off Microsoft Defender SmartScreen app/file checks, Store web evaluation, and Edge SmartScreen/PUA filtering (reduces download protection).",
+        TWEAK_CAT_PERFORMANCE, TWEAK_RISK_ADVANCED,
+        TWEAK_PRESET_RECOMMENDED,
+        true, false, false, TWEAK_OPS(op_disable_smartscreen)
     },
 
     /* ================= Gaming & Input ================= */
@@ -1284,6 +1378,13 @@ static const tweak_def k_tweaks[] = {
         TWEAK_CAT_NETWORK, TWEAK_RISK_SAFE,
         TWEAK_PRESET_RECOMMENDED,
         true, false, true, TWEAK_OPS(op_disable_smbv1)
+    },
+    {
+        "enable_rdp", "Enable Remote Desktop (RDP)",
+        "Allows incoming Remote Desktop connections and enables the Windows Firewall Remote Desktop rule group (requires Pro/Enterprise/Education).",
+        TWEAK_CAT_NETWORK, TWEAK_RISK_ADVANCED,
+        TWEAK_PRESET_RECOMMENDED,
+        true, false, true, TWEAK_OPS(op_enable_rdp)
     },
 };
 
@@ -1434,6 +1535,17 @@ void tweak_format_op_summary(const tweak_op *op, bool for_apply, char *out, size
         uint32_t v = for_apply ? op->apply_dword : op->revert_dword;
         snprintf(out, cap, "%s\\%s\\*\\%s = %u (DWORD, all subkeys)",
                  tweak_hive_label(op->hive), op->subkey, op->value_name, (unsigned)v);
+        return;
+    }
+    if (op->kind == TWEAK_OP_FIREWALL_RULE_GROUP) {
+        bool enable = for_apply ? (op->apply_dword != 0) : (op->revert_dword != 0);
+        if (op->value_name && op->value_name[0]) {
+            snprintf(out, cap, "Firewall rule group \"%s\" (%s) -> %s",
+                     op->value_name, op->subkey, enable ? "Enable" : "Disable");
+        } else {
+            snprintf(out, cap, "Firewall rule group \"%s\" -> %s",
+                     op->subkey, enable ? "Enable" : "Disable");
+        }
         return;
     }
     if (op->kind == TWEAK_OP_REG_KEY_DEFAULT_EMPTY) {

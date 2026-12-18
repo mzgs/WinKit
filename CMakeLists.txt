@@ -162,7 +162,7 @@ add_library(app_tweak STATIC
     src/tweak/tweak_service.c
     src/tweak/tweak_page.c)
 target_include_directories(app_tweak PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/tweak")
-target_link_libraries(app_tweak PUBLIC app_bloat app_chrome PRIVATE app_common yyjson advapi32 shell32 user32)
+target_link_libraries(app_tweak PUBLIC app_bloat app_chrome PRIVATE app_common yyjson advapi32 shell32 user32 ole32 oleaut32 uuid)
 
 add_library(app_repair STATIC
     src/repair/repair_model.c

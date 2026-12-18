@@ -217,11 +217,11 @@ static const char *category_description(tweak_category cat) {
     case TWEAK_CAT_UI:
         return "File Explorer layout, classic context menus, taskbar icons, Snap Assist, and visual UI tweaks.";
     case TWEAK_CAT_PERFORMANCE:
-        return "Menu delays, startup and shutdown responsiveness, power plan, NTFS timestamps, and background services.";
+        return "Menu delays, startup and shutdown responsiveness, power plan, NTFS timestamps, security/system policies, and background services.";
     case TWEAK_CAT_GAMING:
         return "Game Mode, MMCSS GPU priority, Game DVR capture, pointer precision, HAGS, and VBS settings.";
     case TWEAK_CAT_NETWORK:
-        return "Windows Update reboot & driver policies, Store auto-updates, Delivery Optimization, and SMBv1.";
+        return "Windows Update reboot & driver policies, Store auto-updates, Delivery Optimization, Remote Desktop, and SMBv1.";
     default:
         return "Windows system and registry tweaks.";
     }
