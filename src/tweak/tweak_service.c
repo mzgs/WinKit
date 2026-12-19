@@ -6,11 +6,13 @@
 
 #include <windows.h>
 #include <oleauto.h>
+#include <powrprof.h>
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4201)
 #endif
 #include <netfw.h>
+#include <taskschd.h>
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
@@ -130,6 +132,21 @@ static wchar_t *utf8_to_wide_alloc(const char *s) {
     return w;
 }
 
+static wchar_t *utf8_to_wide_buf(const char *s, wchar_t *stack_buf, size_t stack_cap) {
+    if (!s) return NULL;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (wlen <= 0) return NULL;
+    if (stack_buf && (size_t)wlen <= stack_cap) {
+        if (MultiByteToWideChar(CP_UTF8, 0, s, -1, stack_buf, wlen) > 0) return stack_buf;
+        return NULL;
+    }
+    return utf8_to_wide_alloc(s);
+}
+
+static void free_wide_buf(wchar_t *w, wchar_t *stack_buf) {
+    if (w && w != stack_buf) free(w);
+}
+
 static void wide_to_utf8(const wchar_t *w, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
@@ -243,12 +260,13 @@ static HKEY hive_to_hkey(tweak_reg_hive hive) {
 static bool eval_service_start_op(const tweak_op *op) {
     char subkey[256];
     snprintf(subkey, sizeof subkey, "SYSTEM\\CurrentControlSet\\Services\\%s", op->subkey);
-    wchar_t *wsub = utf8_to_wide_alloc(subkey);
+    wchar_t wsub_stack[256];
+    wchar_t *wsub = utf8_to_wide_buf(subkey, wsub_stack, sizeof wsub_stack / sizeof wsub_stack[0]);
     if (!wsub) return false;
 
     HKEY h = NULL;
     LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, wsub, 0, KEY_READ | KEY_WOW64_64KEY, &h);
-    free(wsub);
+    free_wide_buf(wsub, wsub_stack);
     if (r == ERROR_FILE_NOT_FOUND) {
         /* If the service is not installed on this Windows build, a disable rule is already satisfied. */
         return op->apply_dword >= 3;
@@ -267,58 +285,165 @@ static bool eval_service_start_op(const tweak_op *op) {
     return matched;
 }
 
+static void normalize_task_folder_path(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!in || !in[0]) return;
+    size_t len = strlen(in);
+    while (len > 1 && in[len - 1] == '\\') --len;
+    if (len >= cap) len = cap - 1;
+    memcpy(out, in, len);
+    out[len] = '\0';
+}
+
+/* Native Task Scheduler 2.0 COM implementation (avoids spawning powershell.exe). */
+static bool telemetry_tasks_com_exec(tweak_service *s, bool write, bool disable_tasks,
+                                     tweak_state *state_out, char *err_out, size_t err_cap) {
+    if (state_out) *state_out = TWEAK_STATE_UNKNOWN;
+
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool did_coinit = SUCCEEDED(hr_co);
+    if (FAILED(hr_co) && hr_co != RPC_E_CHANGED_MODE) {
+        if (write && err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "CoInitializeEx failed (0x%08lX).", (unsigned long)hr_co);
+        }
+        return false;
+    }
+
+    ITaskService *ts = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_ITaskService, (void **)&ts);
+    if (FAILED(hr) || !ts) {
+        if (write && err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "Could not open Task Scheduler service (0x%08lX).",
+                     (unsigned long)hr);
+        }
+        if (did_coinit) CoUninitialize();
+        return false;
+    }
+
+    VARIANT empty;
+    VariantInit(&empty);
+    hr = ITaskService_Connect(ts, empty, empty, empty, empty);
+    if (FAILED(hr)) {
+        if (write && err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "Task Scheduler Connect failed (0x%08lX).",
+                     (unsigned long)hr);
+        }
+        ITaskService_Release(ts);
+        if (did_coinit) CoUninitialize();
+        return false;
+    }
+
+    size_t task_count = tweak_telemetry_task_count();
+    size_t found = 0;
+    size_t disabled = 0;
+    size_t updated = 0;
+    size_t failed = 0;
+    HRESULT first_err = S_OK;
+
+    char last_folder_path[256] = { 0 };
+    ITaskFolder *folder = NULL;
+    bool folder_valid = false;
+
+    for (size_t i = 0; i < task_count; ++i) {
+        const tweak_sched_task *t = tweak_telemetry_task_get(i);
+        if (!t || !t->task_path || !t->task_name) continue;
+
+        char fpath[256];
+        normalize_task_folder_path(t->task_path, fpath, sizeof fpath);
+        if (!folder_valid || strcmp(fpath, last_folder_path) != 0) {
+            if (folder) {
+                ITaskFolder_Release(folder);
+                folder = NULL;
+            }
+            snprintf(last_folder_path, sizeof last_folder_path, "%s", fpath);
+            folder_valid = true;
+
+            wchar_t wf_stack[256];
+            wchar_t *wf = utf8_to_wide_buf(fpath, wf_stack, sizeof wf_stack / sizeof wf_stack[0]);
+            if (wf) {
+                BSTR bf = SysAllocString(wf);
+                free_wide_buf(wf, wf_stack);
+                if (bf) {
+                    if (FAILED(ITaskService_GetFolder(ts, bf, &folder))) {
+                        folder = NULL;
+                    }
+                    SysFreeString(bf);
+                }
+            }
+        }
+        if (!folder) continue;
+
+        wchar_t wn_stack[256];
+        wchar_t *wn = utf8_to_wide_buf(t->task_name, wn_stack, sizeof wn_stack / sizeof wn_stack[0]);
+        if (!wn) continue;
+        BSTR bn = SysAllocString(wn);
+        free_wide_buf(wn, wn_stack);
+        if (!bn) continue;
+
+        IRegisteredTask *reg_task = NULL;
+        HRESULT thr = ITaskFolder_GetTask(folder, bn, &reg_task);
+        SysFreeString(bn);
+        if (FAILED(thr) || !reg_task) continue;
+
+        found++;
+        if (!write) {
+            TASK_STATE st = TASK_STATE_UNKNOWN;
+            if (SUCCEEDED(IRegisteredTask_get_State(reg_task, &st))) {
+                if (st == TASK_STATE_DISABLED) disabled++;
+            } else {
+                VARIANT_BOOL en = VARIANT_TRUE;
+                if (SUCCEEDED(IRegisteredTask_get_Enabled(reg_task, &en)) && en == VARIANT_FALSE) {
+                    disabled++;
+                }
+            }
+        } else {
+            HRESULT er = IRegisteredTask_put_Enabled(reg_task,
+                                                     disable_tasks ? VARIANT_FALSE : VARIANT_TRUE);
+            if (SUCCEEDED(er)) {
+                updated++;
+                output_printf(s, "Updated: %s%s\n", t->task_path, t->task_name);
+            } else {
+                failed++;
+                if (SUCCEEDED(first_err)) first_err = er;
+                output_printf(s, "  \x1b[33mWarning: could not update %s%s (0x%08lX)\x1b[0m\n",
+                              t->task_path, t->task_name, (unsigned long)er);
+            }
+        }
+
+        IRegisteredTask_Release(reg_task);
+    }
+
+    if (folder) ITaskFolder_Release(folder);
+    ITaskService_Release(ts);
+    if (did_coinit) CoUninitialize();
+
+    if (!write) {
+        if (state_out && found > 0) *state_out = tweak_eval_state(disabled, found);
+        return true;
+    }
+
+    if (failed > 0 && updated == 0) {
+        if (err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "Scheduled task update failed (0x%08lX).",
+                     (unsigned long)first_err);
+        }
+        return false;
+    }
+    return true;
+}
+
 static tweak_state eval_telemetry_tasks_live(void) {
-    const char *cmd =
-        "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
-        "$tasks = @("
-        "@('\\Microsoft\\Windows\\Application Experience\\','Microsoft Compatibility Appraiser'),"
-        "@('\\Microsoft\\Windows\\Application Experience\\','Microsoft Compatibility Appraiser Exp'),"
-        "@('\\Microsoft\\Windows\\Application Experience\\','ProgramDataUpdater'),"
-        "@('\\Microsoft\\Windows\\Application Experience\\','StartupAppTask'),"
-        "@('\\Microsoft\\Windows\\Customer Experience Improvement Program\\','Consolidator'),"
-        "@('\\Microsoft\\Windows\\Customer Experience Improvement Program\\','UsbCeip'),"
-        "@('\\Microsoft\\Windows\\DiskDiagnostic\\','Microsoft-Windows-DiskDiagnosticDataCollector'),"
-        "@('\\Microsoft\\Windows\\Autochk\\','Proxy'));"
-        "$found=0;$dis=0;"
-        "foreach($t in $tasks){$o=Get-ScheduledTask -TaskPath $t[0] -TaskName $t[1] -ErrorAction SilentlyContinue;"
-        "if($o){$found++; if($o.State -eq 'Disabled'){$dis++}}}"
-        "Write-Output ('{0}/{1}' -f $dis,$found)\"";
-    char out[256] = { 0 };
-    if (!run_hidden_capture(cmd, out, sizeof out, NULL)) return TWEAK_STATE_UNKNOWN;
-    unsigned dis = 0, found = 0;
-    if (sscanf(out, "%u/%u", &dis, &found) == 2 && found > 0) {
-        return tweak_eval_state(dis, found);
+    tweak_state st = TWEAK_STATE_UNKNOWN;
+    if (telemetry_tasks_com_exec(NULL, false, true, &st, NULL, 0)) {
+        return st;
     }
     return TWEAK_STATE_UNKNOWN;
 }
 
 static bool apply_telemetry_tasks_op(tweak_service *s, bool disable_tasks, char *err_out, size_t err_cap) {
-    const char *verb = disable_tasks ? "Disable-ScheduledTask" : "Enable-ScheduledTask";
-    char cmd[1800];
-    snprintf(cmd, sizeof cmd,
-             "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
-             "$tasks = @("
-             "@('\\Microsoft\\Windows\\Application Experience\\','Microsoft Compatibility Appraiser'),"
-             "@('\\Microsoft\\Windows\\Application Experience\\','Microsoft Compatibility Appraiser Exp'),"
-             "@('\\Microsoft\\Windows\\Application Experience\\','ProgramDataUpdater'),"
-             "@('\\Microsoft\\Windows\\Application Experience\\','StartupAppTask'),"
-             "@('\\Microsoft\\Windows\\Customer Experience Improvement Program\\','Consolidator'),"
-             "@('\\Microsoft\\Windows\\Customer Experience Improvement Program\\','UsbCeip'),"
-             "@('\\Microsoft\\Windows\\DiskDiagnostic\\','Microsoft-Windows-DiskDiagnosticDataCollector'),"
-             "@('\\Microsoft\\Windows\\Autochk\\','Proxy'));"
-             "foreach($t in $tasks){"
-             "$o=Get-ScheduledTask -TaskPath $t[0] -TaskName $t[1] -ErrorAction SilentlyContinue;"
-             "if($o){%s -TaskPath $t[0] -TaskName $t[1] -ErrorAction SilentlyContinue | Out-Null;"
-             "Write-Output ('Updated: ' + $t[0] + $t[1])}}\"",
-             verb);
-    char out[2048] = { 0 };
-    DWORD code = 0;
-    bool ok = run_hidden_capture(cmd, out, sizeof out, &code);
-    if (out[0]) output_printf(s, "%s", out);
-    if (!ok) {
-        snprintf(err_out, err_cap, "Scheduled task update exited with code %lu.", (unsigned long)code);
-    }
-    return ok;
+    return telemetry_tasks_com_exec(s, true, disable_tasks, NULL, err_out, err_cap);
 }
 
 static bool apply_service_start_op(tweak_service *s, const tweak_op *op, bool apply,
@@ -537,7 +662,50 @@ static bool firewall_rule_group_exec(const tweak_op *op, bool write, bool apply,
     return ok;
 }
 
-static op_eval_result eval_single_op(const tweak_op *op) {
+typedef struct {
+    bool valid;
+    tweak_reg_hive hive;
+    const char *subkey;
+    HKEY hkey; /* NULL when the cached subkey could not be opened */
+} reg_read_cache;
+
+static void reg_read_cache_close(reg_read_cache *c) {
+    if (!c) return;
+    if (c->hkey) {
+        RegCloseKey(c->hkey);
+        c->hkey = NULL;
+    }
+    c->valid = false;
+    c->subkey = NULL;
+}
+
+static HKEY reg_read_cache_open(reg_read_cache *c, tweak_reg_hive hive, const char *subkey) {
+    if (!subkey) return NULL;
+    if (c && c->valid && c->hive == hive && c->subkey &&
+        (c->subkey == subkey || strcmp(c->subkey, subkey) == 0)) {
+        return c->hkey;
+    }
+    if (c) reg_read_cache_close(c);
+
+    wchar_t wsub_stack[256];
+    wchar_t *wsub = utf8_to_wide_buf(subkey, wsub_stack, sizeof wsub_stack / sizeof wsub_stack[0]);
+    if (!wsub) return NULL;
+
+    HKEY h = NULL;
+    LONG r = RegOpenKeyExW(hive_to_hkey(hive), wsub, 0, KEY_READ | KEY_WOW64_64KEY, &h);
+    free_wide_buf(wsub, wsub_stack);
+    if (r != ERROR_SUCCESS) h = NULL;
+
+    if (c) {
+        c->valid = true;
+        c->hive = hive;
+        c->subkey = subkey;
+        c->hkey = h;
+    }
+    return h;
+}
+
+static op_eval_result eval_single_op(const tweak_op *op, reg_read_cache *cache) {
     if (!op) return OP_EVAL_NOT_MATCHED;
 
     if (op->kind == TWEAK_OP_SERVICE_START) {
@@ -555,22 +723,21 @@ static op_eval_result eval_single_op(const tweak_op *op) {
     }
 
     if (op->kind == TWEAK_OP_POWER_HIGH_PERF) {
-        char out[512] = { 0 };
-        if (!run_hidden_capture("powercfg.exe /getactivescheme", out, sizeof out, NULL)) {
-            return OP_EVAL_NOT_MATCHED;
+        static const GUID k_guid_high_perf = {
+            0x8c5e7fdau, 0xe8bfu, 0x4a96u,
+            { 0x9au, 0x85u, 0xa6u, 0xe2u, 0x3au, 0x8cu, 0x63u, 0x5cu }
+        };
+        GUID *active = NULL;
+        if (PowerGetActiveScheme(NULL, &active) == ERROR_SUCCESS && active) {
+            bool matched = memcmp(active, &k_guid_high_perf, sizeof(GUID)) == 0;
+            LocalFree(active);
+            return matched ? OP_EVAL_MATCHED : OP_EVAL_NOT_MATCHED;
         }
-        return tweak_str_contains_ci(out, "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
-            ? OP_EVAL_MATCHED : OP_EVAL_NOT_MATCHED;
+        return OP_EVAL_NOT_MATCHED;
     }
 
-    HKEY root = hive_to_hkey(op->hive);
-    wchar_t *wsub = utf8_to_wide_alloc(op->subkey);
-    if (!wsub) return OP_EVAL_NOT_MATCHED;
-
-    HKEY h = NULL;
-    LONG r = RegOpenKeyExW(root, wsub, 0, KEY_READ | KEY_WOW64_64KEY, &h);
-    free(wsub);
-    if (r != ERROR_SUCCESS) return OP_EVAL_NOT_MATCHED;
+    HKEY h = reg_read_cache_open(cache, op->hive, op->subkey);
+    if (!h) return OP_EVAL_NOT_MATCHED;
 
     bool matched = false;
     if (op->kind == TWEAK_OP_REG_KEY_DEFAULT_EMPTY) {
@@ -582,27 +749,30 @@ static op_eval_result eval_single_op(const tweak_op *op) {
             matched = true;
         }
     } else if (op->kind == TWEAK_OP_FSUTIL_LAST_ACCESS) {
-        wchar_t *wval = utf8_to_wide_alloc(op->value_name);
+        wchar_t wval_stack[128];
+        wchar_t *wval = utf8_to_wide_buf(op->value_name, wval_stack, sizeof wval_stack / sizeof wval_stack[0]);
         if (wval) {
             DWORD v = 0, type = 0, sz = sizeof v;
             if (RegQueryValueExW(h, wval, NULL, &type, (LPBYTE)&v, &sz) == ERROR_SUCCESS &&
                 type == REG_DWORD && (v & 1u) != 0) {
                 matched = true;
             }
-            free(wval);
+            free_wide_buf(wval, wval_stack);
         }
     } else if (op->kind == TWEAK_OP_REG_DWORD || op->kind == TWEAK_OP_HIBERNATE_OFF) {
-        wchar_t *wval = utf8_to_wide_alloc(op->value_name);
+        wchar_t wval_stack[128];
+        wchar_t *wval = utf8_to_wide_buf(op->value_name, wval_stack, sizeof wval_stack / sizeof wval_stack[0]);
         if (wval) {
             DWORD v = 0, type = 0, sz = sizeof v;
             if (RegQueryValueExW(h, wval, NULL, &type, (LPBYTE)&v, &sz) == ERROR_SUCCESS &&
                 type == REG_DWORD && v == op->apply_dword) {
                 matched = true;
             }
-            free(wval);
+            free_wide_buf(wval, wval_stack);
         }
     } else if (op->kind == TWEAK_OP_REG_SZ) {
-        wchar_t *wval = utf8_to_wide_alloc(op->value_name);
+        wchar_t wval_stack[128];
+        wchar_t *wval = utf8_to_wide_buf(op->value_name, wval_stack, sizeof wval_stack / sizeof wval_stack[0]);
         if (wval) {
             wchar_t wbuf[256] = { 0 };
             DWORD type = 0, sz = sizeof wbuf - sizeof(wchar_t);
@@ -614,15 +784,15 @@ static op_eval_result eval_single_op(const tweak_op *op) {
                     matched = true;
                 }
             }
-            free(wval);
+            free_wide_buf(wval, wval_stack);
         }
     }
 
-    RegCloseKey(h);
+    if (!cache) RegCloseKey(h);
     return matched ? OP_EVAL_MATCHED : OP_EVAL_NOT_MATCHED;
 }
 
-static tweak_state evaluate_tweak_live(const tweak_def *def) {
+static tweak_state evaluate_tweak_live_cached(const tweak_def *def, reg_read_cache *cache) {
     if (!def || def->op_count == 0) return TWEAK_STATE_UNKNOWN;
     if (def->op_count == 1 && def->ops[0].kind == TWEAK_OP_TELEMETRY_TASKS) {
         return eval_telemetry_tasks_live();
@@ -630,12 +800,19 @@ static tweak_state evaluate_tweak_live(const tweak_def *def) {
     size_t matched = 0;
     size_t applicable = 0;
     for (size_t i = 0; i < def->op_count; ++i) {
-        op_eval_result er = eval_single_op(&def->ops[i]);
+        op_eval_result er = eval_single_op(&def->ops[i], cache);
         if (er == OP_EVAL_NOT_APPLICABLE) continue;
         applicable++;
         if (er == OP_EVAL_MATCHED) matched++;
     }
     return tweak_eval_state(matched, applicable);
+}
+
+static tweak_state evaluate_tweak_live(const tweak_def *def) {
+    reg_read_cache cache = { 0 };
+    tweak_state st = evaluate_tweak_live_cached(def, &cache);
+    reg_read_cache_close(&cache);
+    return st;
 }
 
 static bool apply_single_op(tweak_service *s, const tweak_op *op, bool apply, char *err_out, size_t err_cap) {
@@ -885,10 +1062,12 @@ static void run_scan(tweak_service *s) {
     size_t n = tweak_catalog_count();
     if (n > TWEAK_MAX_ITEMS) n = TWEAK_MAX_ITEMS;
 
+    reg_read_cache cache = { 0 };
     tweak_state next[TWEAK_MAX_ITEMS];
     for (size_t i = 0; i < n; ++i) {
-        next[i] = evaluate_tweak_live(tweak_catalog_get(i));
+        next[i] = evaluate_tweak_live_cached(tweak_catalog_get(i), &cache);
     }
+    reg_read_cache_close(&cache);
 
     bool has_bak = backup_file_exists(s->backup_path);
 
@@ -1025,6 +1204,9 @@ static void run_apply_batch(tweak_service *s, const bool *mask, const bool *desi
 
 static DWORD WINAPI tweak_worker_thread(LPVOID param) {
     tweak_service *s = param;
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool did_coinit = SUCCEEDED(hr_co);
+
     for (;;) {
         WaitForSingleObject(s->ev_work, INFINITE);
 
@@ -1032,6 +1214,7 @@ static DWORD WINAPI tweak_worker_thread(LPVOID param) {
             lock_svc(s);
             if (s->shutdown) {
                 unlock_svc(s);
+                if (did_coinit) CoUninitialize();
                 return 0;
             }
             if (s->restore_backup_requested) {

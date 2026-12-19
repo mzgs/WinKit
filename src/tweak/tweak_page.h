@@ -54,6 +54,22 @@ typedef struct {
     int inspector_index;
     char inspector_app_full_name[220];
 
+    /* Cached filtered/sorted views (rebuilt only when scan generation or filter changes) */
+    bool tweak_filter_cache_valid;
+    size_t tweak_filter_cache_count;
+    char tweak_filter_cache_query[128];
+    size_t cached_cat_items[TWEAK_CAT_COUNT][TWEAK_MAX_ITEMS];
+    size_t cached_cat_counts[TWEAK_CAT_COUNT];
+    size_t cached_tweak_shown;
+
+    bool apps_view_cache_valid;
+    uint64_t apps_view_cache_gen;
+    size_t apps_view_cache_count;
+    char apps_view_cache_filter[128];
+    size_t cached_apps_view_count;
+    size_t cached_apps_total_removable;
+    size_t cached_apps_recommended;
+
     /* Sidebar badge text cache */
     char badge_buf[16];
 } tweak_page_state;

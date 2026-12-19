@@ -1,4 +1,6 @@
 #include "bloat_model.h"
+#include "bloat_service.h"
+#include <windows.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -293,11 +295,51 @@ static void test_appx_and_provisioned_json_parsing(void) {
     bloat_app_list_free(&list);
 }
 
+static void test_live_bloat_scan_fast(void) {
+    bloat_service *svc = bloat_service_create();
+    CHECK(svc != NULL);
+    if (!svc) return;
+
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+
+    bloat_service_request_apps_scan(svc);
+    bloat_service_status st;
+    memset(&st, 0, sizeof st);
+    for (int wait = 0; wait < 1000; ++wait) {
+        bloat_service_get_status(svc, &st);
+        if ((st.apps_loaded || st.apps_error[0]) && !st.apps_busy) break;
+        Sleep(5);
+    }
+    QueryPerformanceCounter(&t1);
+    double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+
+    CHECK(st.apps_loaded && !st.apps_busy);
+    CHECK(st.apps_error[0] == '\0');
+    CHECK(st.app_count > 0);
+
+    bloat_app_list list;
+    bloat_app_list_init(&list);
+    CHECK(bloat_service_copy_apps(svc, &list));
+    CHECK(list.count == st.app_count);
+    for (size_t i = 0; i < list.count; ++i) {
+        CHECK(list.items[i].name[0] != '\0');
+        CHECK(list.items[i].full_name[0] != '\0');
+    }
+    printf("bloat_service full live scan: %.1f ms (%zu packages, %zu provisioned, %zu default bloat)\n",
+           ms, st.app_count, st.provisioned_count, st.default_preset_count);
+
+    bloat_app_list_free(&list);
+    bloat_service_destroy(svc);
+}
+
 int main(void) {
     test_identifier_sanitization();
     test_publisher_and_classification();
     test_winget_list_merge();
     test_appx_and_provisioned_json_parsing();
+    test_live_bloat_scan_fast();
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed.\n", failures);
         return 1;

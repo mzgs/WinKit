@@ -155,14 +155,14 @@ add_library(app_bloat STATIC
     src/bloat/bloat_model.c
     src/bloat/bloat_service.c)
 target_include_directories(app_bloat PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/bloat")
-target_link_libraries(app_bloat PUBLIC winkit_common app_log PRIVATE app_common yyjson)
+target_link_libraries(app_bloat PUBLIC winkit_common app_log PRIVATE app_common yyjson advapi32 ole32 runtimeobject)
 
 add_library(app_tweak STATIC
     src/tweak/tweak_model.c
     src/tweak/tweak_service.c
     src/tweak/tweak_page.c)
 target_include_directories(app_tweak PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/tweak")
-target_link_libraries(app_tweak PUBLIC app_bloat app_chrome PRIVATE app_common yyjson advapi32 shell32 user32 ole32 oleaut32 uuid)
+target_link_libraries(app_tweak PUBLIC app_bloat app_chrome PRIVATE app_common yyjson advapi32 shell32 user32 ole32 oleaut32 uuid powrprof taskschd)
 
 add_library(app_repair STATIC
     src/repair/repair_model.c

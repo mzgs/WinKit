@@ -568,7 +568,9 @@ static void sync_service_state(tweak_page_state *page, cui_ctx *ui, app_chrome *
 
     if (ui && ((page->service && tweak_service_is_busy(page->service)) ||
                (page->bloat_service && bloat_service_is_busy(page->bloat_service)))) {
-        cui_request_wakeup(ui, 0.08f);
+        bool initial_loading = (page->status.scan_busy && !page->status.scan_loaded) ||
+                               (page->bloat_status.apps_busy && !page->bloat_status.apps_loaded);
+        cui_request_wakeup(ui, initial_loading ? 0.016f : 0.08f);
     }
 }
 
@@ -588,11 +590,21 @@ void tweak_page_init(tweak_page_state *page, bool screenshot_mode, const char *b
 
     page->service = tweak_service_create(backup_dir);
     if (page->service) {
+        if (!screenshot_mode) {
+            /* Pre-warm native registry/COM tweak scan in the background so opening Tweak is instant. */
+            page->initial_scan_started = true;
+            tweak_service_request_scan(page->service);
+        }
         tweak_service_get_status(page->service, &page->status);
     }
 
     page->bloat_service = bloat_service_create();
     if (page->bloat_service) {
+        if (!screenshot_mode) {
+            /* Pre-warm native WinRT/Registry app scan in the background (no subprocesses). */
+            page->bloat_initial_scan_started = true;
+            bloat_service_request_apps_scan(page->bloat_service);
+        }
         bloat_service_get_status(page->bloat_service, &page->bloat_status);
     }
 }
@@ -929,9 +941,13 @@ static void draw_category_card(tweak_page_state *page, cui_ctx *ui,
                 cui_box(ui, .width = CUI_FILL, .pad_x = 6, .pad_y = 4, .radius = 6,
                         .bg = pending ? CUI_COLOR_ACCENT_SUBTLE : CUI_TRANSPARENT) {
                     cui_checkbox(ui, def->name, &page->desired[idx], .disabled = busy || locked);
-                    char tip[256];
-                    format_tweak_tooltip(page, idx, def, pending, locked, tip, sizeof tip);
-                    cui_tooltip(ui, tip);
+                    if (cui_last_hovered(ui)) {
+                        char tip[256];
+                        format_tweak_tooltip(page, idx, def, pending, locked, tip, sizeof tip);
+                        cui_tooltip(ui, tip);
+                    } else {
+                        cui_tooltip(ui, "");
+                    }
                     cui_context_menu(ui, "tweak-ctx") {
                         if (cui_menu_item(ui, "Inspect Registry Keys…", .icon = CUI_ICON_INFO)) {
                             page->inspector_is_app = false;
@@ -965,13 +981,7 @@ static void draw_apps_card(tweak_page_state *page, cui_ctx *ui,
         "Check preinstalled Windows bloatware, promotional apps, OEM utilities, or built-in Windows apps to uninstall. "
         "User-installed Store apps, core frameworks, and Windows Terminal are excluded.";
 
-    size_t recommended_in_apps = 0;
-    for (size_t i = 0; i < page->bloat_apps.count; ++i) {
-        const bloat_app *a = &page->bloat_apps.items[i];
-        if (is_app_removable(a) && (a->presets & BLOAT_PRESET_RECOMMENDED)) {
-            recommended_in_apps++;
-        }
-    }
+    size_t recommended_in_apps = page->cached_apps_recommended;
 
     cui_push_id(ui, "tweak-remove-apps-card");
     cui_card(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 14, .gap = 8, .radius = 10,
@@ -1105,7 +1115,7 @@ static void draw_apps_card(tweak_page_state *page, cui_ctx *ui,
                 for (size_t r = 0; r < view_count; ++r) {
                     int idx = page->bloat_view_indices[r];
                     const bloat_app *a = &page->bloat_apps.items[idx];
-                    const bloat_job *job = find_active_bloat_job(page, a->full_name);
+                    const bloat_job *job = apps_queue_busy ? find_active_bloat_job(page, a->full_name) : NULL;
                     bool selected = page->bloat_sel[idx];
 
                     cui_push_id(ui, a->full_name);
@@ -1123,9 +1133,13 @@ static void draw_apps_card(tweak_page_state *page, cui_ctx *ui,
                             cui_checkbox(ui, a->display_name, &page->bloat_sel[idx],
                                          .disabled = apps_queue_busy);
                         }
-                        char tip[320];
-                        format_app_tooltip(a, selected, tip, sizeof tip);
-                        cui_tooltip(ui, tip);
+                        if (cui_last_hovered(ui)) {
+                            char tip[320];
+                            format_app_tooltip(a, selected, tip, sizeof tip);
+                            cui_tooltip(ui, tip);
+                        } else {
+                            cui_tooltip(ui, "");
+                        }
                         cui_context_menu(ui, "app-ctx") {
                             if (cui_menu_item(ui, "Inspect Package Details…", .icon = CUI_ICON_INFO)) {
                                 page->inspector_is_app = true;
@@ -1160,30 +1174,61 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
     bool apps_queue_busy = is_apps_queue_busy(page);
     bool apply_busy = tweak_busy || apps_queue_busy;
 
-    /* Prepare filtered & sorted removable apps view */
+    /* Prepare filtered & sorted removable apps view (cached across frames) */
     bool apps_buf_ok = ensure_bool_array(&page->bloat_sel, &page->bloat_sel_cap, page->bloat_apps.count) &&
                        ensure_int_array(&page->bloat_view_indices, &page->bloat_view_cap, page->bloat_apps.count);
 
-    size_t apps_view_count = 0;
-    size_t apps_total_removable = 0;
     size_t pending_apps = 0;
     if (apps_buf_ok) {
-        for (size_t i = 0; i < page->bloat_apps.count; ++i) {
-            const bloat_app *a = &page->bloat_apps.items[i];
-            if (!is_app_removable(a)) {
-                page->bloat_sel[i] = false;
-                continue;
+        bool rebuild_apps = !page->apps_view_cache_valid ||
+                            page->apps_view_cache_gen != page->synced_apps_gen ||
+                            page->apps_view_cache_count != page->bloat_apps.count ||
+                            strcmp(page->apps_view_cache_filter, page->filter) != 0;
+        if (rebuild_apps) {
+            size_t view_count = 0;
+            size_t total_removable = 0;
+            size_t recommended = 0;
+            for (size_t i = 0; i < page->bloat_apps.count; ++i) {
+                const bloat_app *a = &page->bloat_apps.items[i];
+                if (!is_app_removable(a)) {
+                    page->bloat_sel[i] = false;
+                    continue;
+                }
+                total_removable++;
+                if (a->presets & BLOAT_PRESET_RECOMMENDED) recommended++;
+                if (page->bloat_sel[i]) pending_apps++;
+                if (!app_matches_query(a, page->filter)) continue;
+                page->bloat_view_indices[view_count++] = (int)i;
             }
-            apps_total_removable++;
-            if (page->bloat_sel[i]) pending_apps++;
-            if (!app_matches_query(a, page->filter)) continue;
-            page->bloat_view_indices[apps_view_count++] = (int)i;
+            if (view_count > 1) {
+                g_sort_apps = &page->bloat_apps;
+                qsort(page->bloat_view_indices, view_count, sizeof(int), cmp_app_indices);
+            }
+            page->apps_view_cache_valid = true;
+            page->apps_view_cache_gen = page->synced_apps_gen;
+            page->apps_view_cache_count = page->bloat_apps.count;
+            snprintf(page->apps_view_cache_filter, sizeof page->apps_view_cache_filter, "%s", page->filter);
+            page->cached_apps_view_count = view_count;
+            page->cached_apps_total_removable = total_removable;
+            page->cached_apps_recommended = recommended;
+        } else {
+            for (size_t i = 0; i < page->bloat_apps.count; ++i) {
+                if (!is_app_removable(&page->bloat_apps.items[i])) {
+                    page->bloat_sel[i] = false;
+                } else if (page->bloat_sel[i]) {
+                    pending_apps++;
+                }
+            }
         }
-        if (apps_view_count > 1) {
-            g_sort_apps = &page->bloat_apps;
-            qsort(page->bloat_view_indices, apps_view_count, sizeof(int), cmp_app_indices);
-        }
+    } else {
+        page->apps_view_cache_valid = false;
+        page->cached_apps_view_count = 0;
+        page->cached_apps_total_removable = 0;
+        page->cached_apps_recommended = 0;
     }
+
+    size_t apps_view_count = page->cached_apps_view_count;
+    size_t apps_total_removable = page->cached_apps_total_removable;
 
     /* Count staged changes across tweaks & apps */
     size_t pending_apply = 0;
@@ -1441,18 +1486,27 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                     cui_secondary(ui, "Detecting live Windows registry & power settings…");
                 }
             } else {
-                size_t cat_items[TWEAK_CAT_COUNT][TWEAK_MAX_ITEMS];
-                size_t cat_counts[TWEAK_CAT_COUNT] = { 0 };
-                size_t total_shown = 0;
-
-                for (size_t i = 0; i < page->item_count; ++i) {
-                    const tweak_def *def = tweak_catalog_get(i);
-                    if (!def || def->category < 0 || def->category >= TWEAK_CAT_COUNT) continue;
-                    if (!tweak_matches_query(def, page->filter)) continue;
-                    size_t c = (size_t)def->category;
-                    cat_items[c][cat_counts[c]++] = i;
-                    total_shown++;
+                if (!page->tweak_filter_cache_valid ||
+                    page->tweak_filter_cache_count != page->item_count ||
+                    strcmp(page->tweak_filter_cache_query, page->filter) != 0) {
+                    memset(page->cached_cat_counts, 0, sizeof page->cached_cat_counts);
+                    size_t shown = 0;
+                    for (size_t i = 0; i < page->item_count; ++i) {
+                        const tweak_def *def = tweak_catalog_get(i);
+                        if (!def || def->category < 0 || def->category >= TWEAK_CAT_COUNT) continue;
+                        if (!tweak_matches_query(def, page->filter)) continue;
+                        size_t c = (size_t)def->category;
+                        page->cached_cat_items[c][page->cached_cat_counts[c]++] = i;
+                        shown++;
+                    }
+                    page->tweak_filter_cache_valid = true;
+                    page->tweak_filter_cache_count = page->item_count;
+                    snprintf(page->tweak_filter_cache_query, sizeof page->tweak_filter_cache_query,
+                             "%s", page->filter);
+                    page->cached_tweak_shown = shown;
                 }
+
+                size_t total_shown = page->cached_tweak_shown;
 
                 bool show_apps_card = (!page->filter[0]) || (apps_view_count > 0);
                 if (show_apps_card) total_shown += (apps_view_count > 0 ? apps_view_count : 1);
@@ -1478,11 +1532,11 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                         };
                     }
                     tweak_category cat = k_cat_order[oi];
-                    if (cat_counts[cat] == 0) continue;
+                    if (page->cached_cat_counts[cat] == 0) continue;
                     cards[card_count++] = (tweak_grid_card){
                         .is_apps = false,
                         .cat = cat,
-                        .weight = cat_counts[cat] + 3,
+                        .weight = page->cached_cat_counts[cat] + 3,
                     };
                 }
 
@@ -1538,8 +1592,8 @@ void tweak_page_draw(tweak_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                                                                apps_total_removable, pending_apps);
                                             } else {
                                                 draw_category_card(page, ui, card->cat,
-                                                                   cat_items[card->cat],
-                                                                   cat_counts[card->cat],
+                                                                   page->cached_cat_items[card->cat],
+                                                                   page->cached_cat_counts[card->cat],
                                                                    tweak_busy);
                                             }
                                         }

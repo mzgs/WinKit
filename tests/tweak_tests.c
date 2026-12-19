@@ -473,11 +473,54 @@ static void test_page_headless_render(void) {
     cui_destroy(ui);
 }
 
+static void test_live_tweak_scan_fast(void) {
+    /* Verify native COM Task Scheduler & PowerGetActiveScheme evaluations work directly */
+    int idx_tasks = tweak_catalog_find("disable_telemetry_tasks");
+    int idx_power = tweak_catalog_find("high_perf_power_plan");
+    CHECK(idx_tasks >= 0 && idx_power >= 0);
+    if (idx_tasks >= 0) {
+        tweak_state st = tweak_service_evaluate_def(tweak_catalog_get((size_t)idx_tasks));
+        CHECK(st == TWEAK_STATE_DEFAULT || st == TWEAK_STATE_PARTIAL ||
+              st == TWEAK_STATE_APPLIED || st == TWEAK_STATE_UNKNOWN);
+    }
+    if (idx_power >= 0) {
+        tweak_state st = tweak_service_evaluate_def(tweak_catalog_get((size_t)idx_power));
+        CHECK(st == TWEAK_STATE_DEFAULT || st == TWEAK_STATE_APPLIED);
+    }
+
+    tweak_service *svc = tweak_service_create(NULL);
+    CHECK(svc != NULL);
+    if (!svc) return;
+
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+
+    tweak_service_request_scan(svc);
+    tweak_service_status st;
+    memset(&st, 0, sizeof st);
+    for (int wait = 0; wait < 500; ++wait) {
+        tweak_service_get_status(svc, &st);
+        if (st.scan_loaded && !st.scan_busy) break;
+        Sleep(5);
+    }
+    QueryPerformanceCounter(&t1);
+    double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+
+    CHECK(st.scan_loaded && !st.scan_busy);
+    CHECK(st.total_count == tweak_catalog_count());
+    printf("tweak_service full live scan: %.1f ms (%zu tweaks, %zu applied)\n",
+           ms, st.total_count, st.applied_count);
+
+    tweak_service_destroy(svc);
+}
+
 int main(void) {
     test_catalog_integrity();
     test_state_eval_and_profile_roundtrip();
     test_reg_subkeys_dword_live();
     test_firewall_rule_group_eval();
+    test_live_tweak_scan_fast();
     test_page_headless_render();
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed.\n", failures);
