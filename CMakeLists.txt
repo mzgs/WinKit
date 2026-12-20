@@ -141,6 +141,13 @@ add_library(app_startup STATIC
 target_include_directories(app_startup PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/startup")
 target_link_libraries(app_startup PUBLIC app_chrome PRIVATE app_common yyjson advapi32 shell32 ole32 oleaut32 uuid taskschd version psapi)
 
+add_library(app_ctxmenu STATIC
+    src/ctxmenu/ctxmenu_model.c
+    src/ctxmenu/ctxmenu_service.c
+    src/ctxmenu/ctxmenu_page.c)
+target_include_directories(app_ctxmenu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/ctxmenu")
+target_link_libraries(app_ctxmenu PUBLIC app_chrome PRIVATE app_common yyjson advapi32 shell32 shlwapi ole32 uuid version)
+
 add_library(app_sysinfo STATIC
     src/sysinfo/sysinfo_model.c
     src/sysinfo/sysinfo_pawnio.c
@@ -201,7 +208,7 @@ target_include_directories(app_fresh PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/fre
 target_link_libraries(app_fresh PUBLIC app_apps app_tweak app_bloat app_chrome PRIVATE app_common yyjson shell32)
 
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_disk app_drivers app_startup app_repair app_activation app_sysinfo app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_disk app_drivers app_startup app_ctxmenu app_repair app_activation app_sysinfo app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -270,6 +277,10 @@ if(BUILD_TESTING)
     add_executable(startup_tests tests/startup_tests.c)
     target_link_libraries(startup_tests PRIVATE app_startup app_common yyjson)
     add_test(NAME startup_tests COMMAND startup_tests)
+
+    add_executable(ctxmenu_tests tests/ctxmenu_tests.c)
+    target_link_libraries(ctxmenu_tests PRIVATE app_ctxmenu app_common yyjson)
+    add_test(NAME ctxmenu_tests COMMAND ctxmenu_tests)
 
     add_executable(sysinfo_tests tests/sysinfo_tests.c)
     target_link_libraries(sysinfo_tests PRIVATE app_sysinfo app_common)

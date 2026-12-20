@@ -10,6 +10,7 @@
 #include "disk_page.h"
 #include "drivers_page.h"
 #include "startup_page.h"
+#include "ctxmenu_page.h"
 #include "repair_page.h"
 #include "activation_page.h"
 #include "sysinfo_page.h"
@@ -24,6 +25,7 @@ typedef enum {
     APP_PAGE_DISK_TOOLS,
     APP_PAGE_DRIVERS,
     APP_PAGE_STARTUP,
+    APP_PAGE_CTXMENU,
     APP_PAGE_REPAIR,
     APP_PAGE_ACTIVATION,
     APP_PAGE_SYSTEM_INFO,
@@ -81,6 +83,12 @@ static const app_page_info k_pages[APP_PAGE_COUNT] = {
         .description = "Manage Windows startup apps, scheduled tasks, Windows services, and running processes.",
     },
     {
+        .label = "Context Menu",
+        .slug = "context-menu",
+        .icon = CUI_ICON_MENU,
+        .description = "Manage Windows right-click shell verbs, shell extensions, Send To destinations, and New file templates.",
+    },
+    {
         .label = "Repair",
         .slug = "repair",
         .icon = CUI_ICON_SHIELD,
@@ -116,6 +124,7 @@ struct app_state {
     disk_page_state disk;
     drivers_page_state drivers;
     startup_page_state startup;
+    ctxmenu_page_state ctxmenu;
     repair_page_state repair;
     activation_page_state activation;
     sysinfo_page_state sysinfo;
@@ -157,6 +166,12 @@ static app_page resolve_initial_page(const char *name) {
         winkit_str_eq_ci(name, "scheduled_tasks") || winkit_str_eq_ci(name, "services") ||
         winkit_str_eq_ci(name, "processes"))
         return APP_PAGE_STARTUP;
+    if (winkit_str_eq_ci(name, "context-menu") || winkit_str_eq_ci(name, "context_menu") ||
+        winkit_str_eq_ci(name, "ctxmenu") || winkit_str_eq_ci(name, "contextmenu") ||
+        winkit_str_eq_ci(name, "right-click") || winkit_str_eq_ci(name, "shell-menu") ||
+        winkit_str_eq_ci(name, "shell-extensions") || winkit_str_eq_ci(name, "sendto") ||
+        winkit_str_eq_ci(name, "new-menu"))
+        return APP_PAGE_CTXMENU;
     if (winkit_str_eq_ci(name, "repair") || winkit_str_eq_ci(name, "maintenance") ||
         winkit_str_eq_ci(name, "restore") || winkit_str_eq_ci(name, "restore-points"))
         return APP_PAGE_REPAIR;
@@ -175,7 +190,8 @@ static bool is_narrow_viewport(cui_ctx *ui) {
 
 static bool page_supports_save(app_page page) {
     return page == APP_PAGE_FRESH_INSTALL || page == APP_PAGE_SYSTEM_INFO ||
-           page == APP_PAGE_TWEAK || page == APP_PAGE_STARTUP;
+           page == APP_PAGE_TWEAK || page == APP_PAGE_STARTUP ||
+           page == APP_PAGE_CTXMENU;
 }
 
 static void select_page(app_state *app, cui_ctx *ui, app_page page) {
@@ -203,6 +219,8 @@ static void on_save(cui_ctx *ui, void *user) {
         tweak_page_trigger_export(&app->tweak, ui, &app->chrome);
     } else if (app->active_page == APP_PAGE_STARTUP) {
         startup_page_trigger_export(&app->startup, ui, &app->chrome);
+    } else if (app->active_page == APP_PAGE_CTXMENU) {
+        ctxmenu_page_trigger_export(&app->ctxmenu, ui, &app->chrome);
     }
 }
 
@@ -230,6 +248,9 @@ static void on_find(cui_ctx *ui, void *user) {
         break;
     case APP_PAGE_STARTUP:
         startup_page_focus_search(&app->startup);
+        break;
+    case APP_PAGE_CTXMENU:
+        ctxmenu_page_focus_search(&app->ctxmenu);
         break;
     case APP_PAGE_REPAIR:
         repair_page_focus_search(&app->repair);
@@ -300,6 +321,7 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
     disk_page_provide_palette_commands(&app->disk, builder);
     drivers_page_provide_palette_commands(&app->drivers, builder);
     startup_page_provide_palette_commands(&app->startup, builder);
+    ctxmenu_page_provide_palette_commands(&app->ctxmenu, builder);
     repair_page_provide_palette_commands(&app->repair, builder);
     activation_page_provide_palette_commands(&app->activation, builder);
     sysinfo_page_provide_palette_commands(&app->sysinfo, builder);
@@ -324,6 +346,7 @@ static void draw_sidebar_items(cui_ctx *ui, app_state *app, const char *group) {
         else if (i == APP_PAGE_DISK_TOOLS) badge = disk_page_sidebar_badge(&app->disk);
         else if (i == APP_PAGE_DRIVERS) badge = drivers_page_sidebar_badge(&app->drivers);
         else if (i == APP_PAGE_STARTUP) badge = startup_page_sidebar_badge(&app->startup);
+        else if (i == APP_PAGE_CTXMENU) badge = ctxmenu_page_sidebar_badge(&app->ctxmenu);
         else if (i == APP_PAGE_REPAIR) badge = repair_page_sidebar_badge(&app->repair);
         else if (i == APP_PAGE_ACTIVATION) badge = activation_page_sidebar_badge(&app->activation);
         if (cui_nav_item(ui, page->label,
@@ -383,6 +406,8 @@ static void tick_inactive_pages(app_state *app, cui_ctx *ui) {
         drivers_page_tick_background(&app->drivers, ui, &app->chrome);
     if (app->active_page != APP_PAGE_STARTUP)
         startup_page_tick_background(&app->startup, ui, &app->chrome);
+    if (app->active_page != APP_PAGE_CTXMENU)
+        ctxmenu_page_tick_background(&app->ctxmenu, ui, &app->chrome);
     if (app->active_page != APP_PAGE_REPAIR)
         repair_page_tick_background(&app->repair, ui, &app->chrome);
     if (app->active_page != APP_PAGE_ACTIVATION)
@@ -431,6 +456,9 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
             break;
         case APP_PAGE_STARTUP:
             startup_page_draw(&app->startup, ui, &app->chrome, narrow);
+            break;
+        case APP_PAGE_CTXMENU:
+            ctxmenu_page_draw(&app->ctxmenu, ui, &app->chrome, narrow);
             break;
         case APP_PAGE_REPAIR:
             repair_page_draw(&app->repair, ui, &app->chrome, narrow);
@@ -590,6 +618,19 @@ static bool check_active_jobs(char *summary, size_t summary_cap, void *user) {
         }
     }
 
+    if (app->ctxmenu.service) {
+        ctxmenu_service_status st;
+        ctxmenu_service_get_status(app->ctxmenu.service, &st);
+        if (st.action_busy || st.queued_actions > 0) {
+            busy = true;
+            size_t total = st.queued_actions + (st.action_busy ? 1 : 0);
+            char line[128];
+            snprintf(line, sizeof line, "Context Menu (%zu %s in progress)",
+                     total, total == 1 ? "change" : "changes");
+            append_busy_line(summary, summary_cap, &pos, line);
+        }
+    }
+
     if (app->repair.service) {
         repair_service_status st;
         repair_service_get_status(app->repair.service, &st);
@@ -736,6 +777,7 @@ int main(int argc, char **argv) {
     disk_page_set_navigator(&app.disk, on_fresh_navigate, &app);
     drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);
     startup_page_init(&app.startup, app.chrome.env_screenshot_mode);
+    ctxmenu_page_init(&app.ctxmenu, app.chrome.env_screenshot_mode, settings_dir);
     repair_page_init(&app.repair, app.chrome.env_screenshot_mode);
     activation_page_init(&app.activation, app.chrome.env_screenshot_mode);
     sysinfo_page_init(&app.sysinfo, app.chrome.env_screenshot_mode);
@@ -756,6 +798,12 @@ int main(int argc, char **argv) {
         app.startup.active_tab = STARTUP_TAB_SERVICES;
     } else if (start_page && winkit_str_eq_ci(start_page, "processes")) {
         app.startup.active_tab = STARTUP_TAB_PROCESSES;
+    } else if (start_page && winkit_str_eq_ci(start_page, "shell-extensions")) {
+        app.ctxmenu.active_tab = CTXMENU_TAB_EXTS;
+    } else if (start_page && winkit_str_eq_ci(start_page, "sendto")) {
+        app.ctxmenu.active_tab = CTXMENU_TAB_SENDTO;
+    } else if (start_page && winkit_str_eq_ci(start_page, "new-menu")) {
+        app.ctxmenu.active_tab = CTXMENU_TAB_NEWMENU;
     }
     sync_general_settings(&app, true);
 
@@ -771,6 +819,7 @@ int main(int argc, char **argv) {
     sysinfo_page_shutdown(&app.sysinfo);
     activation_page_shutdown(&app.activation);
     repair_page_shutdown(&app.repair);
+    ctxmenu_page_shutdown(&app.ctxmenu);
     startup_page_shutdown(&app.startup);
     drivers_page_shutdown(&app.drivers);
     disk_page_shutdown(&app.disk);

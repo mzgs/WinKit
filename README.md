@@ -29,6 +29,7 @@ Useful options:
 - **Disk Tools** (`src/disk/`): Physical storage inventory across Internal HDD/SSD/NVMe, External Hard Disks/SSDs, External USB Flash Drives, SD/MMC cards, and Virtual disks with slide-over Drive Inspector, Safe USB Eject, **USB Virus Cleaner** (detects and removes `autorun.inf` worms, malicious `.lnk` shortcut viruses, folder-clone `.exe`s, double-extension disguises, and root script droppers, unhides hidden user files/folders, and runs on-demand Microsoft Defender scans), **Fix & Restore Full Capacity** (clears split/bootable ISO/hidden partitions and reformats flash/external drives back to 100% capacity), Disk Management launcher, and an irreversible **Drive Wiper** (Entire Drive raw-sector overwrite and Free Space shredded-data erasure using Zero Fill, Cryptographic Random, DoD 5220.22-M 3-pass, and DoD ECE 7-pass with sector verification, optional post-wipe formatting, and strict System Disk protection).
 - **Drivers** (`src/drivers/`): PnP hardware & Driver Store inventory, Windows Update Agent (WUA) WHQL driver update scan and install, driver backup/restore/cleanup via `pnputil`, device inspector sheet with Hardware IDs & vendor download links, and restore-point integration.
 - **Startup & Services** (`src/startup/`): Unified Windows control center for **Startup** apps (HKCU/HKLM/WOW6432Node Run & RunOnce, Startup Folders with `.lnk` resolution, Store/UWP StartupTasks, Task Manager `StartupApproved` sync, missing-target detection, and Add/Remove entries), **Scheduled Tasks** (native Task Scheduler 2.0 COM enumeration, Enable/Disable, Run/Stop, Delete, Third-Party filtering), **Windows Services** (SCM Start/Stop/Restart, Startup Type switching including Automatic Delayed, and core service protection), and **Running Processes** (memory, threads, CPU time, hosted service cross-references, Explorer reveal, and safe End Process), plus slide-over detail inspector and JSON snapshot export (`Ctrl+S`).
+- **Context Menu** (`src/ctxmenu/`): Manage Windows right-click menus across **Shell Verbs** (Files, Folders, Folder Background, Desktop Background, Drives — reversible `LegacyDisable` toggle, Shift+Right-Click `Extended` toggle, and custom entry builder), **Shell Extensions** (classic COM `shellex\ContextMenuHandlers` and Windows 11 MSIX `FileExplorerContextMenus` with non-admin `HKCU\...\Shell Extensions\Blocked` toggling), **Send To** (`shell:sendto` reversible enable/disable and shortcut creation), and **New Menu** (`ShellNew` reversible toggle and custom file types), plus a Windows 11 Classic/Modern menu switcher, Explorer restart helper, Regedit jump, slide-over inspector, and JSON snapshot export (`Ctrl+S`).
 - **Repair** (`src/repair/`): Windows Repair & Maintenance hub for `sfc /scannow`, `DISM` (`CheckHealth`, `ScanHealth`, `RestoreHealth`, and combined DISM+SFC), Windows Update service/cache reset (`SoftwareDistribution` & `catroot2`), network stack reset (`ipconfig /flushdns`, DHCP release/renew, Winsock & TCP/IP reset), live UTF-16/UTF-8 terminal streaming, and a **System Restore Point Manager** (list, create, delete via `SRRemoveRestorePoint`, shadow storage quota, and native `rstrui.exe` launcher).
 - **System Info** (`src/sysinfo/`): Detailed OS, CPU, RAM DIMM, motherboard/BIOS, GPU, display, storage, network, and battery specs with live utilization telemetry, PawnIO hardware temperature sensors, global search (`Ctrl+F`), clipboard summary copy, and `.txt`/`.md`/`.json` report export (`Ctrl+S`).
 
@@ -47,6 +48,7 @@ src/
   disk/                Internal/External/USB disk inventory, safe eject, irreversible Drive Wiper, Disk Tools page
   drivers/             PnP/WUA/Driver Store model, service, and Drivers page
   startup/             Startup apps, Scheduled Tasks, Windows Services, and Processes manager
+  ctxmenu/             Windows right-click shell verbs, COM & Win11 extensions, Send To, and New menu manager
   bloat/               Appx/WinGet preinstalled app model, curated bloat catalog, and async removal service
   repair/              SFC/DISM/WU/Network repair queue, System Restore Point manager, Repair page
   sysinfo/             Hardware/OS snapshot, PawnIO & thermal sensors, live telemetry, System Info page
@@ -55,15 +57,15 @@ src/
   log/                 Thread-safe, size-capped file logger & Windows crash handlers (`app_log_*`)
   settings/            JSON persistence, atomic writes, keybinding dispatch & conflicts
   platform/            Windows dark mode (DWM), window positioning, UAC elevation, WinHTTP update checks
-tests/                 Unit tests (`common`, `log`, `updater`, `actions`, `fresh`, `apps`, `tweak`, `cleaner`, `disk`, `drivers`, `startup`, `bloat`, `repair`, `activation`, `sysinfo`)
+tests/                 Unit tests (`common`, `log`, `updater`, `actions`, `fresh`, `apps`, `tweak`, `cleaner`, `disk`, `drivers`, `startup`, `ctxmenu`, `bloat`, `repair`, `activation`, `sysinfo`)
 ```
 
 ## App chrome & settings
 
-- **Menu bar & shortcuts**: **File**, **Edit**, **View**, and **Help** menus, **Ctrl+K** Command Palette (searchable across navigation and every tool's commands), **Ctrl+F** search focus on every page, **Ctrl+S** export on **Fresh Install**, **System Info**, **Tweak**, and **Startup & Services**, **Ctrl+B** sidebar toggle, **Ctrl+,** Settings, **Ctrl+Q** quit, and **F11** fullscreen.
+- **Menu bar & shortcuts**: **File**, **Edit**, **View**, and **Help** menus, **Ctrl+K** Command Palette (searchable across navigation and every tool's commands), **Ctrl+F** search focus on every page, **Ctrl+S** export on **Fresh Install**, **System Info**, **Tweak**, **Startup & Services**, and **Context Menu**, **Ctrl+B** sidebar toggle, **Ctrl+,** Settings, **Ctrl+Q** quit, and **F11** fullscreen.
 - **General & Appearance settings**: Default startup page, automatic System Restore Point preference, silent WinGet default, auto-open output log, theme (**System** / **Light** / **Dark** with DWM dark titlebar), accent color, text scale (`85%`–`135%`), reduce motion, and rebindable keybindings.
 - **Persistence & Diagnostics**: Settings autosave atomically to `%LOCALAPPDATA%\WinKit\settings.json`; logs write to `app.log` (1 MiB rotating) alongside `settings.json` with Windows crash handlers; pre-change tweak backups save to `tweak-backup.json`.
-- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--page <fresh-install|apps|tweak|cleaner|disk-tools|drive-wiper|drivers|startup|tasks|services|processes|repair|activation|system-info>`, `--settings <path>`, and `--software` (force software renderer).
+- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--page <fresh-install|apps|tweak|cleaner|disk-tools|drive-wiper|drivers|startup|tasks|services|processes|context-menu|repair|activation|system-info>`, `--settings <path>`, and `--software` (force software renderer).
 
 ## Build and test
 
