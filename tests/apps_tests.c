@@ -335,7 +335,7 @@ static void test_service_and_page_ui_smoke(void) {
     CHECK(!winget_service_enqueue(svc, WINGET_JOB_INSTALL, "--bad", "Bad", NULL, true, NULL));
     winget_service_destroy(svc);
 
-    /* Render Apps page across all 3 tabs, narrow/wide, light/dark, and expanded drawer. */
+    /* Render Apps page across all 3 tabs, narrow/wide, light/dark, and active task progress bar. */
     apps_page_state page;
     apps_page_init(&page, true);
     CHECK(page.popular_category == -1);
@@ -377,7 +377,6 @@ static void test_service_and_page_ui_smoke(void) {
     CHECK(winget_package_list_push(&page.search_results, &p3));
     page.status.inventory_loaded = true;
     page.status.availability = WINGET_AVAIL_READY;
-    page.drawer_open = true;
 
     const char *badge = apps_page_sidebar_badge(&page);
     CHECK(badge != NULL && strcmp(badge, "2") == 0);
@@ -430,6 +429,42 @@ static void test_service_and_page_ui_smoke(void) {
             page.installed_source_filter = 0;
             page.installed_sort.column = 0;
             page.installed_sort.descending = false;
+
+            /* Exercise compact active progress/cancel bar (single & multi-job) */
+            winget_service *saved_svc = page.service;
+            page.service = NULL;
+            page.status.inventory_loaded = true;
+            page.status.availability = WINGET_AVAIL_READY;
+            page.status.queue_running = true;
+            page.status.queued_count = 0;
+            page.job_count = 1;
+            memset(page.jobs, 0, sizeof page.jobs[0] * 2);
+            page.jobs[0].job_id = 1;
+            page.jobs[0].kind = WINGET_JOB_INSTALL;
+            page.jobs[0].status = WINGET_JOB_RUNNING;
+            snprintf(page.jobs[0].pkg_id, sizeof page.jobs[0].pkg_id, "7zip.7zip");
+            snprintf(page.jobs[0].name, sizeof page.jobs[0].name, "7-Zip 26.04");
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            apps_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+
+            page.status.queued_count = 1;
+            page.job_count = 2;
+            page.jobs[0].kind = WINGET_JOB_UPGRADE;
+            page.jobs[1].job_id = 2;
+            page.jobs[1].kind = WINGET_JOB_INSTALL;
+            page.jobs[1].status = WINGET_JOB_QUEUED;
+            snprintf(page.jobs[1].pkg_id, sizeof page.jobs[1].pkg_id, "Google.AndroidStudio");
+            snprintf(page.jobs[1].name, sizeof page.jobs[1].name, "Android Studio");
+            page.active_tab = APPS_TAB_UPDATES;
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            apps_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+
+            page.status.queue_running = false;
+            page.status.queued_count = 0;
+            page.job_count = 0;
+            page.service = saved_svc;
         }
     }
 

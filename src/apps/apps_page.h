@@ -43,11 +43,6 @@ typedef struct {
 
     /* Options */
     bool silent_mode;
-    bool auto_open_log;
-
-    /* Collapsible output / queue drawer */
-    bool drawer_open;
-    int drawer_narrow_tab; /* 0 = Output, 1 = Queue */
 
     /* Cached UI snapshots from winget_service */
     winget_service_status status;
@@ -106,12 +101,6 @@ typedef struct {
 
     bool *view_sel;
     size_t view_sel_cap;
-
-    /* Live terminal output buffer */
-    char *term_text;
-    cui_terminal_line *term_lines;
-    cui_terminal_buffer term;
-    bool has_term_output;
 
     /* Sidebar badge text cache */
     char badge_buf[16];

@@ -8,13 +8,10 @@
 #include "apps_popular.h"
 #include "winkit_common.h"
 #include <ctype.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define APPS_TERM_TEXT_CAP  (256 * 1024)
-#define APPS_TERM_LINE_CAP  4096
 #define APPS_STORE_URL      "https://apps.microsoft.com/detail/9NBLGGH4NNS1"
 
 static bool str_contains_ci(const char *text, const char *query) {
@@ -152,15 +149,20 @@ static void sync_selection_on_refresh(const winget_package_list *old_list, const
     }
 }
 
+static bool is_queue_busy(const apps_page_state *page) {
+    return page && (page->status.queue_running || page->status.queued_count > 0);
+}
+
 static bool enqueue_job(apps_page_state *page, winget_job_kind kind,
                         const char *pkg_id, const char *name, const char *source) {
     if (!page->service) return false;
-    bool ok = winget_service_enqueue(page->service, kind, pkg_id, name, source,
-                                     page->silent_mode, NULL);
-    if (ok && page->auto_open_log) {
-        page->drawer_open = true;
+    winget_service_status st;
+    winget_service_get_status(page->service, &st);
+    if (!st.queue_running && st.queued_count == 0) {
+        winget_service_clear_finished(page->service);
     }
-    return ok;
+    return winget_service_enqueue(page->service, kind, pkg_id, name, source,
+                                  page->silent_mode, NULL);
 }
 
 static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *chrome) {
@@ -216,15 +218,10 @@ static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *c
         page->job_count = winget_service_copy_jobs(page->service, page->jobs, WINGET_MAX_JOBS);
     }
 
-    /* Drain any streaming output bytes into the built-in terminal ring buffer. */
+    /* Discard streaming output bytes so the service ring buffer stays drained. */
     char chunk[4096];
     for (int iter = 0; iter < 16; ++iter) {
-        size_t got = winget_service_drain_output(page->service, chunk, sizeof chunk);
-        if (got == 0) break;
-        if (page->term_text && page->term_lines) {
-            cui_terminal_write(&page->term, chunk, (int)got);
-            page->has_term_output = true;
-        }
+        if (winget_service_drain_output(page->service, chunk, sizeof chunk) == 0) break;
     }
 
     /* Drain finished job notifications into toasts (deduplicating icon index refreshes). */
@@ -254,7 +251,7 @@ static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *c
                      ev.kind == WINGET_JOB_INSTALL ? "install"
                      : ev.kind == WINGET_JOB_UPGRADE ? "update" : "uninstall",
                      ev.name,
-                     ev.error[0] ? ev.error : "See output log.");
+                     ev.error[0] ? ev.error : "Operation failed.");
             app_chrome_notify(chrome, ui, msg, CUI_TONE_DANGER);
         }
     }
@@ -278,20 +275,10 @@ void apps_page_init(apps_page_state *page, bool screenshot_mode) {
     page->discover_sort.column = -1;
     page->popular_category = -1;
     page->silent_mode = true;
-    page->auto_open_log = true;
 
     winget_package_list_init(&page->installed);
     winget_package_list_init(&page->updates);
     winget_package_list_init(&page->search_results);
-
-    page->term_text = malloc(APPS_TERM_TEXT_CAP);
-    page->term_lines = malloc(APPS_TERM_LINE_CAP * sizeof *page->term_lines);
-    if (page->term_text && page->term_lines) {
-        cui_terminal_init(&page->term, page->term_text, APPS_TERM_TEXT_CAP,
-                          page->term_lines, APPS_TERM_LINE_CAP);
-        cui_terminal_printf(&page->term,
-                            "\x1b[2mReady. Install, update, or uninstall packages to stream live winget output here.\x1b[0m\n");
-    }
 
     page->service = winget_service_create();
     page->icons = app_icons_create(screenshot_mode);
@@ -378,8 +365,6 @@ void apps_page_shutdown(apps_page_state *page) {
     free(page->upd_view_indices);
     free(page->disc_view_indices);
     free(page->view_sel);
-    free(page->term_text);
-    free(page->term_lines);
     memset(page, 0, sizeof *page);
 }
 
@@ -1307,72 +1292,10 @@ static void draw_discover_tab(apps_page_state *page, cui_ctx *ui, bool narrow) {
     }
 }
 
-/* ---------------- Collapsible Activity Queue & Output Drawer ---------------- */
+/* ---------------- Active Task Progress Bar ---------------- */
 
-static void draw_queue_list(apps_page_state *page, cui_ctx *ui) {
-    if (page->job_count == 0) {
-        cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 12,
-                   .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-            cui_muted(ui, "No tasks in queue.");
-        }
-        return;
-    }
-
-    cui_scroll(ui, .id = "apps-queue-scroll", .width = CUI_FILL, .height = CUI_FILL,
-               .pad = 8, .gap = 6) {
-        for (size_t i = 0; i < page->job_count; ++i) {
-            const winget_job *j = &page->jobs[i];
-            cui_push_id_int(ui, (int)j->job_id);
-            cui_row(ui, .width = CUI_FILL, .gap = 8, .pad_x = 8, .pad_y = 6,
-                    .radius = 8, .bg = CUI_COLOR_SURFACE, .border = 1,
-                    .border_color = CUI_COLOR_BORDER_SUBTLE, .align = CUI_ALIGN_CENTER) {
-                if (j->status == WINGET_JOB_RUNNING) {
-                    cui_spinner(ui, 14);
-                } else if (j->status == WINGET_JOB_SUCCEEDED) {
-                    cui_icon(ui, CUI_ICON_CIRCLE_CHECK, 15, CUI_COLOR_SUCCESS);
-                } else if (j->status == WINGET_JOB_FAILED) {
-                    cui_icon(ui, CUI_ICON_CIRCLE_X, 15, CUI_COLOR_DANGER);
-                } else if (j->status == WINGET_JOB_CANCELLED) {
-                    cui_icon(ui, CUI_ICON_CIRCLE_ALERT, 15, CUI_COLOR_WARNING);
-                } else {
-                    cui_icon(ui, CUI_ICON_CLOCK, 15, CUI_COLOR_TEXT_MUTED);
-                }
-
-                cui_column(ui, .width = CUI_FILL, .gap = 1) {
-                    char line1[192];
-                    snprintf(line1, sizeof line1, "%s · %s", job_kind_verb(j->kind), j->name);
-                    cui_text(ui, line1, .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
-                    if (j->error[0]) {
-                        cui_text(ui, j->error, .size = 11,
-                                 .color = j->status == WINGET_JOB_FAILED
-                                     ? CUI_COLOR_DANGER : CUI_COLOR_TEXT_MUTED,
-                                 .nowrap = true);
-                    } else {
-                        cui_text(ui, j->pkg_id, .font = CUI_FONT_MONO, .size = 11,
-                                 .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
-                    }
-                }
-
-                if (j->status == WINGET_JOB_QUEUED) {
-                    if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM,
-                                        .tooltip = "Remove from queue")) {
-                        winget_service_remove_job(page->service, j->job_id);
-                    }
-                } else if (j->status == WINGET_JOB_FAILED || j->status == WINGET_JOB_CANCELLED) {
-                    if (cui_icon_button(ui, CUI_ICON_ROTATE_CCW, .size = CUI_SIZE_SM,
-                                        .tooltip = "Retry task")) {
-                        winget_service_retry_job(page->service, j->job_id);
-                    }
-                }
-            }
-            cui_pop_id(ui);
-        }
-    }
-}
-
-static void draw_output_drawer(apps_page_state *page, cui_ctx *ui) {
-    bool show_bar = page->drawer_open || page->job_count > 0 || page->status.queue_running;
-    if (!show_bar) return;
+static void draw_activity_bar(apps_page_state *page, cui_ctx *ui, float pad_x) {
+    if (!is_queue_busy(page)) return;
 
     const winget_job *running = find_running_job(page);
     size_t finished_count = 0;
@@ -1384,126 +1307,59 @@ static void draw_output_drawer(apps_page_state *page, cui_ctx *ui) {
     }
 
     cui_vec2 vp = cui_viewport_size(ui);
-    bool split_drawer = vp.x >= 880.0f;
 
     cui_separator(ui);
-    cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED) {
-        /* Drawer header bar */
-        cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 6,
-                .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
-            if (cui_icon_button(ui, page->drawer_open ? CUI_ICON_CHEVRON_DOWN : CUI_ICON_CHEVRON_UP,
-                                .size = CUI_SIZE_SM,
-                                .tooltip = page->drawer_open ? "Collapse output log" : "Expand output log")) {
-                page->drawer_open = !page->drawer_open;
-            }
+    cui_row(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
+            .pad_x = pad_x, .pad_y = 7, .gap = 10,
+            .align = CUI_ALIGN_CENTER, .wrap = true) {
+        cui_spinner(ui, 14);
 
-            if (running) {
-                cui_spinner(ui, 14);
-                char summary[256];
+        char summary[256];
+        if (running) {
+            const char *verb = running->kind == WINGET_JOB_INSTALL ? "Installing"
+                             : running->kind == WINGET_JOB_UPGRADE ? "Updating"
+                             : "Uninstalling";
+            if (page->job_count > 1) {
                 size_t done_now = finished_count + 1;
-                if (page->job_count > 1) {
-                    snprintf(summary, sizeof summary, "%s %s (%zu of %zu)…",
-                             running->kind == WINGET_JOB_INSTALL ? "Installing"
-                             : running->kind == WINGET_JOB_UPGRADE ? "Updating" : "Uninstalling",
-                             running->name, done_now, page->job_count);
-                } else {
-                    snprintf(summary, sizeof summary, "%s %s…",
-                             running->kind == WINGET_JOB_INSTALL ? "Installing"
-                             : running->kind == WINGET_JOB_UPGRADE ? "Updating" : "Uninstalling",
-                             running->name);
-                }
-                cui_text(ui, summary, .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
-
-                if (vp.x >= 600.0f) {
-                    if (page->job_count > 1) {
-                        float frac = (float)finished_count / (float)page->job_count;
-                        cui_progress(ui, frac, .width = CUI_PX(96), .height = 5);
-                    } else {
-                        cui_progress(ui, 0.0f, .indeterminate = true, .width = CUI_PX(84), .height = 5);
-                    }
-                }
+                if (done_now > page->job_count) done_now = page->job_count;
+                snprintf(summary, sizeof summary, "%s %s (%zu of %zu)…",
+                         verb, running->name, done_now, page->job_count);
             } else {
-                cui_icon(ui, CUI_ICON_TERMINAL, 14, CUI_COLOR_TEXT_SECONDARY);
-                char summary[128];
-                if (page->job_count == 0) {
-                    snprintf(summary, sizeof summary, "Output log");
-                } else if (page->status.failed_count > 0) {
-                    snprintf(summary, sizeof summary, "Queue idle · %zu done, %zu failed",
-                             page->status.succeeded_count, page->status.failed_count);
-                } else {
-                    snprintf(summary, sizeof summary, "Queue idle · %zu completed",
-                             page->status.succeeded_count);
-                }
-                cui_text(ui, summary, .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
+                snprintf(summary, sizeof summary, "%s %s…", verb, running->name);
             }
+        } else if (page->status.queued_count == 1) {
+            snprintf(summary, sizeof summary, "Starting queued task…");
+        } else if (page->status.queued_count > 1) {
+            snprintf(summary, sizeof summary, "Starting %zu queued tasks…",
+                     page->status.queued_count);
+        } else {
+            snprintf(summary, sizeof summary, "Finishing winget task…");
+        }
+        cui_text(ui, summary, .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
 
-            cui_spacer(ui);
-
-            if (page->drawer_open && !split_drawer) {
-                char q_label[32];
-                snprintf(q_label, sizeof q_label, "Queue (%zu)", page->job_count);
-                const char *panes[2] = { "Output", q_label };
-                cui_segmented(ui, "drawer-pane", panes, 2, &page->drawer_narrow_tab,
-                              .size = CUI_SIZE_SM);
-            }
-
-            if (running) {
-                if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM,
-                               .icon = CUI_ICON_X, .tooltip = "Cancel the active winget process")) {
-                    winget_service_cancel_current(page->service);
-                }
-                if (page->status.queued_count > 0) {
-                    if (cui_button(ui, "Cancel All", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
-                        winget_service_cancel_all(page->service);
-                    }
-                }
-            } else if (finished_count > 0) {
-                if (cui_button(ui, "Clear Done", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
-                    winget_service_clear_finished(page->service);
-                }
-            }
-
-            if (page->drawer_open && page->has_term_output) {
-                if (cui_button(ui, "Clear Log", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
-                               .icon = CUI_ICON_TRASH_2)) {
-                    cui_terminal_clear(&page->term);
-                    page->has_term_output = false;
-                }
+        if (vp.x >= 600.0f) {
+            if (page->job_count > 1) {
+                float frac = (float)finished_count / (float)page->job_count;
+                cui_progress(ui, frac, .width = CUI_PX(96), .height = 5);
+            } else {
+                cui_progress(ui, 0.0f, .indeterminate = true, .width = CUI_PX(84), .height = 5);
             }
         }
 
-        if (page->drawer_open) {
-            cui_separator(ui);
-            float body_h = fmaxf(150.0f, fminf(vp.y * 0.30f, 250.0f));
-            if (split_drawer) {
-                cui_row(ui, .width = CUI_FILL, .height = CUI_PX(body_h),
-                        .align = CUI_ALIGN_STRETCH) {
-                    cui_box(ui, .width = CUI_PX(270), .height = CUI_FILL) {
-                        draw_queue_list(page, ui);
-                    }
-                    cui_separator(ui);
-                    cui_box(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 6) {
-                        if (page->term_text && page->term_lines) {
-                            cui_terminal_result tr = cui_terminal(ui, "apps-winget-terminal",
-                                                                  &page->term, .height = -1,
-                                                                  .size = 12, .no_input = true);
-                            if (tr.link) cui_app_open_url(tr.link);
-                        }
-                    }
-                }
-            } else {
-                cui_box(ui, .width = CUI_FILL, .height = CUI_PX(body_h)) {
-                    if (page->drawer_narrow_tab == 1) {
-                        draw_queue_list(page, ui);
-                    } else if (page->term_text && page->term_lines) {
-                        cui_box(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 6) {
-                            cui_terminal_result tr = cui_terminal(ui, "apps-winget-terminal",
-                                                                  &page->term, .height = -1,
-                                                                  .size = 12, .no_input = true);
-                            if (tr.link) cui_app_open_url(tr.link);
-                        }
-                    }
-                }
+        cui_spacer(ui);
+
+        if (running) {
+            if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM,
+                           .icon = CUI_ICON_X, .tooltip = "Cancel the active winget process")) {
+                winget_service_cancel_current(page->service);
+            }
+        }
+        if (page->status.queued_count > 0) {
+            if (cui_button(ui, running ? "Cancel All" : "Cancel",
+                           .variant = running ? CUI_BUTTON_GHOST : CUI_BUTTON_DANGER,
+                           .size = CUI_SIZE_SM,
+                           .icon = running ? NULL : CUI_ICON_X)) {
+                winget_service_cancel_all(page->service);
             }
         }
     }
@@ -1518,7 +1374,7 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
     float pad_x = narrow ? 14.0f : 22.0f;
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL) {
-        /* Top tab bar + Refresh + Options + Output Log controls */
+        /* Top tab bar + Refresh + Options */
         cui_row(ui, .width = CUI_FILL, .pad_x = pad_x, .pad_y = 8,
                 .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
             char inst_tab[32];
@@ -1569,8 +1425,6 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
                     cui_label(ui, "Winget options");
                     cui_switch(ui, "Silent mode (--silent)", &page->silent_mode,
                                .description = "Run installers unattended when supported");
-                    cui_switch(ui, "Auto-open output log", &page->auto_open_log,
-                               .description = "Show the live drawer when tasks are queued");
                     cui_separator(ui);
                     char ver_line[96];
                     if (page->status.winget_version[0]) {
@@ -1582,28 +1436,6 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
                         snprintf(ver_line, sizeof ver_line, "Detecting winget…");
                     }
                     cui_muted(ui, ver_line);
-                }
-
-                char log_btn_label[32];
-                if (page->status.queue_running) {
-                    snprintf(log_btn_label, sizeof log_btn_label, "Log (%zu)###apps-log-btn",
-                             page->job_count);
-                } else {
-                    snprintf(log_btn_label, sizeof log_btn_label, "Log###apps-log-btn");
-                }
-                if (narrow) {
-                    if (cui_icon_button(ui, CUI_ICON_TERMINAL, .size = CUI_SIZE_SM,
-                                        .selected = page->drawer_open,
-                                        .tooltip = "Toggle output log")) {
-                        page->drawer_open = !page->drawer_open;
-                    }
-                } else {
-                    if (cui_button(ui, log_btn_label, .icon = CUI_ICON_TERMINAL,
-                                   .variant = page->drawer_open ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST,
-                                   .size = CUI_SIZE_SM, .selected = page->drawer_open,
-                                   .tooltip = "Toggle activity queue and live output log")) {
-                        page->drawer_open = !page->drawer_open;
-                    }
                 }
             }
         }
@@ -1647,8 +1479,8 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
             }
         }
 
-        /* Docked collapsible activity queue & live output drawer */
-        draw_output_drawer(page, ui);
+        /* Compact progress/cancel bar while install/update/uninstall tasks are active */
+        draw_activity_bar(page, ui, pad_x);
     }
 
     if (page->icons && app_icons_is_busy(page->icons)) {
@@ -1662,12 +1494,6 @@ static void cmd_refresh_apps(cui_ctx *ui, void *user) {
     (void)ui;
     apps_page_state *page = user;
     if (page && page->service) winget_service_request_refresh(page->service);
-}
-
-static void cmd_toggle_log(cui_ctx *ui, void *user) {
-    (void)ui;
-    apps_page_state *page = user;
-    if (page) page->drawer_open = !page->drawer_open;
 }
 
 static void cmd_upgrade_all(cui_ctx *ui, void *user) {
@@ -1687,13 +1513,6 @@ void apps_page_provide_palette_commands(apps_page_state *page, app_palette_build
         .icon = CUI_ICON_REFRESH_CW,
         .group = "Apps",
         .on_trigger = cmd_refresh_apps,
-        .user = page,
-    });
-    app_palette_add(builder, &(app_palette_command){
-        .title = "Apps: Toggle Output Log",
-        .icon = CUI_ICON_TERMINAL,
-        .group = "Apps",
-        .on_trigger = cmd_toggle_log,
         .user = page,
     });
     if (page->updates.count > 0 && winget_ready_for_actions(page)) {
