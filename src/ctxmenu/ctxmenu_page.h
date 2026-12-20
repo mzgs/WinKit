@@ -24,6 +24,23 @@ typedef enum {
     CTXMENU_INSPECT_SHELLNEW,
 } ctxmenu_inspect_kind;
 
+typedef enum {
+    CTXMENU_BROWSE_NONE = 0,
+    CTXMENU_BROWSE_VERB_EXE,
+    CTXMENU_BROWSE_VERB_ICON,
+    CTXMENU_BROWSE_SUBITEM_FORM_EXE,
+    CTXMENU_BROWSE_ADD_SUBITEM_EXE,
+    CTXMENU_BROWSE_SENDTO_FILE,
+    CTXMENU_BROWSE_SENDTO_FOLDER,
+} ctxmenu_browse_slot;
+
+typedef struct {
+    char label[128];
+    char exe[512];
+    char args[256];
+    char icon[512];
+} ctxmenu_subitem_form;
+
 typedef struct {
     ctxmenu_service *service;
     bool screenshot_mode;
@@ -64,8 +81,9 @@ typedef struct {
     ctxmenu_inspect_kind inspect_kind;
     char inspect_id[384];
 
-    /* Add Custom Shell Verb dialog */
+    /* Add Custom Shell Verb / Cascading Submenu dialog */
     bool add_verb_open;
+    int add_verb_mode;          /* 0 = Single Action, 1 = Submenu (Cascading) */
     char add_verb_name[128];
     int add_verb_target;        /* 0..5 -> Files, All FS, Folders, Folder BG, Desktop BG, Drives */
     int add_verb_prev_target;
@@ -75,7 +93,18 @@ typedef struct {
     int add_verb_position;      /* 0 = Default, 1 = Top, 2 = Bottom */
     int add_verb_scope;         /* 0 = Current User (HKCU), 1 = All Users (HKLM) */
     bool add_verb_shift_only;
+    ctxmenu_subitem_form add_subitems[CTXMENU_MAX_SUBITEMS];
+    int add_subitem_count;
     char add_verb_error[192];
+
+    /* Add Item to Existing Submenu dialog */
+    bool add_subitem_open;
+    char add_subitem_parent_id[384];
+    char add_subitem_label[128];
+    char add_subitem_exe[512];
+    char add_subitem_args[256];
+    char add_subitem_icon[512];
+    char add_subitem_error[192];
 
     /* Add Send To Shortcut dialog */
     bool add_sendto_open;
@@ -91,6 +120,11 @@ typedef struct {
     int add_new_scope;          /* 0 = Current User (HKCU), 1 = All Users (HKLM) */
     char add_new_error[192];
 
+    /* Async file/folder picker state */
+    ctxmenu_file_picker *picker;
+    ctxmenu_browse_slot picker_slot;
+    int picker_subitem_idx;
+
     /* Cached service state & snapshots */
     ctxmenu_service_status status;
     uint64_t synced_verbs_gen;
@@ -99,6 +133,7 @@ typedef struct {
     uint64_t synced_shellnew_gen;
 
     ctxmenu_verb_list verbs;
+    ctxmenu_subitem_list subitems;
     ctxmenu_ext_list exts;
     ctxmenu_sendto_list sendto;
     ctxmenu_shellnew_list shellnew;

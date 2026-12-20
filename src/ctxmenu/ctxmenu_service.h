@@ -65,6 +65,7 @@ void ctxmenu_service_request_scan_all(ctxmenu_service *svc);
 
 /* Snapshot copy helpers (thread-safe) */
 bool ctxmenu_service_copy_verbs(ctxmenu_service *svc, ctxmenu_verb_list *out);
+bool ctxmenu_service_copy_subitems(ctxmenu_service *svc, ctxmenu_subitem_list *out);
 bool ctxmenu_service_copy_exts(ctxmenu_service *svc, ctxmenu_ext_list *out);
 bool ctxmenu_service_copy_sendto(ctxmenu_service *svc, ctxmenu_sendto_list *out);
 bool ctxmenu_service_copy_shellnew(ctxmenu_service *svc, ctxmenu_shellnew_list *out);
@@ -81,6 +82,14 @@ bool ctxmenu_service_set_verb_extended(ctxmenu_service *svc, const ctxmenu_verb_
 bool ctxmenu_service_add_verb(ctxmenu_service *svc, ctxmenu_target target, ctxmenu_hive hive,
                               const char *display_name, const char *command,
                               const char *icon_path, const char *position, bool shift_only);
+bool ctxmenu_service_add_submenu(ctxmenu_service *svc, ctxmenu_target target, ctxmenu_hive hive,
+                                 const char *display_name, const char *icon_path,
+                                 const char *position, bool shift_only,
+                                 const ctxmenu_subitem_draft *items, size_t item_count);
+bool ctxmenu_service_add_subitem(ctxmenu_service *svc, const ctxmenu_verb_item *parent,
+                                 const char *label, const char *command, const char *icon_path);
+bool ctxmenu_service_set_subitem_enabled(ctxmenu_service *svc, const ctxmenu_subitem *item, bool enabled);
+bool ctxmenu_service_delete_subitem(ctxmenu_service *svc, const ctxmenu_subitem *item);
 bool ctxmenu_service_delete_verb(ctxmenu_service *svc, const ctxmenu_verb_item *item);
 
 /* Shell extension mutations */
@@ -100,6 +109,15 @@ bool ctxmenu_service_delete_shellnew(ctxmenu_service *svc, const ctxmenu_shellne
 
 /* Async Explorer restart */
 bool ctxmenu_service_restart_explorer(ctxmenu_service *svc);
+
+/* Async non-blocking native Windows IFileOpenDialog picker (runs on a dedicated STA thread) */
+typedef struct ctxmenu_file_picker ctxmenu_file_picker;
+ctxmenu_file_picker *ctxmenu_picker_start(const char *title, const char *filter_name,
+                                          const char *filter_spec, bool pick_folder,
+                                          void *owner_hwnd);
+bool ctxmenu_picker_poll(ctxmenu_file_picker *picker, bool *accepted_out,
+                         char *path_out, size_t path_cap);
+void ctxmenu_picker_release(ctxmenu_file_picker *picker);
 
 /* Non-blocking OS/Shell utilities */
 bool ctxmenu_service_reveal_in_explorer(const char *file_path);

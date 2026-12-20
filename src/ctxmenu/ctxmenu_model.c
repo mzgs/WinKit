@@ -52,6 +52,7 @@ bool LIST_T##_copy(LIST_T *dst, const LIST_T *src) { \
 }
 
 DEFINE_CTXMENU_LIST_OPS(ctxmenu_verb_item, ctxmenu_verb_list)
+DEFINE_CTXMENU_LIST_OPS(ctxmenu_subitem, ctxmenu_subitem_list)
 DEFINE_CTXMENU_LIST_OPS(ctxmenu_ext_item, ctxmenu_ext_list)
 DEFINE_CTXMENU_LIST_OPS(ctxmenu_sendto_item, ctxmenu_sendto_list)
 DEFINE_CTXMENU_LIST_OPS(ctxmenu_shellnew_item, ctxmenu_shellnew_list)
@@ -384,6 +385,18 @@ bool ctxmenu_sanitize_key_name(const char *label, char *out, size_t cap) {
         out[--len] = '\0';
     }
     return out[0] != '\0';
+}
+
+bool ctxmenu_format_subitem_key(size_t one_based_index, const char *label, char *out, size_t cap) {
+    if (!out || cap < 6) return false;
+    out[0] = '\0';
+    char clean[128] = { 0 };
+    if (!ctxmenu_sanitize_key_name(label, clean, sizeof clean)) return false;
+    for (char *p = clean; *p; ++p) {
+        if (*p == ' ') *p = '_';
+    }
+    int n = snprintf(out, cap, "%02zu_%s", one_based_index, clean);
+    return n > 0 && (size_t)n < cap;
 }
 
 bool ctxmenu_normalize_extension(const char *raw, char *out, size_t cap) {
@@ -748,6 +761,7 @@ size_t ctxmenu_parse_appx_context_menus(const char *xml, ctxmenu_appx_verb *out,
 
 char *ctxmenu_export_snapshot_json(bool classic_menu_enabled,
                                    const ctxmenu_verb_list *verbs,
+                                   const ctxmenu_subitem_list *subitems,
                                    const ctxmenu_ext_list *exts,
                                    const ctxmenu_sendto_list *sendto,
                                    const ctxmenu_shellnew_list *shellnew) {
@@ -772,9 +786,25 @@ char *ctxmenu_export_snapshot_json(bool classic_menu_enabled,
             yyjson_mut_obj_add_bool(doc, o, "enabled", v->enabled);
             yyjson_mut_obj_add_bool(doc, o, "extended_shift", v->extended_shift);
             yyjson_mut_obj_add_bool(doc, o, "programmatic_only", v->programmatic_only);
+            yyjson_mut_obj_add_bool(doc, o, "is_submenu", v->has_subcommands);
             yyjson_mut_obj_add_str(doc, o, "command", v->command);
             yyjson_mut_obj_add_str(doc, o, "reg_path", v->reg_path);
             yyjson_mut_obj_add_str(doc, o, "publisher", v->publisher);
+            if (subitems && v->subitem_count > 0) {
+                yyjson_mut_val *arr_sub = yyjson_mut_arr(doc);
+                yyjson_mut_obj_add_val(doc, o, "subitems", arr_sub);
+                for (size_t si = 0; si < subitems->count; ++si) {
+                    const ctxmenu_subitem *sub = &subitems->items[si];
+                    if (!winkit_str_eq_ci(sub->parent_id, v->id)) continue;
+                    yyjson_mut_val *so = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_str(doc, so, "display_name", sub->display_name);
+                    yyjson_mut_obj_add_str(doc, so, "key_name", sub->key_name);
+                    yyjson_mut_obj_add_bool(doc, so, "enabled", sub->enabled);
+                    yyjson_mut_obj_add_str(doc, so, "command", sub->command);
+                    yyjson_mut_obj_add_str(doc, so, "reg_path", sub->reg_path);
+                    yyjson_mut_arr_append(arr_sub, so);
+                }
+            }
             yyjson_mut_arr_append(arr_verbs, o);
         }
     }

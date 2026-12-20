@@ -81,8 +81,15 @@ static const ctxmenu_target k_add_verb_targets[] = {
     CTXMENU_TARGET_DRIVE,
 };
 
-static void open_add_verb_dialog(ctxmenu_page_state *page) {
+static void init_subitem_slot(ctxmenu_subitem_form *slot, ctxmenu_target target) {
+    if (!slot) return;
+    memset(slot, 0, sizeof *slot);
+    snprintf(slot->args, sizeof slot->args, "%s", ctxmenu_target_default_arg(target));
+}
+
+static void open_add_verb_dialog(ctxmenu_page_state *page, int mode) {
     if (!page) return;
+    page->add_verb_mode = (mode == 1) ? 1 : 0;
     page->add_verb_name[0] = '\0';
     page->add_verb_target = 3; /* Folder Background default — very common customization */
     page->add_verb_prev_target = 3;
@@ -93,8 +100,22 @@ static void open_add_verb_dialog(ctxmenu_page_state *page) {
     page->add_verb_position = 0;
     page->add_verb_scope = 0; /* HKCU (no admin required) */
     page->add_verb_shift_only = false;
+    page->add_subitem_count = 1;
+    init_subitem_slot(&page->add_subitems[0], k_add_verb_targets[page->add_verb_target]);
     page->add_verb_error[0] = '\0';
     page->add_verb_open = true;
+}
+
+static void open_add_subitem_dialog(ctxmenu_page_state *page, const ctxmenu_verb_item *parent) {
+    if (!page || !parent) return;
+    snprintf(page->add_subitem_parent_id, sizeof page->add_subitem_parent_id, "%s", parent->id);
+    page->add_subitem_label[0] = '\0';
+    page->add_subitem_exe[0] = '\0';
+    snprintf(page->add_subitem_args, sizeof page->add_subitem_args, "%s",
+             ctxmenu_target_default_arg(parent->target));
+    page->add_subitem_icon[0] = '\0';
+    page->add_subitem_error[0] = '\0';
+    page->add_subitem_open = true;
 }
 
 static void open_add_sendto_dialog(ctxmenu_page_state *page) {
@@ -157,11 +178,121 @@ static bool ext_unblock_needs_admin(const ctxmenu_ext_item *e) {
     return e->blocked_hklm || (e->disabled_by_dash && e->is_hklm_reg);
 }
 
+static void fill_stem_from_path(const char *path, const char *prefix, char *out, size_t cap) {
+    if (!path || !path[0] || !out || cap == 0 || out[0]) return;
+    const char *slash = strrchr(path, '\\');
+    const char *stem = (slash && slash[1]) ? slash + 1 : path;
+    snprintf(out, cap, "%s%s", prefix ? prefix : "", stem);
+    char *dot = strrchr(out, '.');
+    if (dot && (!slash || dot > out + (prefix ? strlen(prefix) : 0))) {
+        *dot = '\0';
+    }
+}
+
+static void cancel_async_browse(ctxmenu_page_state *page) {
+    if (!page || !page->picker) return;
+    ctxmenu_picker_release(page->picker);
+    page->picker = NULL;
+    page->picker_slot = CTXMENU_BROWSE_NONE;
+    page->picker_subitem_idx = -1;
+}
+
+static void start_async_browse(ctxmenu_page_state *page, ctxmenu_browse_slot slot,
+                               int subitem_idx, const char *title,
+                               const char *filter_name, const char *filter_spec,
+                               bool pick_folder) {
+    if (!page || page->picker) return;
+    void *hwnd = cui_app_native_window(NULL);
+    ctxmenu_file_picker *p = ctxmenu_picker_start(title, filter_name, filter_spec, pick_folder, hwnd);
+    if (!p) return;
+    page->picker = p;
+    page->picker_slot = slot;
+    page->picker_subitem_idx = subitem_idx;
+}
+
+static void poll_async_browse(ctxmenu_page_state *page, cui_ctx *ui) {
+    if (!page || !page->picker) return;
+    bool accepted = false;
+    char chosen[1024] = { 0 };
+    if (!ctxmenu_picker_poll(page->picker, &accepted, chosen, sizeof chosen)) {
+        if (ui) cui_request_wakeup(ui, 0.05f);
+        return;
+    }
+
+    ctxmenu_browse_slot slot = page->picker_slot;
+    int sub_idx = page->picker_subitem_idx;
+    ctxmenu_picker_release(page->picker);
+    page->picker = NULL;
+    page->picker_slot = CTXMENU_BROWSE_NONE;
+    page->picker_subitem_idx = -1;
+
+    if (!accepted || !chosen[0]) {
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+
+    switch (slot) {
+    case CTXMENU_BROWSE_VERB_EXE:
+        if (page->add_verb_open) {
+            snprintf(page->add_verb_exe, sizeof page->add_verb_exe, "%s", chosen);
+            if (!page->add_verb_icon[0]) {
+                snprintf(page->add_verb_icon, sizeof page->add_verb_icon, "%s", chosen);
+            }
+            fill_stem_from_path(chosen, "Open with ", page->add_verb_name, sizeof page->add_verb_name);
+        }
+        break;
+    case CTXMENU_BROWSE_VERB_ICON:
+        if (page->add_verb_open) {
+            snprintf(page->add_verb_icon, sizeof page->add_verb_icon, "%s", chosen);
+        }
+        break;
+    case CTXMENU_BROWSE_SUBITEM_FORM_EXE:
+        if (page->add_verb_open && sub_idx >= 0 && sub_idx < page->add_subitem_count) {
+            ctxmenu_subitem_form *sf = &page->add_subitems[sub_idx];
+            snprintf(sf->exe, sizeof sf->exe, "%s", chosen);
+            if (!sf->icon[0]) snprintf(sf->icon, sizeof sf->icon, "%s", chosen);
+            fill_stem_from_path(chosen, "", sf->label, sizeof sf->label);
+        }
+        break;
+    case CTXMENU_BROWSE_ADD_SUBITEM_EXE:
+        if (page->add_subitem_open) {
+            snprintf(page->add_subitem_exe, sizeof page->add_subitem_exe, "%s", chosen);
+            if (!page->add_subitem_icon[0]) {
+                snprintf(page->add_subitem_icon, sizeof page->add_subitem_icon, "%s", chosen);
+            }
+            fill_stem_from_path(chosen, "", page->add_subitem_label, sizeof page->add_subitem_label);
+        }
+        break;
+    case CTXMENU_BROWSE_SENDTO_FILE:
+        if (page->add_sendto_open) {
+            snprintf(page->add_sendto_target, sizeof page->add_sendto_target, "%s", chosen);
+            fill_stem_from_path(chosen, "", page->add_sendto_name, sizeof page->add_sendto_name);
+        }
+        break;
+    case CTXMENU_BROWSE_SENDTO_FOLDER:
+        if (page->add_sendto_open) {
+            snprintf(page->add_sendto_target, sizeof page->add_sendto_target, "%s", chosen);
+            if (!page->add_sendto_name[0]) {
+                const char *slash = strrchr(chosen, '\\');
+                snprintf(page->add_sendto_name, sizeof page->add_sendto_name, "%s",
+                         (slash && slash[1]) ? slash + 1 : chosen);
+            }
+        }
+        break;
+    default:
+        break;
+    }
+
+    if (ui) cui_request_redraw(ui);
+}
+
 /* ---------------- Service Synchronization ---------------- */
 
 static void sync_service_state(ctxmenu_page_state *page, cui_ctx *ui, app_chrome *chrome,
                                bool start_if_needed) {
-    if (!page || !page->service) return;
+    if (!page) return;
+    poll_async_browse(page, ui);
+    if (!page->service) return;
 
     if (start_if_needed && !page->initial_scan_started && !page->screenshot_mode) {
         page->initial_scan_started = true;
@@ -173,6 +304,7 @@ static void sync_service_state(ctxmenu_page_state *page, cui_ctx *ui, app_chrome
     if (page->status.verbs_gen != page->synced_verbs_gen) {
         page->synced_verbs_gen = page->status.verbs_gen;
         ctxmenu_service_copy_verbs(page->service, &page->verbs);
+        ctxmenu_service_copy_subitems(page->service, &page->subitems);
     }
     if (page->status.exts_gen != page->synced_exts_gen) {
         page->synced_exts_gen = page->status.exts_gen;
@@ -220,6 +352,7 @@ void ctxmenu_page_init(ctxmenu_page_state *page, bool screenshot_mode, const cha
     page->newmenu_sort.descending = false;
 
     ctxmenu_verb_list_init(&page->verbs);
+    ctxmenu_subitem_list_init(&page->subitems);
     ctxmenu_ext_list_init(&page->exts);
     ctxmenu_sendto_list_init(&page->sendto);
     ctxmenu_shellnew_list_init(&page->shellnew);
@@ -232,11 +365,13 @@ void ctxmenu_page_init(ctxmenu_page_state *page, bool screenshot_mode, const cha
 
 void ctxmenu_page_shutdown(ctxmenu_page_state *page) {
     if (!page) return;
+    cancel_async_browse(page);
     if (page->service) {
         ctxmenu_service_destroy(page->service);
         page->service = NULL;
     }
     ctxmenu_verb_list_free(&page->verbs);
+    ctxmenu_subitem_list_free(&page->subitems);
     ctxmenu_ext_list_free(&page->exts);
     ctxmenu_sendto_list_free(&page->sendto);
     ctxmenu_shellnew_list_free(&page->shellnew);
@@ -275,7 +410,7 @@ void ctxmenu_page_trigger_export(ctxmenu_page_state *page, cui_ctx *ui, app_chro
         return;
     }
     char *json = ctxmenu_export_snapshot_json(page->status.classic_menu_enabled,
-                                              &page->verbs, &page->exts,
+                                              &page->verbs, &page->subitems, &page->exts,
                                               &page->sendto, &page->shellnew);
     bool ok = json && ctxmenu_service_write_utf8_file(path, json);
     free(json);
@@ -528,7 +663,7 @@ static void draw_verbs_tab(ctxmenu_page_state *page, cui_ctx *ui, app_chrome *ch
                                     .icon = CUI_ICON_TERMINAL,
                                     .description = "Add a custom right-click menu action for files, folders, or the desktop.",
                                     .action = "Add Entry")) {
-                    open_add_verb_dialog(page);
+                    open_add_verb_dialog(page, 0);
                 }
             } else {
                 cui_empty_state(ui, "No matching shell verbs",
@@ -1277,6 +1412,61 @@ static void draw_inspector_sheet(ctxmenu_page_state *page, cui_ctx *ui, app_chro
                                        .description = "Toggles the Extended registry value so the verb only appears when holding Shift")) {
                             ctxmenu_service_set_verb_extended(page->service, v, sh);
                         }
+                        if (v->is_local_submenu || v->subitem_count > 0) {
+                            cui_separator(ui);
+                            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                                char shdr[64];
+                                snprintf(shdr, sizeof shdr, "Submenu Items (%zu)", v->subitem_count);
+                                cui_text(ui, shdr, .font = CUI_FONT_MEDIUM, .size = 12);
+                                cui_spacer(ui);
+                                if (cui_button(ui, "Add Item", .icon = CUI_ICON_PLUS,
+                                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                               .disabled = blocked_admin,
+                                               .tooltip = blocked_admin ? "Requires Administrator privileges"
+                                                                        : "Add a new action inside this submenu")) {
+                                    open_add_subitem_dialog(page, v);
+                                }
+                            }
+                            size_t shown_subs = 0;
+                            for (size_t si = 0; si < page->subitems.count; ++si) {
+                                const ctxmenu_subitem *sub = &page->subitems.items[si];
+                                if (!winkit_str_eq_ci(sub->parent_id, v->id)) continue;
+                                shown_subs++;
+                                cui_push_id(ui, sub->id);
+                                cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
+                                           .radius = 8, .pad_x = 10, .pad_y = 8, .gap = 4) {
+                                    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                                        cui_text(ui, sub->display_name, .font = CUI_FONT_MEDIUM,
+                                                 .size = 12, .nowrap = true, .width = CUI_FILL);
+                                        bool sub_en = sub->enabled;
+                                        if (cui_switch(ui, "##sub-en", &sub_en, .disabled = blocked_admin)) {
+                                            ctxmenu_service_set_subitem_enabled(page->service, sub, sub_en);
+                                        }
+                                        if (blocked_admin) {
+                                            cui_icon_button(ui, CUI_ICON_TRASH_2, .size = CUI_SIZE_SM,
+                                                            .disabled = true,
+                                                            .tooltip = "Requires Administrator privileges");
+                                        } else {
+                                            if (cui_confirm_button(ui, CUI_ICON_TRASH_2,
+                                                                   .confirm_label = "Delete",
+                                                                   .variant = CUI_BUTTON_GHOST,
+                                                                   .size = CUI_SIZE_SM)) {
+                                                ctxmenu_service_delete_subitem(page->service, sub);
+                                            }
+                                            cui_tooltip(ui, "Delete submenu item");
+                                        }
+                                    }
+                                    cui_text(ui, sub->command[0] ? sub->command : "—",
+                                             .font = CUI_FONT_MONO, .size = 11,
+                                             .color = sub->target_missing ? CUI_COLOR_WARNING : CUI_COLOR_TEXT_MUTED,
+                                             .nowrap = true, .width = CUI_FILL);
+                                }
+                                cui_pop_id(ui);
+                            }
+                            if (shown_subs == 0) {
+                                cui_secondary(ui, "No child items yet. Click Add Item to populate this submenu.");
+                            }
+                        }
                         cui_separator(ui);
                         draw_kv_row(ui, "Registry Key", v->key_name, true);
                         draw_kv_row(ui, "Context", ctxmenu_target_label(v->target), false);
@@ -1513,17 +1703,28 @@ static void draw_add_verb_dialog(ctxmenu_page_state *page, cui_ctx *ui, app_chro
     float vp_w = cui_viewport_size(ui).x;
     bool compact = vp_w < 540.0f;
     float body_max_h = dialog_body_max_height(ui);
+    bool is_submenu = (page->add_verb_mode == 1);
 
-    cui_dialog(ui, "Add Context Menu Entry", &page->add_verb_open, .width = 560) {
+    cui_dialog(ui, "Add Context Menu Entry",
+               &page->add_verb_open, .width = 580) {
         cui_column(ui, .id = "ctx-add-verb-body", .width = CUI_FILL,
                    .max_height = body_max_h, .scroll_y = true, .gap = 10) {
-            /* Row 1: Menu label + Context target */
+            /* Entry Type Switcher */
+            static const char *const mode_labels[] = { "Single Action", "Submenu (Cascading)" };
+            if (cui_segmented(ui, "ctx-add-verb-mode", mode_labels, 2,
+                              &page->add_verb_mode, .full_width = true)) {
+                page->add_verb_error[0] = '\0';
+                is_submenu = (page->add_verb_mode == 1);
+            }
+
+            /* Row 1: Menu/Submenu label + Context target */
             cui_box(ui, .dir = compact ? CUI_COLUMN : CUI_ROW, .width = CUI_FILL,
                     .gap = 10, .align = compact ? CUI_ALIGN_STRETCH : CUI_ALIGN_END) {
                 cui_box(ui, .width = CUI_FILL) {
                     cui_input(ui, "ctx-add-verb-name", page->add_verb_name, sizeof page->add_verb_name,
-                              .label = "Menu label",
-                              .placeholder = "e.g. Open in VS Code",
+                              .label = is_submenu ? "Submenu label" : "Menu label",
+                              .placeholder = is_submenu ? "e.g. Creative Apps or Dev Tools"
+                                                        : "e.g. Open in VS Code",
                               .width = CUI_FILL);
                 }
                 cui_column(ui, .width = compact ? CUI_FILL : CUI_PX(204), .gap = 4) {
@@ -1534,73 +1735,94 @@ static void draw_add_verb_dialog(ctxmenu_page_state *page, cui_ctx *ui, app_chro
                     };
                     if (cui_select(ui, "ctx-add-verb-target", tgt_labels, 6,
                                    &page->add_verb_target, .width = CUI_FILL)) {
-                        /* Update default placeholder argument if user hasn't customized it */
                         const char *prev_def = ctxmenu_target_default_arg(k_add_verb_targets[page->add_verb_prev_target]);
+                        const char *new_def = ctxmenu_target_default_arg(k_add_verb_targets[page->add_verb_target]);
                         if (strcmp(page->add_verb_args, prev_def) == 0 || !page->add_verb_args[0]) {
-                            snprintf(page->add_verb_args, sizeof page->add_verb_args, "%s",
-                                     ctxmenu_target_default_arg(k_add_verb_targets[page->add_verb_target]));
+                            snprintf(page->add_verb_args, sizeof page->add_verb_args, "%s", new_def);
+                        }
+                        for (int i = 0; i < page->add_subitem_count; ++i) {
+                            if (strcmp(page->add_subitems[i].args, prev_def) == 0 || !page->add_subitems[i].args[0]) {
+                                snprintf(page->add_subitems[i].args, sizeof page->add_subitems[i].args, "%s", new_def);
+                            }
                         }
                         page->add_verb_prev_target = page->add_verb_target;
                     }
                 }
             }
 
-            /* Row 2: Program or script */
-            cui_column(ui, .width = CUI_FILL, .gap = 4) {
-                cui_text(ui, "Program or script", .font = CUI_FONT_MEDIUM, .size = 12);
-                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-                    cui_input(ui, "ctx-add-verb-exe", page->add_verb_exe, sizeof page->add_verb_exe,
-                              .placeholder = "C:\\Path\\To\\Program.exe",
-                              .width = CUI_FILL);
-                    if (cui_button(ui, "Browse…", .icon = CUI_ICON_FOLDER_OPEN,
-                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_MD)) {
-                        char chosen[512] = { 0 };
-                        if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
-                                .kind = CUI_FILE_OPEN,
-                                .title = "Choose Program or Script",
-                                .filter_name = "Programs & Scripts",
-                                .filter = "exe;bat;cmd;ps1;vbs",
-                            }, chosen, sizeof chosen)) {
-                            snprintf(page->add_verb_exe, sizeof page->add_verb_exe, "%s", chosen);
-                            if (!page->add_verb_icon[0]) {
-                                snprintf(page->add_verb_icon, sizeof page->add_verb_icon, "%s", chosen);
-                            }
-                            if (!page->add_verb_name[0]) {
-                                const char *slash = strrchr(chosen, '\\');
-                                const char *stem = slash ? slash + 1 : chosen;
-                                snprintf(page->add_verb_name, sizeof page->add_verb_name, "Open with %s", stem);
-                                char *dot = strrchr(page->add_verb_name, '.');
-                                if (dot) *dot = '\0';
+            if (!is_submenu) {
+                /* Single Action fields */
+                cui_column(ui, .width = CUI_FILL, .gap = 4) {
+                    cui_text(ui, "Program or script", .font = CUI_FONT_MEDIUM, .size = 12);
+                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                        cui_input(ui, "ctx-add-verb-exe", page->add_verb_exe, sizeof page->add_verb_exe,
+                                  .placeholder = "C:\\Path\\To\\Program.exe",
+                                  .width = CUI_FILL);
+                        bool busy_here = (page->picker != NULL && page->picker_slot == CTXMENU_BROWSE_VERB_EXE);
+                        if (cui_button(ui, "Browse…", .icon = CUI_ICON_FOLDER_OPEN,
+                                       .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_MD,
+                                       .loading = busy_here,
+                                       .disabled = (page->picker != NULL && !busy_here))) {
+                            start_async_browse(page, CTXMENU_BROWSE_VERB_EXE, -1,
+                                               "Choose Program or Script",
+                                               "Programs & Shortcuts", "*.exe;*.lnk;*.bat;*.cmd;*.ps1;*.vbs",
+                                               false);
+                        }
+                    }
+                }
+
+                cui_box(ui, .dir = compact ? CUI_COLUMN : CUI_ROW, .width = CUI_FILL,
+                        .gap = 10, .align = compact ? CUI_ALIGN_STRETCH : CUI_ALIGN_END) {
+                    cui_box(ui, .width = CUI_FILL) {
+                        cui_input(ui, "ctx-add-verb-args", page->add_verb_args, sizeof page->add_verb_args,
+                                  .label = "Arguments (%1 = item, %V = folder)",
+                                  .placeholder = "Optional (e.g. \"%1\" or \"%V\")",
+                                  .width = CUI_FILL);
+                    }
+                    cui_column(ui, .width = compact ? CUI_FILL : CUI_PX(128), .gap = 4) {
+                        cui_text(ui, "Position", .font = CUI_FONT_MEDIUM, .size = 12);
+                        static const char *const pos_items[] = { "Default", "Top", "Bottom" };
+                        cui_select(ui, "ctx-add-verb-pos", pos_items, 3,
+                                   &page->add_verb_position, .width = CUI_FILL);
+                    }
+                }
+
+                cui_input(ui, "ctx-add-verb-icon", page->add_verb_icon, sizeof page->add_verb_icon,
+                          .label = "Icon path (optional)",
+                          .placeholder = "Defaults to program executable",
+                          .width = CUI_FILL);
+            } else {
+                /* Submenu header icon + Position */
+                cui_box(ui, .dir = compact ? CUI_COLUMN : CUI_ROW, .width = CUI_FILL,
+                        .gap = 10, .align = compact ? CUI_ALIGN_STRETCH : CUI_ALIGN_END) {
+                    cui_column(ui, .width = CUI_FILL, .gap = 4) {
+                        cui_text(ui, "Submenu icon (optional)", .font = CUI_FONT_MEDIUM, .size = 12);
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                            cui_input(ui, "ctx-add-verb-icon", page->add_verb_icon, sizeof page->add_verb_icon,
+                                      .placeholder = "Optional .exe, .ico, or shell32.dll,index",
+                                      .width = CUI_FILL);
+                            bool busy_icon = (page->picker != NULL && page->picker_slot == CTXMENU_BROWSE_VERB_ICON);
+                            if (cui_icon_button(ui, CUI_ICON_FOLDER_OPEN, .size = CUI_SIZE_MD,
+                                                .loading = busy_icon,
+                                                .disabled = (page->picker != NULL && !busy_icon),
+                                                .tooltip = "Browse for icon or executable")) {
+                                start_async_browse(page, CTXMENU_BROWSE_VERB_ICON, -1,
+                                                   "Choose Submenu Icon",
+                                                   "Icons & Programs", "*.ico;*.exe;*.dll;*.lnk",
+                                                   false);
                             }
                         }
+                    }
+                    cui_column(ui, .width = compact ? CUI_FILL : CUI_PX(128), .gap = 4) {
+                        cui_text(ui, "Position", .font = CUI_FONT_MEDIUM, .size = 12);
+                        static const char *const pos_items[] = { "Default", "Top", "Bottom" };
+                        cui_select(ui, "ctx-add-verb-pos", pos_items, 3,
+                                   &page->add_verb_position, .width = CUI_FILL);
                     }
                 }
             }
 
-            /* Row 3: Arguments + Position */
-            cui_box(ui, .dir = compact ? CUI_COLUMN : CUI_ROW, .width = CUI_FILL,
-                    .gap = 10, .align = compact ? CUI_ALIGN_STRETCH : CUI_ALIGN_END) {
-                cui_box(ui, .width = CUI_FILL) {
-                    cui_input(ui, "ctx-add-verb-args", page->add_verb_args, sizeof page->add_verb_args,
-                              .label = "Arguments (%1 = item, %V = folder)",
-                              .placeholder = "Optional (e.g. \"%1\" or \"%V\")",
-                              .width = CUI_FILL);
-                }
-                cui_column(ui, .width = compact ? CUI_FILL : CUI_PX(128), .gap = 4) {
-                    cui_text(ui, "Position", .font = CUI_FONT_MEDIUM, .size = 12);
-                    static const char *const pos_items[] = { "Default", "Top", "Bottom" };
-                    cui_select(ui, "ctx-add-verb-pos", pos_items, 3,
-                               &page->add_verb_position, .width = CUI_FILL);
-                }
-            }
-
-            /* Row 4: Icon path */
-            cui_input(ui, "ctx-add-verb-icon", page->add_verb_icon, sizeof page->add_verb_icon,
-                      .label = "Icon path (optional)",
-                      .placeholder = "Defaults to program executable",
-                      .width = CUI_FILL);
-
-            /* Row 5: Scope */
+            /* Scope & Shift-only */
             cui_column(ui, .width = CUI_FILL, .gap = 5) {
                 cui_text(ui, "Scope", .font = CUI_FONT_MEDIUM, .size = 12);
                 static const char *const scopes[] = { "Current User (HKCU)", "All Users (HKLM)" };
@@ -1615,13 +1837,107 @@ static void draw_add_verb_dialog(ctxmenu_page_state *page, cui_ctx *ui, app_chro
             cui_checkbox(ui, "Only show when holding Shift + Right-Click (Extended)",
                          &page->add_verb_shift_only);
 
-            char preview[1024] = { 0 };
-            if (ctxmenu_build_command_line(page->add_verb_exe, page->add_verb_args, preview, sizeof preview)) {
-                cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
-                           .radius = 8, .pad_x = 10, .pad_y = 6, .gap = 2) {
-                    cui_text(ui, "Command preview", .size = 11, .color = CUI_COLOR_TEXT_MUTED);
-                    cui_text(ui, preview, .font = CUI_FONT_MONO, .size = 11,
-                             .color = CUI_COLOR_TEXT_SECONDARY, .nowrap = true, .width = CUI_FILL);
+            if (!is_submenu) {
+                char preview[1024] = { 0 };
+                if (ctxmenu_build_command_line(page->add_verb_exe, page->add_verb_args, preview, sizeof preview)) {
+                    cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
+                               .radius = 8, .pad_x = 10, .pad_y = 6, .gap = 2) {
+                        cui_text(ui, "Command preview", .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+                        cui_text(ui, preview, .font = CUI_FONT_MONO, .size = 11,
+                                 .color = CUI_COLOR_TEXT_SECONDARY, .nowrap = true, .width = CUI_FILL);
+                    }
+                }
+            } else {
+                /* Submenu Items Builder */
+                cui_separator(ui);
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    char hdr[64];
+                    snprintf(hdr, sizeof hdr, "Submenu Items (%d / %d)",
+                             page->add_subitem_count, CTXMENU_MAX_SUBITEMS);
+                    cui_text(ui, hdr, .font = CUI_FONT_MEDIUM, .size = 12);
+                    cui_spacer(ui);
+                    if (cui_button(ui, "Add Item", .icon = CUI_ICON_PLUS,
+                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                   .disabled = page->add_subitem_count >= CTXMENU_MAX_SUBITEMS)) {
+                        if (page->add_subitem_count < CTXMENU_MAX_SUBITEMS) {
+                            init_subitem_slot(&page->add_subitems[page->add_subitem_count],
+                                              k_add_verb_targets[page->add_verb_target]);
+                            page->add_subitem_count++;
+                        }
+                    }
+                }
+
+                int move_up = -1, move_dn = -1, remove_at = -1;
+                for (int i = 0; i < page->add_subitem_count; ++i) {
+                    ctxmenu_subitem_form *sf = &page->add_subitems[i];
+                    cui_push_id_int(ui, i);
+                    cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
+                               .radius = 8, .pad = 10, .gap = 6) {
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                            char num[16];
+                            snprintf(num, sizeof num, "#%d", i + 1);
+                            cui_badge(ui, num, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+                            cui_input(ui, "sub-label", sf->label, sizeof sf->label,
+                                      .placeholder = "Item label (e.g. Blender 5.3)",
+                                      .size = CUI_SIZE_SM, .width = CUI_FILL);
+                            bool picker_active = (page->picker != NULL);
+                            if (cui_icon_button(ui, CUI_ICON_ARROW_UP, .size = CUI_SIZE_SM,
+                                                .disabled = (i == 0 || picker_active), .tooltip = "Move up")) {
+                                move_up = i;
+                            }
+                            if (cui_icon_button(ui, CUI_ICON_ARROW_DOWN, .size = CUI_SIZE_SM,
+                                                .disabled = (i + 1 >= page->add_subitem_count || picker_active),
+                                                .tooltip = "Move down")) {
+                                move_dn = i;
+                            }
+                            if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM,
+                                                .disabled = (page->add_subitem_count <= 1 || picker_active),
+                                                .tooltip = "Remove item")) {
+                                remove_at = i;
+                            }
+                        }
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                            cui_input(ui, "sub-exe", sf->exe, sizeof sf->exe,
+                                      .placeholder = "C:\\Path\\To\\Program.exe",
+                                      .size = CUI_SIZE_SM, .width = CUI_FILL);
+                            bool busy_sub = (page->picker != NULL &&
+                                             page->picker_slot == CTXMENU_BROWSE_SUBITEM_FORM_EXE &&
+                                             page->picker_subitem_idx == i);
+                            if (cui_button(ui, "Browse…", .icon = CUI_ICON_FOLDER_OPEN,
+                                           .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                           .loading = busy_sub,
+                                           .disabled = (page->picker != NULL && !busy_sub))) {
+                                start_async_browse(page, CTXMENU_BROWSE_SUBITEM_FORM_EXE, i,
+                                                   "Choose Program or Script",
+                                                   "Programs & Shortcuts", "*.exe;*.lnk;*.bat;*.cmd;*.ps1;*.vbs",
+                                                   false);
+                            }
+                        }
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                            cui_input(ui, "sub-args", sf->args, sizeof sf->args,
+                                      .placeholder = "Arguments (optional, e.g. \"%1\" or \"%V\")",
+                                      .size = CUI_SIZE_SM, .width = CUI_FILL);
+                            cui_input(ui, "sub-icon", sf->icon, sizeof sf->icon,
+                                      .placeholder = "Icon (optional)",
+                                      .size = CUI_SIZE_SM, .width = CUI_PX(168));
+                        }
+                    }
+                    cui_pop_id(ui);
+                }
+
+                if (move_up > 0) {
+                    ctxmenu_subitem_form tmp = page->add_subitems[move_up - 1];
+                    page->add_subitems[move_up - 1] = page->add_subitems[move_up];
+                    page->add_subitems[move_up] = tmp;
+                } else if (move_dn >= 0 && move_dn + 1 < page->add_subitem_count) {
+                    ctxmenu_subitem_form tmp = page->add_subitems[move_dn + 1];
+                    page->add_subitems[move_dn + 1] = page->add_subitems[move_dn];
+                    page->add_subitems[move_dn] = tmp;
+                } else if (remove_at >= 0 && page->add_subitem_count > 1) {
+                    for (int j = remove_at; j + 1 < page->add_subitem_count; ++j) {
+                        page->add_subitems[j] = page->add_subitems[j + 1];
+                    }
+                    page->add_subitem_count--;
                 }
             }
 
@@ -1635,28 +1951,158 @@ static void draw_add_verb_dialog(ctxmenu_page_state *page, cui_ctx *ui, app_chro
                 page->add_verb_open = false;
             }
             bool admin_blocked = (page->add_verb_scope == 1 && !page->status.is_admin);
-            if (cui_button(ui, "Add Entry", .icon = CUI_ICON_PLUS,
+            if (cui_button(ui, is_submenu ? "Create Submenu" : "Add Entry",
+                           .icon = CUI_ICON_PLUS,
                            .variant = CUI_BUTTON_PRIMARY,
                            .disabled = admin_blocked)) {
-                char cmd[1024] = { 0 };
                 char safe_key[128] = { 0 };
+                const char *pos = (page->add_verb_position == 1) ? "Top"
+                                : (page->add_verb_position == 2) ? "Bottom" : "";
+                ctxmenu_target tgt = k_add_verb_targets[page->add_verb_target];
+                ctxmenu_hive hive = page->add_verb_scope == 1 ? CTXMENU_HIVE_HKLM : CTXMENU_HIVE_HKCU;
+
                 if (!page->add_verb_name[0] || !ctxmenu_sanitize_key_name(page->add_verb_name, safe_key, sizeof safe_key)) {
-                    snprintf(page->add_verb_error, sizeof page->add_verb_error, "Please enter a valid menu label.");
-                } else if (!ctxmenu_build_command_line(page->add_verb_exe, page->add_verb_args, cmd, sizeof cmd)) {
-                    snprintf(page->add_verb_error, sizeof page->add_verb_error, "Please choose a program or script path.");
+                    snprintf(page->add_verb_error, sizeof page->add_verb_error,
+                             is_submenu ? "Please enter a valid submenu label."
+                                        : "Please enter a valid menu label.");
+                } else if (!is_submenu) {
+                    char cmd[1024] = { 0 };
+                    if (!ctxmenu_build_command_line(page->add_verb_exe, page->add_verb_args, cmd, sizeof cmd)) {
+                        snprintf(page->add_verb_error, sizeof page->add_verb_error, "Please choose a program or script path.");
+                    } else {
+                        page->add_verb_error[0] = '\0';
+                        if (ctxmenu_service_add_verb(page->service, tgt, hive,
+                                                     page->add_verb_name, cmd,
+                                                     page->add_verb_icon, pos,
+                                                     page->add_verb_shift_only)) {
+                            page->add_verb_open = false;
+                        } else if (chrome) {
+                            app_chrome_notify(chrome, ui, "Could not queue context menu entry.", CUI_TONE_DANGER);
+                        }
+                    }
                 } else {
-                    page->add_verb_error[0] = '\0';
-                    const char *pos = (page->add_verb_position == 1) ? "Top"
-                                    : (page->add_verb_position == 2) ? "Bottom" : "";
-                    ctxmenu_target tgt = k_add_verb_targets[page->add_verb_target];
-                    ctxmenu_hive hive = page->add_verb_scope == 1 ? CTXMENU_HIVE_HKLM : CTXMENU_HIVE_HKCU;
-                    if (ctxmenu_service_add_verb(page->service, tgt, hive,
-                                                 page->add_verb_name, cmd,
-                                                 page->add_verb_icon, pos,
-                                                 page->add_verb_shift_only)) {
-                        page->add_verb_open = false;
+                    ctxmenu_subitem_draft drafts[CTXMENU_MAX_SUBITEMS];
+                    size_t draft_cnt = 0;
+                    bool valid = true;
+                    for (int i = 0; i < page->add_subitem_count; ++i) {
+                        const ctxmenu_subitem_form *sf = &page->add_subitems[i];
+                        char sk[128] = { 0 };
+                        char cmd[1024] = { 0 };
+                        if (!sf->label[0] || !ctxmenu_sanitize_key_name(sf->label, sk, sizeof sk)) {
+                            snprintf(page->add_verb_error, sizeof page->add_verb_error,
+                                     "Submenu item #%d needs a valid label.", i + 1);
+                            valid = false;
+                            break;
+                        }
+                        if (!ctxmenu_build_command_line(sf->exe, sf->args, cmd, sizeof cmd)) {
+                            snprintf(page->add_verb_error, sizeof page->add_verb_error,
+                                     "Submenu item #%d needs a program or script path.", i + 1);
+                            valid = false;
+                            break;
+                        }
+                        memset(&drafts[draft_cnt], 0, sizeof drafts[draft_cnt]);
+                        snprintf(drafts[draft_cnt].label, sizeof drafts[draft_cnt].label, "%s", sf->label);
+                        snprintf(drafts[draft_cnt].command, sizeof drafts[draft_cnt].command, "%s", cmd);
+                        snprintf(drafts[draft_cnt].icon_path, sizeof drafts[draft_cnt].icon_path, "%s", sf->icon);
+                        draft_cnt++;
+                    }
+                    if (valid && draft_cnt == 0) {
+                        snprintf(page->add_verb_error, sizeof page->add_verb_error,
+                                 "Add at least one submenu item.");
+                        valid = false;
+                    }
+                    if (valid) {
+                        page->add_verb_error[0] = '\0';
+                        if (ctxmenu_service_add_submenu(page->service, tgt, hive,
+                                                        page->add_verb_name,
+                                                        page->add_verb_icon, pos,
+                                                        page->add_verb_shift_only,
+                                                        drafts, draft_cnt)) {
+                            page->add_verb_open = false;
+                        } else if (chrome) {
+                            app_chrome_notify(chrome, ui, "Could not queue cascading submenu.", CUI_TONE_DANGER);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void draw_add_subitem_dialog(ctxmenu_page_state *page, cui_ctx *ui, app_chrome *chrome) {
+    if (!page->add_subitem_open) return;
+
+    const ctxmenu_verb_item *parent = find_verb_by_id(page, page->add_subitem_parent_id);
+    if (!parent) {
+        page->add_subitem_open = false;
+        return;
+    }
+
+    float body_max_h = dialog_body_max_height(ui);
+    char title[192];
+    snprintf(title, sizeof title, "Add Item to \"%s\"", parent->display_name);
+
+    cui_dialog(ui, title, &page->add_subitem_open, .width = 500) {
+        cui_column(ui, .id = "ctx-add-subitem-body", .width = CUI_FILL,
+                   .max_height = body_max_h, .scroll_y = true, .gap = 10) {
+            cui_input(ui, "ctx-subitem-label", page->add_subitem_label, sizeof page->add_subitem_label,
+                      .label = "Item label",
+                      .placeholder = "e.g. Open in Blender",
+                      .width = CUI_FILL);
+
+            cui_column(ui, .width = CUI_FILL, .gap = 4) {
+                cui_text(ui, "Program or script", .font = CUI_FONT_MEDIUM, .size = 12);
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_input(ui, "ctx-subitem-exe", page->add_subitem_exe, sizeof page->add_subitem_exe,
+                              .placeholder = "C:\\Path\\To\\Program.exe",
+                              .width = CUI_FILL);
+                    bool busy_sub = (page->picker != NULL && page->picker_slot == CTXMENU_BROWSE_ADD_SUBITEM_EXE);
+                    if (cui_button(ui, "Browse…", .icon = CUI_ICON_FOLDER_OPEN,
+                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_MD,
+                                   .loading = busy_sub,
+                                   .disabled = (page->picker != NULL && !busy_sub))) {
+                        start_async_browse(page, CTXMENU_BROWSE_ADD_SUBITEM_EXE, -1,
+                                           "Choose Program or Script",
+                                           "Programs & Shortcuts", "*.exe;*.lnk;*.bat;*.cmd;*.ps1;*.vbs",
+                                           false);
+                    }
+                }
+            }
+
+            cui_input(ui, "ctx-subitem-args", page->add_subitem_args, sizeof page->add_subitem_args,
+                      .label = "Arguments (optional)",
+                      .placeholder = "e.g. \"%1\" or \"%V\"",
+                      .width = CUI_FILL);
+
+            cui_input(ui, "ctx-subitem-icon", page->add_subitem_icon, sizeof page->add_subitem_icon,
+                      .label = "Icon path (optional)",
+                      .placeholder = "Defaults to program executable",
+                      .width = CUI_FILL);
+
+            if (page->add_subitem_error[0]) {
+                cui_alert(ui, page->add_subitem_error, .tone = CUI_TONE_DANGER);
+            }
+        }
+
+        cui_dialog_footer(ui) {
+            if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_SECONDARY)) {
+                page->add_subitem_open = false;
+            }
+            if (cui_button(ui, "Add Item", .icon = CUI_ICON_PLUS, .variant = CUI_BUTTON_PRIMARY)) {
+                char sk[128] = { 0 };
+                char cmd[1024] = { 0 };
+                if (!page->add_subitem_label[0] || !ctxmenu_sanitize_key_name(page->add_subitem_label, sk, sizeof sk)) {
+                    snprintf(page->add_subitem_error, sizeof page->add_subitem_error, "Please enter a valid item label.");
+                } else if (!ctxmenu_build_command_line(page->add_subitem_exe, page->add_subitem_args, cmd, sizeof cmd)) {
+                    snprintf(page->add_subitem_error, sizeof page->add_subitem_error, "Please choose a program or script path.");
+                } else {
+                    page->add_subitem_error[0] = '\0';
+                    if (ctxmenu_service_add_subitem(page->service, parent,
+                                                    page->add_subitem_label, cmd,
+                                                    page->add_subitem_icon)) {
+                        page->add_subitem_open = false;
                     } else if (chrome) {
-                        app_chrome_notify(chrome, ui, "Could not queue context menu entry.", CUI_TONE_DANGER);
+                        app_chrome_notify(chrome, ui, "Could not queue submenu item.", CUI_TONE_DANGER);
                     }
                 }
             }
@@ -1683,39 +2129,24 @@ static void draw_add_sendto_dialog(ctxmenu_page_state *page, cui_ctx *ui, app_ch
                     cui_input(ui, "ctx-add-st-target", page->add_sendto_target, sizeof page->add_sendto_target,
                               .placeholder = "C:\\Path\\To\\App.exe or Folder",
                               .width = CUI_FILL);
+                    bool busy_file = (page->picker != NULL && page->picker_slot == CTXMENU_BROWSE_SENDTO_FILE);
+                    bool busy_dir = (page->picker != NULL && page->picker_slot == CTXMENU_BROWSE_SENDTO_FOLDER);
                     if (cui_button(ui, "File…", .icon = CUI_ICON_FILE,
-                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_MD)) {
-                        char chosen[512] = { 0 };
-                        if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
-                                .kind = CUI_FILE_OPEN,
-                                .title = "Choose Target Program",
-                                .filter_name = "Programs & Scripts",
-                                .filter = "exe;bat;cmd;ps1",
-                            }, chosen, sizeof chosen)) {
-                            snprintf(page->add_sendto_target, sizeof page->add_sendto_target, "%s", chosen);
-                            if (!page->add_sendto_name[0]) {
-                                const char *slash = strrchr(chosen, '\\');
-                                snprintf(page->add_sendto_name, sizeof page->add_sendto_name, "%s",
-                                         slash ? slash + 1 : chosen);
-                                char *dot = strrchr(page->add_sendto_name, '.');
-                                if (dot) *dot = '\0';
-                            }
-                        }
+                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_MD,
+                                   .loading = busy_file,
+                                   .disabled = (page->picker != NULL && !busy_file))) {
+                        start_async_browse(page, CTXMENU_BROWSE_SENDTO_FILE, -1,
+                                           "Choose Target Program",
+                                           "Programs & Shortcuts", "*.exe;*.lnk;*.bat;*.cmd;*.ps1",
+                                           false);
                     }
                     if (cui_button(ui, "Folder…", .icon = CUI_ICON_FOLDER_OPEN,
-                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_MD)) {
-                        char chosen[512] = { 0 };
-                        if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
-                                .kind = CUI_FILE_FOLDER,
-                                .title = "Choose Destination Folder",
-                            }, chosen, sizeof chosen)) {
-                            snprintf(page->add_sendto_target, sizeof page->add_sendto_target, "%s", chosen);
-                            if (!page->add_sendto_name[0]) {
-                                const char *slash = strrchr(chosen, '\\');
-                                snprintf(page->add_sendto_name, sizeof page->add_sendto_name, "%s",
-                                         (slash && slash[1]) ? slash + 1 : chosen);
-                            }
-                        }
+                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_MD,
+                                   .loading = busy_dir,
+                                   .disabled = (page->picker != NULL && !busy_dir))) {
+                        start_async_browse(page, CTXMENU_BROWSE_SENDTO_FOLDER, -1,
+                                           "Choose Destination Folder",
+                                           NULL, NULL, true);
                     }
                 }
             }
@@ -1920,8 +2351,8 @@ void ctxmenu_page_draw(ctxmenu_page_state *page, cui_ctx *ui, app_chrome *chrome
                 if (page->active_tab == CTXMENU_TAB_VERBS) {
                     if (cui_button(ui, compact_bar ? "Add" : "Add Entry", .icon = CUI_ICON_PLUS,
                                    .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
-                                   .tooltip = "Add a custom right-click shell verb")) {
-                        open_add_verb_dialog(page);
+                                   .tooltip = "Add a custom right-click action or cascading submenu")) {
+                        open_add_verb_dialog(page, 0);
                     }
                 } else if (page->active_tab == CTXMENU_TAB_SENDTO) {
                     if (cui_button(ui, compact_bar ? "Add" : "Add Shortcut", .icon = CUI_ICON_PLUS,
@@ -2008,6 +2439,7 @@ void ctxmenu_page_draw(ctxmenu_page_state *page, cui_ctx *ui, app_chrome *chrome
 
     draw_inspector_sheet(page, ui, chrome, narrow);
     draw_add_verb_dialog(page, ui, chrome);
+    draw_add_subitem_dialog(page, ui, chrome);
     draw_add_sendto_dialog(page, ui, chrome);
     draw_add_new_dialog(page, ui, chrome);
 }
@@ -2025,7 +2457,16 @@ static void cmd_add_verb(cui_ctx *ui, void *user) {
     ctxmenu_page_state *page = user;
     if (page) {
         page->active_tab = CTXMENU_TAB_VERBS;
-        open_add_verb_dialog(page);
+        open_add_verb_dialog(page, 0);
+    }
+}
+
+static void cmd_add_submenu(cui_ctx *ui, void *user) {
+    (void)ui;
+    ctxmenu_page_state *page = user;
+    if (page) {
+        page->active_tab = CTXMENU_TAB_VERBS;
+        open_add_verb_dialog(page, 1);
     }
 }
 
@@ -2077,6 +2518,13 @@ void ctxmenu_page_provide_palette_commands(ctxmenu_page_state *page, app_palette
         .icon = CUI_ICON_PLUS,
         .group = "Context Menu",
         .on_trigger = cmd_add_verb,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Context Menu: Create Cascading Submenu…",
+        .icon = CUI_ICON_LIST,
+        .group = "Context Menu",
+        .on_trigger = cmd_add_submenu,
         .user = page,
     });
     app_palette_add(builder, &(app_palette_command){

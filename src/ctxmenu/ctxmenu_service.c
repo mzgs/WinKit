@@ -40,6 +40,10 @@ typedef enum {
     ACT_VERB_ENABLE,
     ACT_VERB_EXTENDED,
     ACT_VERB_ADD,
+    ACT_SUBMENU_ADD,
+    ACT_SUBITEM_ADD,
+    ACT_SUBITEM_ENABLE,
+    ACT_SUBITEM_DELETE,
     ACT_VERB_DELETE,
     ACT_EXT_ENABLE,
     ACT_SENDTO_ENABLE,
@@ -67,6 +71,8 @@ typedef struct {
     bool flag;
     bool flag2;
     bool flag3;
+    ctxmenu_subitem_draft *subitems;
+    size_t subitem_count;
 } ctxmenu_action;
 
 typedef struct {
@@ -125,6 +131,7 @@ struct ctxmenu_service {
     char shellnew_error[256];
 
     ctxmenu_verb_list verbs;
+    ctxmenu_subitem_list subitems;
     ctxmenu_ext_list exts;
     ctxmenu_sendto_list sendto;
     ctxmenu_shellnew_list shellnew;
@@ -544,8 +551,76 @@ static bool create_shortcut_lnk(const wchar_t *lnk_path, const wchar_t *target_p
 
 /* ---------------- Scanner 0: Shell Verbs ---------------- */
 
-static void scan_shell_verbs_scope(ctxmenu_verb_list *out, ver_cache *vc,
-                                   ctxmenu_hive hive, ctxmenu_target target) {
+static size_t scan_local_subitems(HKEY hverb, const ctxmenu_verb_item *parent,
+                                  ctxmenu_subitem_list *sub_out, ver_cache *vc) {
+    HKEY hsub_shell = NULL;
+    if (RegOpenKeyExW(hverb, L"shell", 0, KEY_READ | KEY_WOW64_64KEY, &hsub_shell) != ERROR_SUCCESS) {
+        return 0;
+    }
+
+    size_t count = 0;
+    wchar_t wchild[256];
+    for (DWORD idx = 0; ; ++idx) {
+        DWORD clen = (DWORD)(sizeof wchild / sizeof wchild[0]);
+        LONG r = RegEnumKeyExW(hsub_shell, idx, wchild, &clen, NULL, NULL, NULL, NULL);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS) continue;
+
+        HKEY hchild = NULL;
+        if (RegOpenKeyExW(hsub_shell, wchild, 0, KEY_READ | KEY_WOW64_64KEY, &hchild) != ERROR_SUCCESS) {
+            continue;
+        }
+
+        ctxmenu_subitem sub;
+        memset(&sub, 0, sizeof sub);
+        sub.hive = parent->hive;
+        sub.needs_admin = parent->needs_admin;
+        snprintf(sub.parent_id, sizeof sub.parent_id, "%s", parent->id);
+        wide_to_utf8(wchild, sub.key_name, sizeof sub.key_name);
+        snprintf(sub.id, sizeof sub.id, "%s::%s", parent->id, sub.key_name);
+        snprintf(sub.subkey_path, sizeof sub.subkey_path, "%s\\shell\\%s",
+                 parent->subkey_path, sub.key_name);
+        snprintf(sub.reg_path, sizeof sub.reg_path, "%s\\%s",
+                 ctxmenu_hive_label(parent->hive), sub.subkey_path);
+
+        char mui[256] = { 0 }, def_val[256] = { 0 };
+        reg_read_string_val(hchild, L"MUIVerb", mui, sizeof mui);
+        reg_read_string_val(hchild, L"", def_val, sizeof def_val);
+        const char *lsrc = mui[0] ? mui : (def_val[0] ? def_val : sub.key_name);
+        resolve_indirect_label(lsrc, sub.display_name, sizeof sub.display_name);
+        if (!sub.display_name[0]) snprintf(sub.display_name, sizeof sub.display_name, "%s", sub.key_name);
+
+        reg_read_string_val(hchild, L"Icon", sub.icon_path, sizeof sub.icon_path);
+        sub.enabled = !reg_value_exists(hchild, L"LegacyDisable");
+
+        HKEY hcmd = NULL;
+        if (RegOpenKeyExW(hchild, L"command", 0, KEY_READ | KEY_WOW64_64KEY, &hcmd) == ERROR_SUCCESS) {
+            reg_read_string_val(hcmd, L"", sub.command, sizeof sub.command);
+            RegCloseKey(hcmd);
+        }
+        RegCloseKey(hchild);
+
+        char raw_exe[512] = { 0 };
+        if (sub.command[0] && ctxmenu_extract_exe_path(sub.command, raw_exe, sizeof raw_exe)) {
+            bool exists = false;
+            resolve_file_path(raw_exe, sub.target_path, sizeof sub.target_path, &exists);
+            if (sub.target_path[0]) {
+                bool v_exists = false;
+                lookup_version_cached(vc, sub.target_path, NULL, 0, NULL, 0, &v_exists);
+                sub.target_missing = !(exists || v_exists);
+            }
+        }
+
+        if (sub_out) ctxmenu_subitem_list_push(sub_out, &sub);
+        count++;
+    }
+
+    RegCloseKey(hsub_shell);
+    return count;
+}
+
+static void scan_shell_verbs_scope(ctxmenu_verb_list *out, ctxmenu_subitem_list *sub_out,
+                                   ver_cache *vc, ctxmenu_hive hive, ctxmenu_target target) {
     HKEY root = hive_to_hkey(hive);
     const char *base_classes = (hive == CTXMENU_HIVE_HKLM) ? "SOFTWARE\\Classes" : "Software\\Classes";
     const char *prefix = ctxmenu_target_reg_prefix(target);
@@ -603,8 +678,13 @@ static void scan_shell_verbs_scope(ctxmenu_verb_list *out, ver_cache *vc,
         item.enabled = !reg_value_exists(hverb, L"LegacyDisable");
         item.extended_shift = reg_value_exists(hverb, L"Extended");
         item.programmatic_only = reg_value_exists(hverb, L"ProgrammaticAccessOnly");
-        item.has_subcommands = reg_value_exists(hverb, L"SubCommands") ||
-                               reg_value_exists(hverb, L"ExtendedSubCommandsKey");
+        char subcmds_val[256] = { 0 };
+        bool has_subcmds_val = reg_read_string_val(hverb, L"SubCommands", subcmds_val, sizeof subcmds_val);
+        item.subitem_count = scan_local_subitems(hverb, &item, sub_out, vc);
+        item.is_local_submenu = (item.subitem_count > 0) || (has_subcmds_val && subcmds_val[0] == '\0');
+        item.has_subcommands = has_subcmds_val ||
+                               reg_value_exists(hverb, L"ExtendedSubCommandsKey") ||
+                               item.subitem_count > 0;
         item.is_protected = ctxmenu_is_protected_verb(item.key_name);
 
         char deleg[64] = { 0 };
@@ -642,7 +722,12 @@ static void scan_shell_verbs_scope(ctxmenu_verb_list *out, ver_cache *vc,
                 item.target_missing = !(exists || v_exists);
             }
         } else if (!item.command[0]) {
-            if (item.has_subcommands) {
+            if (item.subitem_count > 0) {
+                snprintf(item.command, sizeof item.command, "Submenu (%zu %s)",
+                         item.subitem_count, item.subitem_count == 1 ? "item" : "items");
+            } else if (item.is_local_submenu) {
+                snprintf(item.command, sizeof item.command, "Submenu (empty)");
+            } else if (item.has_subcommands) {
                 snprintf(item.command, sizeof item.command, "[Cascading Submenu]");
             } else if (item.delegate_clsid[0]) {
                 snprintf(item.command, sizeof item.command, "[DelegateExecute %s]", item.delegate_clsid);
@@ -659,8 +744,9 @@ static void scan_shell_verbs_scope(ctxmenu_verb_list *out, ver_cache *vc,
     RegCloseKey(hshell);
 }
 
-static void scan_all_shell_verbs(ctxmenu_verb_list *out) {
+static void scan_all_shell_verbs(ctxmenu_verb_list *out, ctxmenu_subitem_list *sub_out) {
     ctxmenu_verb_list_init(out);
+    ctxmenu_subitem_list_init(sub_out);
     ver_cache vc;
     ver_cache_init(&vc);
 
@@ -674,8 +760,8 @@ static void scan_all_shell_verbs(ctxmenu_verb_list *out) {
         CTXMENU_TARGET_VIRTUAL_FOLDER,
     };
     for (size_t i = 0; i < sizeof verb_targets / sizeof verb_targets[0]; ++i) {
-        scan_shell_verbs_scope(out, &vc, CTXMENU_HIVE_HKCU, verb_targets[i]);
-        scan_shell_verbs_scope(out, &vc, CTXMENU_HIVE_HKLM, verb_targets[i]);
+        scan_shell_verbs_scope(out, sub_out, &vc, CTXMENU_HIVE_HKCU, verb_targets[i]);
+        scan_shell_verbs_scope(out, sub_out, &vc, CTXMENU_HIVE_HKLM, verb_targets[i]);
     }
     ver_cache_free(&vc);
 }
@@ -1605,6 +1691,208 @@ static void execute_action(ctxmenu_service *svc, const ctxmenu_action *act) {
         break;
     }
 
+    case ACT_SUBMENU_ADD: {
+        wchar_t *wsub = utf8_to_wide_alloc(act->subkey);
+        HKEY hparent = NULL;
+        LONG r = wsub ? RegCreateKeyExW(hive_to_hkey(act->hive), wsub, 0, NULL, 0,
+                                        KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY,
+                                        NULL, &hparent, NULL)
+                      : ERROR_INVALID_PARAMETER;
+        free(wsub);
+        bool ok = false;
+        size_t added = 0;
+        if (r == ERROR_SUCCESS) {
+            /* Windows cascading submenu rule: MUIVerb + SubCommands="" and NO (Default) or command subkey */
+            RegDeleteValueW(hparent, L"");
+            ok = reg_set_sz_val(hparent, L"MUIVerb", act->name) &&
+                 reg_set_sz_val(hparent, L"SubCommands", "");
+            if (ok && act->icon_path[0]) ok = reg_set_sz_val(hparent, L"Icon", act->icon_path);
+            if (ok && act->position[0]) ok = reg_set_sz_val(hparent, L"Position", act->position);
+            if (ok && act->flag) ok = reg_set_sz_val(hparent, L"Extended", "");
+
+            if (ok) {
+                HKEY hshell = NULL;
+                r = RegCreateKeyExW(hparent, L"shell", 0, NULL, 0,
+                                    KEY_CREATE_SUB_KEY | KEY_SET_VALUE | KEY_WOW64_64KEY,
+                                    NULL, &hshell, NULL);
+                if (r == ERROR_SUCCESS) {
+                    for (size_t i = 0; i < act->subitem_count && ok; ++i) {
+                        const ctxmenu_subitem_draft *d = &act->subitems[i];
+                        char ckey[160] = { 0 };
+                        if (!ctxmenu_format_subitem_key(i + 1, d->label, ckey, sizeof ckey)) continue;
+                        wchar_t *wckey = utf8_to_wide_alloc(ckey);
+                        if (!wckey) { ok = false; break; }
+                        HKEY hchild = NULL;
+                        r = RegCreateKeyExW(hshell, wckey, 0, NULL, 0,
+                                            KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY,
+                                            NULL, &hchild, NULL);
+                        free(wckey);
+                        if (r != ERROR_SUCCESS) { ok = false; break; }
+
+                        ok = reg_set_sz_val(hchild, L"MUIVerb", d->label);
+                        if (ok && d->icon_path[0]) ok = reg_set_sz_val(hchild, L"Icon", d->icon_path);
+                        if (ok) {
+                            HKEY hcmd = NULL;
+                            r = RegCreateKeyExW(hchild, L"command", 0, NULL, 0,
+                                                KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &hcmd, NULL);
+                            if (r == ERROR_SUCCESS) {
+                                ok = reg_set_sz_val(hcmd, L"", d->command);
+                                RegCloseKey(hcmd);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        RegCloseKey(hchild);
+                        if (ok) added++;
+                    }
+                    RegCloseKey(hshell);
+                } else {
+                    ok = false;
+                }
+            }
+            RegCloseKey(hparent);
+        }
+        if (ok) {
+            notify_shell_changed();
+            snprintf(msg, sizeof msg, "Created submenu \"%s\" (%zu %s) in %s context menu.",
+                     act->name, added, added == 1 ? "item" : "items",
+                     ctxmenu_target_short_label(act->target));
+            push_event(svc, CTXMENU_EVENT_OK, msg);
+            rescan_verbs = true;
+        } else {
+            if (r != ERROR_SUCCESS) format_win32_error((DWORD)r, err, sizeof err);
+            else snprintf(err, sizeof err, "Registry write failed");
+            snprintf(msg, sizeof msg, "Could not create submenu \"%s\": %s", act->name, err);
+            push_event(svc, CTXMENU_EVENT_ERROR, msg);
+        }
+        break;
+    }
+
+    case ACT_SUBITEM_ADD: {
+        wchar_t *wparent = utf8_to_wide_alloc(act->subkey);
+        HKEY hparent = NULL;
+        LONG r = wparent ? RegOpenKeyExW(hive_to_hkey(act->hive), wparent, 0,
+                                         KEY_READ | KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY,
+                                         &hparent)
+                         : ERROR_INVALID_PARAMETER;
+        free(wparent);
+        bool ok = false;
+        if (r == ERROR_SUCCESS) {
+            if (!reg_value_exists(hparent, L"SubCommands")) {
+                reg_set_sz_val(hparent, L"SubCommands", "");
+            }
+            HKEY hshell = NULL;
+            r = RegCreateKeyExW(hparent, L"shell", 0, NULL, 0,
+                                KEY_READ | KEY_CREATE_SUB_KEY | KEY_SET_VALUE | KEY_WOW64_64KEY,
+                                NULL, &hshell, NULL);
+            if (r == ERROR_SUCCESS) {
+                DWORD sub_cnt = 0;
+                RegQueryInfoKeyW(hshell, NULL, NULL, NULL, &sub_cnt, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+                size_t next_idx = (size_t)sub_cnt + 1;
+                char ckey[160] = { 0 };
+                wchar_t *wckey = NULL;
+                for (size_t attempt = 0; attempt < 64; ++attempt) {
+                    if (!ctxmenu_format_subitem_key(next_idx + attempt, act->name, ckey, sizeof ckey)) break;
+                    wchar_t *cand = utf8_to_wide_alloc(ckey);
+                    if (!cand) break;
+                    HKEY hprobe = NULL;
+                    if (RegOpenKeyExW(hshell, cand, 0, KEY_READ | KEY_WOW64_64KEY, &hprobe) == ERROR_SUCCESS) {
+                        RegCloseKey(hprobe);
+                        free(cand);
+                        continue;
+                    }
+                    wckey = cand;
+                    break;
+                }
+                if (wckey) {
+                    HKEY hchild = NULL;
+                    r = RegCreateKeyExW(hshell, wckey, 0, NULL, 0,
+                                        KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY,
+                                        NULL, &hchild, NULL);
+                    free(wckey);
+                    if (r == ERROR_SUCCESS) {
+                        ok = reg_set_sz_val(hchild, L"MUIVerb", act->name);
+                        if (ok && act->icon_path[0]) ok = reg_set_sz_val(hchild, L"Icon", act->icon_path);
+                        if (ok) {
+                            HKEY hcmd = NULL;
+                            r = RegCreateKeyExW(hchild, L"command", 0, NULL, 0,
+                                                KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &hcmd, NULL);
+                            if (r == ERROR_SUCCESS) {
+                                ok = reg_set_sz_val(hcmd, L"", act->command);
+                                RegCloseKey(hcmd);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        RegCloseKey(hchild);
+                    }
+                }
+                RegCloseKey(hshell);
+            }
+            RegCloseKey(hparent);
+        }
+        if (ok) {
+            notify_shell_changed();
+            snprintf(msg, sizeof msg, "Added \"%s\" to submenu.", act->name);
+            push_event(svc, CTXMENU_EVENT_OK, msg);
+            rescan_verbs = true;
+        } else {
+            if (r != ERROR_SUCCESS) format_win32_error((DWORD)r, err, sizeof err);
+            else snprintf(err, sizeof err, "Registry write failed");
+            snprintf(msg, sizeof msg, "Could not add submenu item \"%s\": %s", act->name, err);
+            push_event(svc, CTXMENU_EVENT_ERROR, msg);
+        }
+        break;
+    }
+
+    case ACT_SUBITEM_ENABLE: {
+        wchar_t *wsub = utf8_to_wide_alloc(act->subkey);
+        HKEY h = NULL;
+        LONG r = wsub ? RegOpenKeyExW(hive_to_hkey(act->hive), wsub, 0,
+                                      KEY_SET_VALUE | KEY_WOW64_64KEY, &h)
+                      : ERROR_INVALID_PARAMETER;
+        free(wsub);
+        if (r == ERROR_SUCCESS) {
+            if (act->flag) {
+                r = RegDeleteValueW(h, L"LegacyDisable");
+                if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;
+            } else {
+                const wchar_t empty[1] = { L'\0' };
+                r = RegSetValueExW(h, L"LegacyDisable", 0, REG_SZ, (const BYTE *)empty, sizeof empty);
+            }
+            RegCloseKey(h);
+        }
+        if (r == ERROR_SUCCESS) {
+            notify_shell_changed();
+            snprintf(msg, sizeof msg, "%s submenu item \"%s\".",
+                     act->flag ? "Enabled" : "Disabled", act->name);
+            push_event(svc, CTXMENU_EVENT_OK, msg);
+            rescan_verbs = true;
+        } else {
+            format_win32_error((DWORD)r, err, sizeof err);
+            snprintf(msg, sizeof msg, "Could not update submenu item: %s", err);
+            push_event(svc, CTXMENU_EVENT_ERROR, msg);
+        }
+        break;
+    }
+
+    case ACT_SUBITEM_DELETE: {
+        wchar_t *wsub = utf8_to_wide_alloc(act->subkey);
+        LONG r = wsub ? RegDeleteTreeW(hive_to_hkey(act->hive), wsub) : ERROR_INVALID_PARAMETER;
+        free(wsub);
+        if (r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND) {
+            notify_shell_changed();
+            snprintf(msg, sizeof msg, "Deleted submenu item \"%s\".", act->name);
+            push_event(svc, CTXMENU_EVENT_OK, msg);
+            rescan_verbs = true;
+        } else {
+            format_win32_error((DWORD)r, err, sizeof err);
+            snprintf(msg, sizeof msg, "Could not delete submenu item: %s", err);
+            push_event(svc, CTXMENU_EVENT_ERROR, msg);
+        }
+        break;
+    }
+
     case ACT_VERB_DELETE: {
         if (ctxmenu_is_protected_verb(act->key_name)) {
             push_event(svc, CTXMENU_EVENT_WARN, "Protected system verb cannot be deleted.");
@@ -2042,17 +2330,22 @@ static DWORD WINAPI worker_proc(LPVOID param) {
 
             if (have_action) {
                 execute_action(svc, &act);
+                free(act.subitems);
+                act.subitems = NULL;
                 EnterCriticalSection(&svc->mu);
                 svc->action_busy = false;
                 svc->active_action_label[0] = '\0';
                 LeaveCriticalSection(&svc->mu);
             } else if (do_verbs) {
                 ctxmenu_verb_list list;
-                scan_all_shell_verbs(&list);
+                ctxmenu_subitem_list sub_list;
+                scan_all_shell_verbs(&list, &sub_list);
                 bool classic = detect_classic_context_menu();
                 EnterCriticalSection(&svc->mu);
                 ctxmenu_verb_list_free(&svc->verbs);
+                ctxmenu_subitem_list_free(&svc->subitems);
                 svc->verbs = list;
+                svc->subitems = sub_list;
                 svc->classic_menu_enabled = classic;
                 svc->verbs_busy = false;
                 svc->verbs_loaded = true;
@@ -2129,6 +2422,7 @@ ctxmenu_service *ctxmenu_service_create(const char *settings_dir) {
     }
 
     ctxmenu_verb_list_init(&svc->verbs);
+    ctxmenu_subitem_list_init(&svc->subitems);
     ctxmenu_ext_list_init(&svc->exts);
     ctxmenu_sendto_list_init(&svc->sendto);
     ctxmenu_shellnew_list_init(&svc->shellnew);
@@ -2163,7 +2457,13 @@ void ctxmenu_service_destroy(ctxmenu_service *svc) {
     }
     if (svc->ev_work) CloseHandle(svc->ev_work);
 
+    for (size_t i = 0; i < svc->action_count; ++i) {
+        size_t idx = (svc->action_head + i) % CTXMENU_ACTION_CAP;
+        free(svc->actions[idx].subitems);
+        svc->actions[idx].subitems = NULL;
+    }
     ctxmenu_verb_list_free(&svc->verbs);
+    ctxmenu_subitem_list_free(&svc->subitems);
     ctxmenu_ext_list_free(&svc->exts);
     ctxmenu_sendto_list_free(&svc->sendto);
     ctxmenu_shellnew_list_free(&svc->shellnew);
@@ -2271,6 +2571,14 @@ bool ctxmenu_service_copy_verbs(ctxmenu_service *svc, ctxmenu_verb_list *out) {
     return ok;
 }
 
+bool ctxmenu_service_copy_subitems(ctxmenu_service *svc, ctxmenu_subitem_list *out) {
+    if (!svc || !out) return false;
+    EnterCriticalSection(&svc->mu);
+    bool ok = ctxmenu_subitem_list_copy(out, &svc->subitems);
+    LeaveCriticalSection(&svc->mu);
+    return ok;
+}
+
 bool ctxmenu_service_copy_exts(ctxmenu_service *svc, ctxmenu_ext_list *out) {
     if (!svc || !out) return false;
     EnterCriticalSection(&svc->mu);
@@ -2371,6 +2679,83 @@ bool ctxmenu_service_add_verb(ctxmenu_service *svc, ctxmenu_target target, ctxme
     if (icon_path && icon_path[0]) snprintf(act.icon_path, sizeof act.icon_path, "%s", icon_path);
     if (position && position[0]) snprintf(act.position, sizeof act.position, "%s", position);
     snprintf(act.label, sizeof act.label, "Adding \"%s\"", display_name);
+    return enqueue_action(svc, &act);
+}
+
+bool ctxmenu_service_add_submenu(ctxmenu_service *svc, ctxmenu_target target, ctxmenu_hive hive,
+                                 const char *display_name, const char *icon_path,
+                                 const char *position, bool shift_only,
+                                 const ctxmenu_subitem_draft *items, size_t item_count) {
+    if (!display_name || !display_name[0] || !items || item_count == 0) return false;
+    if (item_count > CTXMENU_MAX_SUBITEMS) item_count = CTXMENU_MAX_SUBITEMS;
+
+    char key_name[128] = { 0 };
+    if (!ctxmenu_sanitize_key_name(display_name, key_name, sizeof key_name)) return false;
+
+    ctxmenu_subitem_draft *copy = calloc(item_count, sizeof *copy);
+    if (!copy) return false;
+    memcpy(copy, items, item_count * sizeof *copy);
+
+    const char *base_classes = (hive == CTXMENU_HIVE_HKLM) ? "SOFTWARE\\Classes" : "Software\\Classes";
+    ctxmenu_action act;
+    memset(&act, 0, sizeof act);
+    act.kind = ACT_SUBMENU_ADD;
+    act.target = target;
+    act.hive = hive;
+    act.flag = shift_only;
+    act.subitems = copy;
+    act.subitem_count = item_count;
+    snprintf(act.name, sizeof act.name, "%s", display_name);
+    snprintf(act.key_name, sizeof act.key_name, "%s", key_name);
+    snprintf(act.subkey, sizeof act.subkey, "%s\\%s\\shell\\%s",
+             base_classes, ctxmenu_target_reg_prefix(target), key_name);
+    if (icon_path && icon_path[0]) snprintf(act.icon_path, sizeof act.icon_path, "%s", icon_path);
+    if (position && position[0]) snprintf(act.position, sizeof act.position, "%s", position);
+    snprintf(act.label, sizeof act.label, "Creating submenu \"%s\"", display_name);
+    if (!enqueue_action(svc, &act)) {
+        free(copy);
+        return false;
+    }
+    return true;
+}
+
+bool ctxmenu_service_add_subitem(ctxmenu_service *svc, const ctxmenu_verb_item *parent,
+                                 const char *label, const char *command, const char *icon_path) {
+    if (!parent || !label || !label[0] || !command || !command[0]) return false;
+    ctxmenu_action act;
+    memset(&act, 0, sizeof act);
+    act.kind = ACT_SUBITEM_ADD;
+    act.hive = parent->hive;
+    snprintf(act.name, sizeof act.name, "%s", label);
+    snprintf(act.subkey, sizeof act.subkey, "%s", parent->subkey_path);
+    snprintf(act.command, sizeof act.command, "%s", command);
+    if (icon_path && icon_path[0]) snprintf(act.icon_path, sizeof act.icon_path, "%s", icon_path);
+    snprintf(act.label, sizeof act.label, "Adding \"%s\" to submenu", label);
+    return enqueue_action(svc, &act);
+}
+
+bool ctxmenu_service_set_subitem_enabled(ctxmenu_service *svc, const ctxmenu_subitem *item, bool enabled) {
+    if (!item) return false;
+    ctxmenu_action act;
+    memset(&act, 0, sizeof act);
+    act.kind = ACT_SUBITEM_ENABLE;
+    act.hive = item->hive;
+    act.flag = enabled;
+    snprintf(act.name, sizeof act.name, "%s", item->display_name);
+    snprintf(act.subkey, sizeof act.subkey, "%s", item->subkey_path);
+    snprintf(act.label, sizeof act.label, "%s \"%s\"", enabled ? "Enabling" : "Disabling", item->display_name);
+    return enqueue_action(svc, &act);
+}
+
+bool ctxmenu_service_delete_subitem(ctxmenu_service *svc, const ctxmenu_subitem *item) {
+    if (!item) return false;
+    ctxmenu_action act;
+    memset(&act, 0, sizeof act);
+    act.kind = ACT_SUBITEM_DELETE;
+    act.hive = item->hive;
+    snprintf(act.name, sizeof act.name, "%s", item->display_name);
+    snprintf(act.subkey, sizeof act.subkey, "%s", item->subkey_path);
+    snprintf(act.label, sizeof act.label, "Deleting \"%s\"", item->display_name);
     return enqueue_action(svc, &act);
 }
 
@@ -2486,6 +2871,404 @@ bool ctxmenu_service_restart_explorer(ctxmenu_service *svc) {
     act.kind = ACT_RESTART_EXPLORER;
     snprintf(act.label, sizeof act.label, "Restarting Windows Explorer");
     return enqueue_action(svc, &act);
+}
+
+/* ---------------- Async Non-Blocking Native File/Folder Picker ---------------- */
+
+struct ctxmenu_file_picker {
+    CRITICAL_SECTION mu;
+    LONG refs;
+    bool done;
+    bool accepted;
+    bool cancelled;
+    bool pick_folder;
+    HWND owner_hwnd;
+    char title[160];
+    char filter_name[128];
+    char filter_spec[256];
+    char path[1024];
+};
+
+static void picker_unref(ctxmenu_file_picker *p) {
+    if (!p) return;
+    if (InterlockedDecrement(&p->refs) == 0) {
+        DeleteCriticalSection(&p->mu);
+        free(p);
+    }
+}
+
+static void picker_publish_result(ctxmenu_file_picker *p, bool accepted, const char *path) {
+    if (!p) return;
+    HWND restore_hwnd = NULL;
+    bool cancelled = false;
+    bool first_publish = false;
+
+    EnterCriticalSection(&p->mu);
+    if (!p->done) {
+        p->accepted = accepted;
+        snprintf(p->path, sizeof p->path, "%s", (accepted && path) ? path : "");
+        p->done = true;
+        restore_hwnd = p->owner_hwnd;
+        cancelled = p->cancelled;
+        first_publish = true;
+    }
+    LeaveCriticalSection(&p->mu);
+
+    if (first_publish && !cancelled && restore_hwnd && IsWindow(restore_hwnd)) {
+        SetForegroundWindow(restore_hwnd);
+        PostMessageW(restore_hwnd, WM_NULL, 0, 0);
+    }
+}
+
+static bool picker_resolve_lnk_fast(const wchar_t *path, wchar_t *out, size_t out_cap) {
+    if (!path || !path[0] || !out || out_cap == 0) return false;
+    out[0] = L'\0';
+    size_t len = wcslen(path);
+    if (len < 4 || _wcsicmp(path + len - 4, L".lnk") != 0) return false;
+
+    IShellLinkW *psl = NULL;
+    if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                &IID_IShellLinkW, (void **)&psl)) || !psl) {
+        return false;
+    }
+    bool ok = false;
+    IPersistFile *ppf = NULL;
+    if (SUCCEEDED(IShellLinkW_QueryInterface(psl, &IID_IPersistFile, (void **)&ppf)) && ppf) {
+        if (SUCCEEDED(IPersistFile_Load(ppf, path, STGM_READ))) {
+            wchar_t raw[1024] = { 0 };
+            /* Explicitly skip IShellLinkW_Resolve so Windows never invokes Distributed Link
+             * Tracking (TrkWks) or network share probes. */
+            if (SUCCEEDED(IShellLinkW_GetPath(psl, raw, (int)(sizeof raw / sizeof raw[0]), NULL, 0)) && raw[0]) {
+                wchar_t expanded[1024] = { 0 };
+                const wchar_t *final_w = raw;
+                if (wcschr(raw, L'%') != NULL) {
+                    DWORD n = ExpandEnvironmentStringsW(raw, expanded, (DWORD)(sizeof expanded / sizeof expanded[0]));
+                    if (n > 0 && n < (DWORD)(sizeof expanded / sizeof expanded[0])) {
+                        final_w = expanded;
+                    }
+                }
+                /* Never probe remote UNC shares synchronously */
+                if (!(final_w[0] == L'\\' && final_w[1] == L'\\')) {
+                    wcsncpy(out, final_w, out_cap - 1);
+                    out[out_cap - 1] = L'\0';
+                    ok = out[0] != L'\0';
+                }
+            }
+        }
+        IPersistFile_Release(ppf);
+    }
+    IShellLinkW_Release(psl);
+    return ok;
+}
+
+static void picker_add_known_place(IFileOpenDialog *pfd, REFKNOWNFOLDERID kfid, bool set_default) {
+    PIDLIST_ABSOLUTE pidl = NULL;
+    if (SUCCEEDED(SHGetKnownFolderIDList(kfid, 0, NULL, &pidl)) && pidl) {
+        IShellItem *psi = NULL;
+        if (SUCCEEDED(SHCreateItemFromIDList(pidl, &IID_IShellItem, (void **)&psi)) && psi) {
+            IFileOpenDialog_AddPlace(pfd, psi, FDAP_BOTTOM);
+            if (set_default) {
+                IFileOpenDialog_SetDefaultFolder(pfd, psi);
+            }
+            IShellItem_Release(psi);
+        }
+        CoTaskMemFree(pidl);
+    }
+}
+
+typedef struct {
+    IFileDialogEvents iface;
+    ctxmenu_file_picker *picker;
+    ULONGLONG on_file_ok_tick;
+    bool published;
+    bool accepted;
+} picker_dialog_events;
+
+static HRESULT STDMETHODCALLTYPE picker_ev_qi(IFileDialogEvents *This, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IFileDialogEvents)) {
+        *ppv = This;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE picker_ev_addref(IFileDialogEvents *This) {
+    (void)This;
+    return 1;
+}
+
+static ULONG STDMETHODCALLTYPE picker_ev_release(IFileDialogEvents *This) {
+    (void)This;
+    return 1;
+}
+
+static HRESULT STDMETHODCALLTYPE picker_ev_on_file_ok(IFileDialogEvents *This, IFileDialog *pfd) {
+    picker_dialog_events *ev = (picker_dialog_events *)This;
+    ev->on_file_ok_tick = GetTickCount64();
+
+    IShellItem *psi = NULL;
+    if (!pfd || FAILED(IFileDialog_GetResult(pfd, &psi)) || !psi) {
+        return S_OK;
+    }
+
+    PWSTR wpath = NULL;
+    HRESULT ret = S_OK;
+    if (SUCCEEDED(IShellItem_GetDisplayName(psi, SIGDN_FILESYSPATH, &wpath)) && wpath) {
+        wchar_t resolved[1024] = { 0 };
+        const wchar_t *use_w = wpath;
+
+        if (!ev->picker->pick_folder && picker_resolve_lnk_fast(wpath, resolved, sizeof resolved / sizeof resolved[0])) {
+            DWORD attrs = GetFileAttributesW(resolved);
+            if (attrs != INVALID_FILE_ATTRIBUTES) {
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+                    /* Double-clicking a folder shortcut (e.g. Downloads.lnk) navigates into it */
+                    IShellItem *folder_psi = NULL;
+                    if (SUCCEEDED(SHCreateItemFromParsingName(resolved, NULL, &IID_IShellItem,
+                                                              (void **)&folder_psi)) && folder_psi) {
+                        IFileDialog_SetFolder(pfd, folder_psi);
+                        IShellItem_Release(folder_psi);
+                        ev->on_file_ok_tick = 0;
+                        ret = S_FALSE;
+                    }
+                } else {
+                    use_w = resolved;
+                }
+            }
+        }
+
+        if (ret == S_OK) {
+            char chosen[1024] = { 0 };
+            wide_to_utf8(use_w, chosen, sizeof chosen);
+            if (chosen[0]) {
+                /* Publish right inside OnFileOk before Explorer tears down the dialog window,
+                 * so any slow shell/network cleanup after clicking Open never delays the UI. */
+                picker_publish_result(ev->picker, true, chosen);
+                ev->published = true;
+                ev->accepted = true;
+            }
+        }
+        CoTaskMemFree(wpath);
+    }
+    IShellItem_Release(psi);
+    return ret;
+}
+
+static HRESULT STDMETHODCALLTYPE picker_ev_on_folder_changing(IFileDialogEvents *This, IFileDialog *pfd, IShellItem *psi) {
+    (void)This; (void)pfd; (void)psi;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE picker_ev_on_folder_change(IFileDialogEvents *This, IFileDialog *pfd) {
+    (void)This; (void)pfd;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE picker_ev_on_selection_change(IFileDialogEvents *This, IFileDialog *pfd) {
+    (void)This; (void)pfd;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE picker_ev_on_share_violation(IFileDialogEvents *This, IFileDialog *pfd,
+                                                              IShellItem *psi, FDE_SHAREVIOLATION_RESPONSE *resp) {
+    (void)This; (void)pfd; (void)psi; (void)resp;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE picker_ev_on_type_change(IFileDialogEvents *This, IFileDialog *pfd) {
+    (void)This; (void)pfd;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE picker_ev_on_overwrite(IFileDialogEvents *This, IFileDialog *pfd,
+                                                        IShellItem *psi, FDE_OVERWRITE_RESPONSE *resp) {
+    (void)This; (void)pfd; (void)psi; (void)resp;
+    return E_NOTIMPL;
+}
+
+static CONST_VTBL IFileDialogEventsVtbl k_picker_events_vtbl = {
+    picker_ev_qi,
+    picker_ev_addref,
+    picker_ev_release,
+    picker_ev_on_file_ok,
+    picker_ev_on_folder_changing,
+    picker_ev_on_folder_change,
+    picker_ev_on_selection_change,
+    picker_ev_on_share_violation,
+    picker_ev_on_type_change,
+    picker_ev_on_overwrite,
+};
+
+static DWORD WINAPI picker_thread_proc(LPVOID param) {
+    ctxmenu_file_picker *p = param;
+    ULONGLONG t_start = GetTickCount64();
+    ULONGLONG t_show_start = t_start;
+    ULONGLONG t_show_end = t_start;
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
+    picker_dialog_events ev;
+    memset(&ev, 0, sizeof ev);
+    ev.iface.lpVtbl = &k_picker_events_vtbl;
+    ev.picker = p;
+
+    IFileOpenDialog *pfd = NULL;
+    DWORD cookie = 0;
+    bool advised = false;
+
+    if (SUCCEEDED(co_hr) &&
+        SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+                                   &IID_IFileOpenDialog, (void **)&pfd)) && pfd) {
+        DWORD opts = 0;
+        if (SUCCEEDED(IFileOpenDialog_GetOptions(pfd, &opts))) {
+            /* Hide Quick Access / MRU places so offline pinned network shares never stall the
+             * dialog, and handle .lnk target resolution locally without TrkWks link tracking. */
+            opts |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST |
+                    FOS_DONTADDTORECENT | FOS_HIDEPINNEDPLACES | FOS_HIDEMRUPLACES;
+            if (p->pick_folder) {
+                opts |= FOS_PICKFOLDERS;
+            } else {
+                opts |= FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS;
+            }
+            IFileOpenDialog_SetOptions(pfd, opts);
+        }
+
+        /* Populate fast, purely local navigation places in place of Quick Access */
+        picker_add_known_place(pfd, &FOLDERID_Desktop, true);
+        picker_add_known_place(pfd, &FOLDERID_Downloads, false);
+        picker_add_known_place(pfd, &FOLDERID_ProgramFiles, false);
+        picker_add_known_place(pfd, &FOLDERID_ProgramFilesX86, false);
+        picker_add_known_place(pfd, &FOLDERID_ComputerFolder, false);
+
+        if (p->title[0]) {
+            wchar_t *wtitle = utf8_to_wide_alloc(p->title);
+            if (wtitle) {
+                IFileOpenDialog_SetTitle(pfd, wtitle);
+                free(wtitle);
+            }
+        }
+        if (!p->pick_folder && p->filter_spec[0]) {
+            wchar_t *wname = utf8_to_wide_alloc(p->filter_name[0] ? p->filter_name : "Files");
+            wchar_t *wspec = utf8_to_wide_alloc(p->filter_spec);
+            if (wname && wspec) {
+                COMDLG_FILTERSPEC specs[2] = {
+                    { wname, wspec },
+                    { L"All Files", L"*.*" },
+                };
+                IFileOpenDialog_SetFileTypes(pfd, 2, specs);
+                IFileOpenDialog_SetFileTypeIndex(pfd, 1);
+            }
+            free(wname);
+            free(wspec);
+        }
+
+        if (SUCCEEDED(IFileOpenDialog_Advise(pfd, &ev.iface, &cookie))) {
+            advised = true;
+        }
+
+        t_show_start = GetTickCount64();
+        /* Show(NULL) runs strictly on this STA thread without cross-thread input attachment */
+        HRESULT hr_show = IFileOpenDialog_Show(pfd, NULL);
+        t_show_end = GetTickCount64();
+
+        if (!ev.published) {
+            bool accepted = false;
+            char chosen[1024] = { 0 };
+            if (SUCCEEDED(hr_show)) {
+                IShellItem *psi = NULL;
+                if (SUCCEEDED(IFileOpenDialog_GetResult(pfd, &psi)) && psi) {
+                    PWSTR wpath = NULL;
+                    if (SUCCEEDED(IShellItem_GetDisplayName(psi, SIGDN_FILESYSPATH, &wpath)) && wpath) {
+                        wchar_t resolved[1024] = { 0 };
+                        const wchar_t *use_w = wpath;
+                        if (!p->pick_folder &&
+                            picker_resolve_lnk_fast(wpath, resolved, sizeof resolved / sizeof resolved[0])) {
+                            DWORD attrs = GetFileAttributesW(resolved);
+                            if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                                use_w = resolved;
+                            }
+                        }
+                        wide_to_utf8(use_w, chosen, sizeof chosen);
+                        accepted = chosen[0] != '\0';
+                        CoTaskMemFree(wpath);
+                    }
+                    IShellItem_Release(psi);
+                }
+            }
+            ev.accepted = accepted;
+            picker_publish_result(p, accepted, chosen);
+        }
+
+        if (advised) IFileOpenDialog_Unadvise(pfd, cookie);
+    } else {
+        t_show_start = GetTickCount64();
+        t_show_end = t_show_start;
+        picker_publish_result(p, false, "");
+    }
+
+    if (pfd) IFileOpenDialog_Release(pfd);
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+
+    ULONGLONG t_end = GetTickCount64();
+    app_log_info("Context Menu: file picker done (accepted=%d, init=%llums, dialog=%llums, ok_to_close=%llums, cleanup=%llums)",
+                 ev.accepted ? 1 : 0,
+                 (unsigned long long)(t_show_start - t_start),
+                 (unsigned long long)(t_show_end - t_show_start),
+                 (unsigned long long)(ev.on_file_ok_tick ? (t_show_end - ev.on_file_ok_tick) : 0),
+                 (unsigned long long)(t_end - t_show_end));
+
+    picker_unref(p);
+    return 0;
+}
+
+ctxmenu_file_picker *ctxmenu_picker_start(const char *title, const char *filter_name,
+                                          const char *filter_spec, bool pick_folder,
+                                          void *owner_hwnd) {
+    ctxmenu_file_picker *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    InitializeCriticalSection(&p->mu);
+    p->refs = 2; /* One for caller, one for STA worker thread */
+    p->pick_folder = pick_folder;
+    p->owner_hwnd = (HWND)owner_hwnd;
+    if (title && title[0]) snprintf(p->title, sizeof p->title, "%s", title);
+    if (filter_name && filter_name[0]) snprintf(p->filter_name, sizeof p->filter_name, "%s", filter_name);
+    if (filter_spec && filter_spec[0]) snprintf(p->filter_spec, sizeof p->filter_spec, "%s", filter_spec);
+
+    HANDLE th = CreateThread(NULL, 0, picker_thread_proc, p, 0, NULL);
+    if (!th) {
+        DeleteCriticalSection(&p->mu);
+        free(p);
+        return NULL;
+    }
+    CloseHandle(th);
+    return p;
+}
+
+bool ctxmenu_picker_poll(ctxmenu_file_picker *picker, bool *accepted_out,
+                         char *path_out, size_t path_cap) {
+    if (accepted_out) *accepted_out = false;
+    if (path_out && path_cap) path_out[0] = '\0';
+    if (!picker) return true;
+
+    bool done = false;
+    EnterCriticalSection(&picker->mu);
+    done = picker->done;
+    if (done) {
+        if (accepted_out) *accepted_out = picker->accepted;
+        if (path_out && path_cap && picker->accepted) {
+            snprintf(path_out, path_cap, "%s", picker->path);
+        }
+    }
+    LeaveCriticalSection(&picker->mu);
+    return done;
+}
+
+void ctxmenu_picker_release(ctxmenu_file_picker *picker) {
+    if (!picker) return;
+    EnterCriticalSection(&picker->mu);
+    picker->cancelled = true;
+    LeaveCriticalSection(&picker->mu);
+    picker_unref(picker);
 }
 
 /* ---------------- Non-blocking OS/Shell Utilities ---------------- */

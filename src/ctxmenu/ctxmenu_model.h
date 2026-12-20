@@ -30,6 +30,10 @@ typedef enum {
     CTXMENU_EXT_BLOCKED_ONLY,         /* Listed in Shell Extensions\Blocked without active registration */
 } ctxmenu_ext_kind;
 
+enum {
+    CTXMENU_MAX_SUBITEMS = 16,
+};
+
 /* ---------------- Shell Verbs (shell\) ---------------- */
 
 typedef struct {
@@ -48,10 +52,12 @@ typedef struct {
     char subkey_path[320];
     ctxmenu_target target;
     ctxmenu_hive hive;
+    size_t subitem_count;
     bool enabled;
     bool extended_shift;
     bool programmatic_only;
     bool has_subcommands;
+    bool is_local_submenu;
     bool needs_admin;
     bool target_missing;
     bool is_microsoft;
@@ -63,6 +69,36 @@ typedef struct {
     size_t count;
     size_t capacity;
 } ctxmenu_verb_list;
+
+/* Child entry inside a local cascading submenu (<parent>\shell\<child>) */
+typedef struct {
+    char id[512];
+    char parent_id[384];
+    char key_name[192];
+    char display_name[192];
+    char command[1024];
+    char icon_path[512];
+    char target_path[512];
+    char reg_path[512];
+    char subkey_path[448];
+    ctxmenu_hive hive;
+    bool enabled;
+    bool needs_admin;
+    bool target_missing;
+} ctxmenu_subitem;
+
+typedef struct {
+    ctxmenu_subitem *items;
+    size_t count;
+    size_t capacity;
+} ctxmenu_subitem_list;
+
+/* Draft input item for creating a cascading submenu or adding a submenu entry */
+typedef struct {
+    char label[128];
+    char command[1024];
+    char icon_path[512];
+} ctxmenu_subitem_draft;
 
 /* ---------------- Shell Extensions (COM & Win11 Packaged) ---------------- */
 
@@ -160,6 +196,11 @@ void ctxmenu_verb_list_free(ctxmenu_verb_list *list);
 bool ctxmenu_verb_list_push(ctxmenu_verb_list *list, const ctxmenu_verb_item *item);
 bool ctxmenu_verb_list_copy(ctxmenu_verb_list *dst, const ctxmenu_verb_list *src);
 
+void ctxmenu_subitem_list_init(ctxmenu_subitem_list *list);
+void ctxmenu_subitem_list_free(ctxmenu_subitem_list *list);
+bool ctxmenu_subitem_list_push(ctxmenu_subitem_list *list, const ctxmenu_subitem *item);
+bool ctxmenu_subitem_list_copy(ctxmenu_subitem_list *dst, const ctxmenu_subitem_list *src);
+
 void ctxmenu_ext_list_init(ctxmenu_ext_list *list);
 void ctxmenu_ext_list_free(ctxmenu_ext_list *list);
 bool ctxmenu_ext_list_push(ctxmenu_ext_list *list, const ctxmenu_ext_item *item);
@@ -205,6 +246,7 @@ bool ctxmenu_is_protected_shellnew_ext(const char *ext);
 bool ctxmenu_is_builtin_sendto(const char *file_name);
 bool ctxmenu_is_disabled_shellnew_key(const char *subkey_name);
 bool ctxmenu_sanitize_key_name(const char *label, char *out, size_t cap);
+bool ctxmenu_format_subitem_key(size_t one_based_index, const char *label, char *out, size_t cap);
 bool ctxmenu_normalize_extension(const char *raw, char *out, size_t cap);
 
 /* Command-line & publisher helpers */
@@ -221,6 +263,7 @@ uint32_t ctxmenu_target_bit_from_type(const char *item_type);
 /* Export full Context Menu snapshot as formatted JSON (caller frees returned string). */
 char *ctxmenu_export_snapshot_json(bool classic_menu_enabled,
                                    const ctxmenu_verb_list *verbs,
+                                   const ctxmenu_subitem_list *subitems,
                                    const ctxmenu_ext_list *exts,
                                    const ctxmenu_sendto_list *sendto,
                                    const ctxmenu_shellnew_list *shellnew);
