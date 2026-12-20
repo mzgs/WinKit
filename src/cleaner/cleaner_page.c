@@ -2,13 +2,9 @@
 #include "winkit_common.h"
 #include <cui/cui_app.h>
 #include <ctype.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define CLEANER_TERM_TEXT_CAP  (192 * 1024)
-#define CLEANER_TERM_LINE_CAP  4096
 
 /* ---------------- Helpers ---------------- */
 
@@ -211,14 +207,10 @@ static void sync_service_state(cleaner_page_state *page, cui_ctx *ui, app_chrome
         }
     }
 
+    /* Discard streaming output bytes so the service ring buffer stays drained. */
     char chunk[4096];
     for (int iter = 0; iter < 16; ++iter) {
-        size_t got = cleaner_service_drain_output(page->service, chunk, sizeof chunk);
-        if (got == 0) break;
-        if (page->term_text && page->term_lines) {
-            cui_terminal_write(&page->term, chunk, (int)got);
-            page->has_term_output = true;
-        }
+        if (cleaner_service_drain_output(page->service, chunk, sizeof chunk) == 0) break;
     }
 
     cleaner_event ev;
@@ -245,22 +237,12 @@ void cleaner_page_init(cleaner_page_state *page, bool screenshot_mode) {
     memset(page, 0, sizeof *page);
     page->screenshot_mode = screenshot_mode;
     page->skip_recent_24h = true;
-    page->auto_open_log = true;
     page->sort.column = 4; /* Sort by Reclaimable Size descending */
     page->sort.descending = true;
     page->analyzer_sort.column = 2; /* Sort by Folder/File Size descending */
     page->analyzer_sort.descending = true;
     page->pending_recycle_node = -1;
     cleaner_analyzer_entry_list_init(&page->analyzer_entries);
-
-    page->term_text = malloc(CLEANER_TERM_TEXT_CAP);
-    page->term_lines = malloc(CLEANER_TERM_LINE_CAP * sizeof *page->term_lines);
-    if (page->term_text && page->term_lines) {
-        cui_terminal_init(&page->term, page->term_text, CLEANER_TERM_TEXT_CAP,
-                          page->term_lines, CLEANER_TERM_LINE_CAP);
-        cui_terminal_printf(&page->term,
-                            "\x1b[2mReady. Disk analysis and cleanup progress stream here.\x1b[0m\n");
-    }
 
     page->service = cleaner_service_create();
     if (page->service) {
@@ -292,10 +274,6 @@ void cleaner_page_shutdown(cleaner_page_state *page) {
     free(page->analyzer_view_indices);
     page->analyzer_view_indices = NULL;
     page->analyzer_view_cap = 0;
-    free(page->term_text);
-    free(page->term_lines);
-    page->term_text = NULL;
-    page->term_lines = NULL;
 }
 
 void cleaner_page_tick_background(cleaner_page_state *page, cui_ctx *ui, app_chrome *chrome) {
@@ -530,76 +508,59 @@ static void draw_inspector_sheet(cleaner_page_state *page, cui_ctx *ui, bool nar
     }
 }
 
-static void draw_output_drawer(cleaner_page_state *page, cui_ctx *ui) {
+/* ---------------- Active Task Progress Bar ---------------- */
+
+static void draw_activity_bar(cleaner_page_state *page, cui_ctx *ui, float pad_x) {
     bool busy = page->status.scan_busy || page->status.clean_busy;
-    if (!page->drawer_open && !busy && !page->has_term_output) return;
+    if (!busy) return;
 
     cui_vec2 vp = cui_viewport_size(ui);
     cui_separator(ui);
-    cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED) {
-        cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 6,
-                .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
-            if (cui_icon_button(ui, page->drawer_open ? CUI_ICON_CHEVRON_DOWN : CUI_ICON_CHEVRON_UP,
-                                .size = CUI_SIZE_SM,
-                                .tooltip = page->drawer_open ? "Collapse output log" : "Expand output log")) {
-                page->drawer_open = !page->drawer_open;
-            }
+    cui_row(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
+            .pad_x = pad_x, .pad_y = 7, .gap = 10,
+            .align = CUI_ALIGN_CENTER, .wrap = true) {
+        cui_spinner(ui, 14);
 
-            if (busy) {
-                cui_spinner(ui, 14);
-                char summary[160];
-                if (page->status.clean_busy) {
-                    snprintf(summary, sizeof summary, "%s: %s (%zu/%zu)…",
-                             page->status.clean_dry_run ? "Dry run" : "Cleaning",
-                             page->status.active_target_name[0] ? page->status.active_target_name : "Working",
-                             page->status.clean_done_count + 1 <= page->status.clean_total_count
-                                 ? page->status.clean_done_count + 1 : page->status.clean_total_count,
-                             page->status.clean_total_count);
-                } else {
-                    snprintf(summary, sizeof summary, "Analyzing: %s…",
-                             page->status.active_target_name[0] ? page->status.active_target_name : "Scanning");
+        char summary[160];
+        if (page->status.clean_busy) {
+            const char *verb = page->status.clean_dry_run ? "Dry run" : "Cleaning";
+            if (page->status.clean_total_count > 1) {
+                size_t current_step = page->status.clean_done_count + 1;
+                if (current_step > page->status.clean_total_count) {
+                    current_step = page->status.clean_total_count;
                 }
-                cui_text(ui, summary, .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
-                if (vp.x >= 600.0f) {
-                    if (page->status.clean_busy && page->status.clean_total_count > 0) {
-                        float frac = (float)page->status.clean_done_count /
-                                     (float)page->status.clean_total_count;
-                        cui_progress(ui, frac, .width = CUI_PX(96), .height = 5);
-                    } else {
-                        cui_progress(ui, 0.0f, .indeterminate = true, .width = CUI_PX(84), .height = 5);
-                    }
-                }
+                snprintf(summary, sizeof summary, "%s: %s (%zu of %zu)…",
+                         verb,
+                         page->status.active_target_name[0] ? page->status.active_target_name : "Working",
+                         current_step,
+                         page->status.clean_total_count);
+            } else if (page->status.active_target_name[0]) {
+                snprintf(summary, sizeof summary, "%s: %s…",
+                         verb, page->status.active_target_name);
             } else {
-                cui_icon(ui, CUI_ICON_TERMINAL, 14, CUI_COLOR_TEXT_SECONDARY);
-                cui_text(ui, "Cleaner output log", .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
+                snprintf(summary, sizeof summary, "%s…", verb);
             }
+        } else {
+            snprintf(summary, sizeof summary, "Analyzing: %s…",
+                     page->status.active_target_name[0] ? page->status.active_target_name : "Scanning");
+        }
+        cui_text(ui, summary, .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
 
-            cui_spacer(ui);
-
-            if (busy) {
-                if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM,
-                               .icon = CUI_ICON_X)) {
-                    cleaner_service_cancel(page->service);
-                }
-            }
-            if (page->drawer_open && page->has_term_output) {
-                if (cui_button(ui, "Clear Log", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
-                               .icon = CUI_ICON_TRASH_2)) {
-                    cui_terminal_clear(&page->term);
-                    page->has_term_output = false;
-                }
+        if (vp.x >= 600.0f) {
+            if (page->status.clean_busy && page->status.clean_total_count > 1) {
+                float frac = (float)page->status.clean_done_count /
+                             (float)page->status.clean_total_count;
+                cui_progress(ui, frac, .width = CUI_PX(96), .height = 5);
+            } else {
+                cui_progress(ui, 0.0f, .indeterminate = true, .width = CUI_PX(84), .height = 5);
             }
         }
 
-        if (page->drawer_open && page->term_text && page->term_lines) {
-            cui_separator(ui);
-            float body_h = fmaxf(140.0f, fminf(vp.y * 0.28f, 230.0f));
-            cui_box(ui, .width = CUI_FILL, .height = CUI_PX(body_h), .pad = 6) {
-                cui_terminal_result tr = cui_terminal(ui, "cleaner-terminal",
-                                                      &page->term, .height = -1,
-                                                      .size = 12, .no_input = true);
-                if (tr.link) cui_app_open_url(tr.link);
-            }
+        cui_spacer(ui);
+
+        if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM,
+                       .icon = CUI_ICON_X)) {
+            cleaner_service_cancel(page->service);
         }
     }
 }
@@ -677,11 +638,10 @@ static void draw_targets_tab(cleaner_page_state *page, cui_ctx *ui, app_chrome *
             if (cui_button(ui, "Dry Run", .icon = CUI_ICON_EYE,
                            .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
                            .disabled = busy || sel_count == 0,
+                           .loading = page->status.clean_busy && page->status.clean_dry_run,
                            .tooltip = "Preview what would be cleaned without deleting any files")) {
-                if (cleaner_service_request_clean(page->service, page->selected,
-                                                  page->target_count, true, page->skip_recent_24h)) {
-                    page->drawer_open = true;
-                }
+                cleaner_service_request_clean(page->service, page->selected,
+                                              page->target_count, true, page->skip_recent_24h);
             }
 
             char clean_btn[64];
@@ -709,10 +669,8 @@ static void draw_targets_tab(cleaner_page_state *page, cui_ctx *ui, app_chrome *
                                     .description = confirm_desc,
                                     .confirm_label = "Clean Now",
                                     .danger = true)) {
-                if (cleaner_service_request_clean(page->service, page->selected,
-                                                  page->target_count, false, page->skip_recent_24h)) {
-                    if (page->auto_open_log) page->drawer_open = true;
-                }
+                cleaner_service_request_clean(page->service, page->selected,
+                                              page->target_count, false, page->skip_recent_24h);
             }
         }
 
@@ -1484,7 +1442,7 @@ void cleaner_page_draw(cleaner_page_state *page, cui_ctx *ui, app_chrome *chrome
     bool busy = page->status.scan_busy || page->status.clean_busy;
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL) {
-        /* Top mode tabs + Analyze + Options + Log */
+        /* Top mode tabs + Analyze + Options */
         cui_row(ui, .width = CUI_FILL, .pad_x = pad_x, .pad_y = 8,
                 .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
             static const char *const mode_tabs[CLEANER_TAB_COUNT] = {
@@ -1529,23 +1487,6 @@ void cleaner_page_draw(cleaner_page_state *page, cui_ctx *ui, app_chrome *chrome
                                    .description = "Avoid deleting recently written temporary files from active installers")) {
                         if (!busy) cleaner_service_request_scan(page->service, page->skip_recent_24h);
                     }
-                    cui_switch(ui, "Auto-open output log", &page->auto_open_log,
-                               .description = "Show the live output drawer when cleaning starts");
-                }
-
-                if (narrow) {
-                    if (cui_icon_button(ui, CUI_ICON_TERMINAL, .size = CUI_SIZE_SM,
-                                        .selected = page->drawer_open,
-                                        .tooltip = "Toggle cleaner output log")) {
-                        page->drawer_open = !page->drawer_open;
-                    }
-                } else {
-                    if (cui_button(ui, "Log###cln-log-btn", .icon = CUI_ICON_TERMINAL,
-                                   .variant = page->drawer_open ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST,
-                                   .size = CUI_SIZE_SM, .selected = page->drawer_open,
-                                   .tooltip = "Toggle live cleaner output log")) {
-                        page->drawer_open = !page->drawer_open;
-                    }
                 }
             }
         }
@@ -1557,7 +1498,8 @@ void cleaner_page_draw(cleaner_page_state *page, cui_ctx *ui, app_chrome *chrome
             draw_targets_tab(page, ui, chrome, narrow, pad_x);
         }
 
-        draw_output_drawer(page, ui);
+        /* Compact progress/cancel bar while analysis or cleanup is active */
+        draw_activity_bar(page, ui, pad_x);
     }
 
     draw_inspector_sheet(page, ui, narrow);
@@ -1578,12 +1520,6 @@ static void cmd_cleaner_safe_defaults(cui_ctx *ui, void *user) {
     (void)ui;
     cleaner_page_state *page = user;
     if (page) apply_safe_selection(page);
-}
-
-static void cmd_cleaner_toggle_log(cui_ctx *ui, void *user) {
-    (void)ui;
-    cleaner_page_state *page = user;
-    if (page) page->drawer_open = !page->drawer_open;
 }
 
 static void cmd_cleaner_open_analyzer(cui_ctx *ui, void *user) {
@@ -1618,13 +1554,6 @@ void cleaner_page_provide_palette_commands(cleaner_page_state *page, app_palette
         .icon = CUI_ICON_CHECK,
         .group = "Cleaner",
         .on_trigger = cmd_cleaner_safe_defaults,
-        .user = page,
-    });
-    app_palette_add(builder, &(app_palette_command){
-        .title = "Cleaner: Toggle Output Log Drawer",
-        .icon = CUI_ICON_TERMINAL,
-        .group = "Cleaner",
-        .on_trigger = cmd_cleaner_toggle_log,
         .user = page,
     });
 }

@@ -408,7 +408,6 @@ static void sync_general_settings(app_state *app, bool force_all) {
     }
     if (bulk || st->general.auto_open_log != app->synced_auto_open_log) {
         app->fresh.auto_open_log = st->general.auto_open_log;
-        app->cleaner.auto_open_log = st->general.auto_open_log;
         app->repair.auto_open_log = st->general.auto_open_log;
         app->synced_auto_open_log = st->general.auto_open_log;
     }

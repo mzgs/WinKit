@@ -505,6 +505,16 @@ static void execute_clean(cleaner_service *s, const bool *mask, bool dry_run, bo
 
     lock_svc(s);
     size_t count = s->target_count;
+    for (size_t i = 0; i < count; ++i) {
+        if (strncmp(s->targets[i].status_note, "Dry run:", 8) == 0) {
+            if (s->targets[i].kind == CLEANER_KIND_COMMAND) {
+                snprintf(s->targets[i].status_note, sizeof s->targets[i].status_note,
+                         "Run command on clean");
+            } else {
+                s->targets[i].status_note[0] = '\0';
+            }
+        }
+    }
     cleaner_target work[CLEANER_MAX_TARGETS];
     memcpy(work, s->targets, count * sizeof(cleaner_target));
     bool is_admin = s->is_admin;
@@ -551,6 +561,10 @@ static void execute_clean(cleaner_service *s, const bool *mask, bool dry_run, bo
             if (dry_run) {
                 char sz[32];
                 cleaner_format_bytes(t->reclaimable_bytes, sz, sizeof sz);
+                snprintf(t->status_note, sizeof t->status_note,
+                         "Dry run: would empty %llu item%s (%s)",
+                         (unsigned long long)t->file_count,
+                         t->file_count == 1 ? "" : "s", sz);
                 output_printf(s, "[DRY RUN] %s — would empty %llu items (%s)\n",
                               t->name, (unsigned long long)t->file_count, sz);
                 run_freed += t->reclaimable_bytes;
@@ -580,6 +594,8 @@ static void execute_clean(cleaner_service *s, const bool *mask, bool dry_run, bo
             }
         } else if (t->kind == CLEANER_KIND_COMMAND) {
             if (dry_run) {
+                snprintf(t->status_note, sizeof t->status_note,
+                         "Dry run: would run %s", t->command);
                 output_printf(s, "[DRY RUN] %s — would run: %s\n", t->name, t->command);
             } else {
                 output_printf(s, "$ %s\n", t->command);
@@ -611,6 +627,18 @@ static void execute_clean(cleaner_service *s, const bool *mask, bool dry_run, bo
             char sz[32];
             cleaner_format_bytes(t_bytes, sz, sizeof sz);
             if (dry_run) {
+                if (!t->available && t_files == 0 && t_skipped == 0) {
+                    snprintf(t->status_note, sizeof t->status_note, "Not present on this PC");
+                } else if (t_skipped > 0) {
+                    snprintf(t->status_note, sizeof t->status_note,
+                             "Dry run: would remove %llu file%s (%s, %llu skipped)",
+                             (unsigned long long)t_files, t_files == 1 ? "" : "s", sz,
+                             (unsigned long long)t_skipped);
+                } else {
+                    snprintf(t->status_note, sizeof t->status_note,
+                             "Dry run: would remove %llu file%s (%s)",
+                             (unsigned long long)t_files, t_files == 1 ? "" : "s", sz);
+                }
                 output_printf(s, "[DRY RUN] %s — would remove %llu files (%s)%s\n",
                               t->name, (unsigned long long)t_files, sz,
                               t_skipped > 0 ? " (some recent/skipped)" : "");

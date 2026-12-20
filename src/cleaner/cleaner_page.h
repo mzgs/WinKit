@@ -36,7 +36,6 @@ typedef struct {
 
     /* Options */
     bool skip_recent_24h;
-    bool auto_open_log;
 
     /* Selection per target index */
     bool selected[CLEANER_MAX_TARGETS];
@@ -45,9 +44,6 @@ typedef struct {
     /* Inspector sheet */
     bool inspector_open;
     char inspector_target_id[48];
-
-    /* Collapsible output drawer */
-    bool drawer_open;
 
     /* Cached Cleanup service snapshot */
     cleaner_service_status status;
@@ -93,12 +89,6 @@ typedef struct {
     int pending_recycle_node;
     uint64_t pending_recycle_size;
     bool pending_recycle_is_dir;
-
-    /* Live terminal output buffer */
-    char *term_text;
-    cui_terminal_line *term_lines;
-    cui_terminal_buffer term;
-    bool has_term_output;
 
     /* Sidebar badge text cache */
     char badge_buf[24];

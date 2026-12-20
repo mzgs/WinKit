@@ -291,6 +291,9 @@ static void test_cleaner_page_headless_render(void) {
     CHECK(ui != NULL);
     cui_set_reduced_motion(ui, true);
 
+    cleaner_service *saved_svc = page.service;
+    page.service = NULL;
+
     static const float widths[] = { 1000.0f, 520.0f };
     static const cui_theme_mode themes[] = { CUI_THEME_LIGHT, CUI_THEME_DARK };
     for (int t = 0; t < 2; ++t) {
@@ -303,9 +306,43 @@ static void test_cleaner_page_headless_render(void) {
                 cleaner_page_draw(&page, ui, NULL, widths[w] < 640.0f);
                 cui_end_frame(ui);
             }
+
+            /* Exercise compact active progress/cancel bar (scan, single clean, multi clean, dry run) */
+            page.active_tab = CLEANER_TAB_TARGETS;
+            page.status.scan_busy = true;
+            page.status.clean_busy = false;
+            snprintf(page.status.active_target_name, sizeof page.status.active_target_name,
+                     "User Temporary Files");
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            cleaner_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+
+            page.status.scan_busy = false;
+            page.status.clean_busy = true;
+            page.status.clean_dry_run = false;
+            page.status.clean_done_count = 0;
+            page.status.clean_total_count = 1;
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            cleaner_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+
+            page.status.clean_dry_run = true;
+            page.status.clean_done_count = 1;
+            page.status.clean_total_count = 4;
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            cleaner_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+
+            page.status.scan_busy = false;
+            page.status.clean_busy = false;
+            page.status.clean_dry_run = false;
+            page.status.clean_done_count = 0;
+            page.status.clean_total_count = 0;
+            page.status.active_target_name[0] = '\0';
         }
     }
 
+    page.service = saved_svc;
     cui_destroy(ui);
     cleaner_page_shutdown(&page);
 }
