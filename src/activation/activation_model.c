@@ -213,6 +213,9 @@ bool activation_parse_slmgr_dli(const char *text, activation_status_info *out) {
             } else if (winkit_str_eq_ci(key, "Partial Product Key") && val[0]) {
                 snprintf(out->partial_key, sizeof out->partial_key, "%s", val);
                 out->found = true;
+            } else if (winkit_str_eq_ci(key, "Product Key Channel") && val[0] && !out->channel[0]) {
+                snprintf(out->channel, sizeof out->channel, "%s", val);
+                out->found = true;
             } else if (winkit_str_eq_ci(key, "License Status") && val[0]) {
                 snprintf(out->status_text, sizeof out->status_text, "%s", val);
                 out->status = parse_license_status_text(val);
@@ -229,6 +232,67 @@ bool activation_parse_slmgr_dli(const char *text, activation_status_info *out) {
                  activation_license_status_label(out->status));
     }
     return out->found;
+}
+
+bool activation_parse_slmgr_dlv(const char *text,
+                                activation_details_info *details_out,
+                                activation_status_info *status_out) {
+    bool status_ok = false;
+    if (status_out) {
+        status_ok = activation_parse_slmgr_dli(text, status_out);
+    }
+    if (!details_out) return status_ok;
+
+    memset(details_out, 0, sizeof *details_out);
+    details_out->loaded = true;
+    if (!text || !text[0]) return status_ok;
+
+    size_t raw_len = 0;
+    const char *p = text;
+    while (*p) {
+        const char *eol = p;
+        while (*eol && *eol != '\n' && *eol != '\r') eol++;
+
+        char line[384];
+        trim_copy(p, (size_t)(eol - p), line, sizeof line);
+        if (line[0] &&
+            !winkit_str_starts_with_ci(line, "Microsoft (R) Windows Script Host") &&
+            !winkit_str_starts_with_ci(line, "Copyright (C) Microsoft Corporation")) {
+            size_t l = strlen(line);
+            if (raw_len > 0 && raw_len + 1 < sizeof details_out->raw_text) {
+                details_out->raw_text[raw_len++] = '\n';
+            }
+            if (raw_len + 1 < sizeof details_out->raw_text) {
+                size_t avail = sizeof details_out->raw_text - 1 - raw_len;
+                size_t copy = l < avail ? l : avail;
+                memcpy(details_out->raw_text + raw_len, line, copy);
+                raw_len += copy;
+                details_out->raw_text[raw_len] = '\0';
+            }
+
+            if (details_out->count < ACTIVATION_MAX_DETAIL_ENTRIES) {
+                activation_detail_entry *e = &details_out->entries[details_out->count];
+                const char *colon = strchr(line, ':');
+                bool is_url_line = winkit_str_starts_with_ci(line, "http://") ||
+                                   winkit_str_starts_with_ci(line, "https://");
+                if (colon && !is_url_line && colon > line) {
+                    trim_copy(line, (size_t)(colon - line), e->key, sizeof e->key);
+                    trim_copy(colon + 1, strlen(colon + 1), e->value, sizeof e->value);
+                } else {
+                    e->key[0] = '\0';
+                    snprintf(e->value, sizeof e->value, "%s", line);
+                }
+                if (e->key[0] || e->value[0]) {
+                    details_out->count++;
+                }
+            }
+        }
+
+        p = eol;
+        while (*p == '\r' || *p == '\n') p++;
+    }
+
+    return details_out->count > 0 || status_ok;
 }
 
 bool activation_parse_slmgr_xpr(const char *text, activation_status_info *out) {

@@ -27,11 +27,10 @@ typedef struct {
 
     bool focus_script_pending;
 
-    /* Live terminal output buffer */
-    char *term_text;
-    cui_terminal_line *term_lines;
-    cui_terminal_buffer term;
-    bool has_term_output;
+    /* Detailed license inspector sheet (slmgr /dlv) */
+    bool details_open;
+    activation_details_info details;
+    uint64_t cached_details_gen;
 
     /* Sidebar badge cache */
     char badge_buf[16];

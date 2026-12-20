@@ -9,6 +9,7 @@
 #include "app_log.h"
 #include "platform.h"
 #include "winkit_common.h"
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,7 @@ struct activation_service {
     bool status_loaded;
     uint64_t status_generation;
     activation_status_info license;
+    activation_details_info details;
 
     /* Script runner state */
     activation_run_request req;
@@ -53,6 +55,8 @@ struct activation_service {
     bool has_exit_code;
     int last_exit_code;
     bool last_cancelled;
+    char last_label[160];
+    char last_message[160];
     uint64_t run_generation;
 
     HANDLE active_proc;
@@ -278,17 +282,29 @@ static DWORD WINAPI status_thread_proc(void *param) {
         unlock_svc(s);
 
         activation_status_info info;
+        activation_details_info details;
         memset(&info, 0, sizeof info);
+        memset(&details, 0, sizeof details);
         info.queried = true;
 
+        char dlv_cmd[512];
         char dli_cmd[512];
         char xpr_cmd[512];
-        bool ok_dli = false;
-        if (activation_build_slmgr_command("/dli", dli_cmd, sizeof dli_cmd)) {
+        bool ok_info = false;
+        if (activation_build_slmgr_command("/dlv", dlv_cmd, sizeof dlv_cmd)) {
+            char *out = NULL;
+            DWORD code = 1;
+            if (run_capture_command(s, dlv_cmd, &out, &code) && out) {
+                ok_info = activation_parse_slmgr_dlv(out, &details, &info);
+                free(out);
+            }
+        }
+        if (!ok_info && !info.found &&
+            activation_build_slmgr_command("/dli", dli_cmd, sizeof dli_cmd)) {
             char *out = NULL;
             DWORD code = 1;
             if (run_capture_command(s, dli_cmd, &out, &code) && out) {
-                ok_dli = activation_parse_slmgr_dli(out, &info);
+                ok_info = activation_parse_slmgr_dli(out, &info);
                 free(out);
             }
         }
@@ -300,13 +316,14 @@ static DWORD WINAPI status_thread_proc(void *param) {
                 free(out);
             }
         }
-        if (!ok_dli && !info.found) {
+        if (!ok_info && !info.found) {
             snprintf(info.error, sizeof info.error,
                      "Could not read Windows Software Licensing status.");
         }
 
         lock_svc(s);
         s->license = info;
+        s->details = details;
         s->status_loaded = true;
         s->status_busy = false;
         s->status_generation++;
@@ -316,6 +333,69 @@ static DWORD WINAPI status_thread_proc(void *param) {
 }
 
 /* ---------------- Streaming script runner thread ---------------- */
+
+typedef struct {
+    char cur[256];
+    size_t cur_len;
+    char last[160];
+    int esc_state; /* 0 = normal, 1 = saw ESC, 2 = CSI, 3 = OSC */
+} output_line_tracker;
+
+static void line_tracker_flush(output_line_tracker *t) {
+    if (!t || t->cur_len == 0) return;
+    size_t a = 0;
+    while (a < t->cur_len && isspace((unsigned char)t->cur[a])) a++;
+    size_t b = t->cur_len;
+    while (b > a && isspace((unsigned char)t->cur[b - 1])) b--;
+    bool meaningful = false;
+    for (size_t i = a; i < b; ++i) {
+        if (isalnum((unsigned char)t->cur[i])) {
+            meaningful = true;
+            break;
+        }
+    }
+    if (meaningful) {
+        size_t n = b - a;
+        if (n >= sizeof t->last) n = sizeof t->last - 1;
+        memcpy(t->last, t->cur + a, n);
+        t->last[n] = '\0';
+    }
+    t->cur_len = 0;
+}
+
+static void line_tracker_feed(output_line_tracker *t, const char *data, size_t len) {
+    if (!t || !data || len == 0) return;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)data[i];
+        if (t->esc_state == 1) {
+            if (c == '[') t->esc_state = 2;
+            else if (c == ']') t->esc_state = 3;
+            else t->esc_state = 0;
+            continue;
+        }
+        if (t->esc_state == 2) {
+            if (c >= 0x40 && c <= 0x7E) t->esc_state = 0;
+            continue;
+        }
+        if (t->esc_state == 3) {
+            if (c == '\a' || c == 0x1B) t->esc_state = 0;
+            continue;
+        }
+        if (c == 0x1B) {
+            t->esc_state = 1;
+            continue;
+        }
+        if (c == '\n' || c == '\r') {
+            line_tracker_flush(t);
+            continue;
+        }
+        if (c >= 0x20 || c == '\t') {
+            if (t->cur_len + 1 < sizeof t->cur) {
+                t->cur[t->cur_len++] = (c == '\t') ? ' ' : (char)c;
+            }
+        }
+    }
+}
 
 static void terminate_active_locked(activation_service *s) {
     if (s->active_job) {
@@ -340,6 +420,8 @@ static void run_streaming_request(activation_service *s, const activation_run_re
         s->has_exit_code = true;
         s->last_exit_code = 1;
         s->last_cancelled = false;
+        snprintf(s->last_label, sizeof s->last_label, "%s", req->label);
+        snprintf(s->last_message, sizeof s->last_message, "Failed to encode command line.");
         s->run_generation++;
         activation_event ev = { .kind = ACTIVATION_EVENT_FAILED, .exit_code = 1 };
         snprintf(ev.label, sizeof ev.label, "%s", req->label);
@@ -366,6 +448,8 @@ static void run_streaming_request(activation_service *s, const activation_run_re
         s->has_exit_code = true;
         s->last_exit_code = 1;
         s->last_cancelled = false;
+        snprintf(s->last_label, sizeof s->last_label, "%s", req->label);
+        snprintf(s->last_message, sizeof s->last_message, "Failed to create process I/O pipes.");
         s->run_generation++;
         activation_event ev = { .kind = ACTIVATION_EVENT_FAILED, .exit_code = 1 };
         snprintf(ev.label, sizeof ev.label, "%s", req->label);
@@ -408,6 +492,9 @@ static void run_streaming_request(activation_service *s, const activation_run_re
         s->has_exit_code = true;
         s->last_exit_code = (int)launch_err;
         s->last_cancelled = false;
+        snprintf(s->last_label, sizeof s->last_label, "%s", req->label);
+        snprintf(s->last_message, sizeof s->last_message, "Process failed to start (error %lu).",
+                 (unsigned long)launch_err);
         s->run_generation++;
         activation_event ev = { .kind = ACTIVATION_EVENT_FAILED, .exit_code = (int)launch_err };
         snprintf(ev.label, sizeof ev.label, "%s", req->label);
@@ -444,6 +531,8 @@ static void run_streaming_request(activation_service *s, const activation_run_re
     bool has_carry = false;
     bool utf16_mode = false;
     bool cancelled = false;
+    output_line_tracker tracker;
+    memset(&tracker, 0, sizeof tracker);
 
     for (;;) {
         DWORD avail = 0;
@@ -467,7 +556,10 @@ static void run_streaming_request(activation_service *s, const activation_run_re
                 if (total > 0) {
                     char dec[4096];
                     size_t dlen = activation_decode_process_output(buf, total, dec, sizeof dec);
-                    if (dlen > 0) output_write(s, dec, dlen);
+                    if (dlen > 0) {
+                        output_write(s, dec, dlen);
+                        line_tracker_feed(&tracker, dec, dlen);
+                    }
                 }
             }
         } else {
@@ -494,7 +586,10 @@ static void run_streaming_request(activation_service *s, const activation_run_re
                     if (total > 0) {
                         char dec[4096];
                         size_t dlen = activation_decode_process_output(buf, total, dec, sizeof dec);
-                        if (dlen > 0) output_write(s, dec, dlen);
+                        if (dlen > 0) {
+                            output_write(s, dec, dlen);
+                            line_tracker_feed(&tracker, dec, dlen);
+                        }
                     }
                 }
                 break;
@@ -509,6 +604,7 @@ static void run_streaming_request(activation_service *s, const activation_run_re
             }
         }
     }
+    line_tracker_flush(&tracker);
 
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
@@ -544,19 +640,36 @@ static void run_streaming_request(activation_service *s, const activation_run_re
     s->has_exit_code = true;
     s->last_exit_code = (int)code;
     s->last_cancelled = cancelled;
+    snprintf(s->last_label, sizeof s->last_label, "%s", req->label);
+    if (cancelled) {
+        snprintf(s->last_message, sizeof s->last_message, "Stopped by user.");
+    } else if (tracker.last[0]) {
+        snprintf(s->last_message, sizeof s->last_message, "%s", tracker.last);
+    } else if (code == 0) {
+        s->last_message[0] = '\0';
+    } else {
+        snprintf(s->last_message, sizeof s->last_message, "Exited with code %lu.", (unsigned long)code);
+    }
     s->run_generation++;
 
     activation_event ev;
     memset(&ev, 0, sizeof ev);
     snprintf(ev.label, sizeof ev.label, "%s", req->label);
     ev.exit_code = (int)code;
+    if (tracker.last[0]) {
+        snprintf(ev.detail, sizeof ev.detail, "%s", tracker.last);
+    }
     if (cancelled) {
         ev.kind = ACTIVATION_EVENT_CANCELLED;
     } else if (code == 0) {
         ev.kind = ACTIVATION_EVENT_SUCCEEDED;
     } else {
         ev.kind = ACTIVATION_EVENT_FAILED;
-        snprintf(ev.error, sizeof ev.error, "Exited with code %lu.", (unsigned long)code);
+        if (tracker.last[0]) {
+            snprintf(ev.error, sizeof ev.error, "%s", tracker.last);
+        } else {
+            snprintf(ev.error, sizeof ev.error, "Exited with code %lu.", (unsigned long)code);
+        }
     }
     if (!s->shutdown) event_push_locked(s, &ev);
     bool should_refresh = req->refresh_after && !s->shutdown && !cancelled;
@@ -651,6 +764,7 @@ void activation_service_get_status(activation_service *s, activation_service_sta
     out->is_admin = s->is_admin;
     out->status_busy = s->status_busy;
     out->status_loaded = s->status_loaded;
+    out->details_loaded = s->details.loaded && (s->details.count > 0 || s->details.raw_text[0] != '\0');
     out->status_generation = s->status_generation;
     out->license = s->license;
     out->script_running = s->script_running;
@@ -660,8 +774,20 @@ void activation_service_get_status(activation_service *s, activation_service_sta
     out->has_exit_code = s->has_exit_code;
     out->last_exit_code = s->last_exit_code;
     out->last_cancelled = s->last_cancelled;
+    snprintf(out->last_label, sizeof out->last_label, "%s", s->last_label);
+    snprintf(out->last_message, sizeof out->last_message, "%s", s->last_message);
     out->run_generation = s->run_generation;
     unlock_svc(s);
+}
+
+bool activation_service_copy_details(activation_service *s, activation_details_info *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    if (!s) return false;
+    lock_svc(s);
+    *out = s->details;
+    unlock_svc(s);
+    return out->loaded && (out->count > 0 || out->raw_text[0] != '\0');
 }
 
 bool activation_service_is_busy(activation_service *s) {

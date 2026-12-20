@@ -29,6 +29,20 @@ typedef struct {
     char error[160];
 } activation_status_info;
 
+#define ACTIVATION_MAX_DETAIL_ENTRIES 32
+
+typedef struct {
+    char key[96];
+    char value[256];
+} activation_detail_entry;
+
+typedef struct {
+    bool loaded;
+    activation_detail_entry entries[ACTIVATION_MAX_DETAIL_ENTRIES];
+    size_t count;
+    char raw_text[4096];
+} activation_details_info;
+
 typedef enum {
     ACTIVATION_SCRIPT_NONE = 0,
     ACTIVATION_SCRIPT_PS1,
@@ -52,6 +66,13 @@ const char *activation_script_kind_label(activation_script_kind kind);
  * Preserves existing expiration_text if already populated. */
 bool activation_parse_slmgr_dli(const char *text, activation_status_info *out);
 
+/* Parse output of `cscript //nologo slmgr.vbs /dlv` into `details_out`
+ * (key/value rows + cleaned raw text). If `status_out` is non-NULL, also
+ * extracts summary license fields while preserving expiration_text. */
+bool activation_parse_slmgr_dlv(const char *text,
+                                activation_details_info *details_out,
+                                activation_status_info *status_out);
+
 /* Parse output of `cscript //nologo slmgr.vbs /xpr` into `out->expiration_text`. */
 bool activation_parse_slmgr_xpr(const char *text, activation_status_info *out);
 
@@ -72,7 +93,7 @@ bool activation_build_slmgr_command(const char *args,
                                     char *cmd_out, size_t cmd_cap);
 
 /* Decode raw child process output (UTF-16LE, UTF-8, or OEM code page) to UTF-8
- * and normalize bare CR / CRLF line endings for terminal display. */
+ * and normalize bare CR / CRLF line endings. */
 size_t activation_decode_process_output(const uint8_t *raw, size_t raw_len,
                                         char *out, size_t out_cap);
 

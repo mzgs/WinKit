@@ -63,6 +63,42 @@ static void test_slmgr_parsers(void) {
 
     CHECK(!activation_parse_slmgr_dli("", &info));
     CHECK(!info.found);
+
+    const char *sample_dlv =
+        "Software licensing service version: 10.0.19041.6456\n"
+        "\n"
+        "Name: Windows(R), Professional edition\n"
+        "Description: Windows(R) Operating System, RETAIL channel\n"
+        "Activation ID: 4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c\n"
+        "Use License URL: https://activation-v2.sls.microsoft.com/test\n"
+        "Partial Product Key: 3V66T\n"
+        "License Status: Licensed\n"
+        "Key Management Service client information:\n"
+        "Trusted time: 12/20/2026 4:40:30 PM\n";
+
+    activation_details_info details;
+    memset(&info, 0, sizeof info);
+    snprintf(info.expiration_text, sizeof info.expiration_text, "The machine is permanently activated.");
+    CHECK(activation_parse_slmgr_dlv(sample_dlv, &details, &info));
+    CHECK(details.loaded);
+    CHECK(details.count == 9);
+    CHECK(strcmp(details.entries[0].key, "Software licensing service version") == 0);
+    CHECK(strcmp(details.entries[0].value, "10.0.19041.6456") == 0);
+    CHECK(strcmp(details.entries[4].key, "Use License URL") == 0);
+    CHECK(strcmp(details.entries[4].value, "https://activation-v2.sls.microsoft.com/test") == 0);
+    CHECK(strcmp(details.entries[7].key, "Key Management Service client information") == 0);
+    CHECK(details.entries[7].value[0] == '\0');
+    CHECK(strcmp(details.entries[8].key, "Trusted time") == 0);
+    CHECK(strcmp(details.entries[8].value, "12/20/2026 4:40:30 PM") == 0);
+    CHECK(strstr(details.raw_text, "Activation ID: 4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c") != NULL);
+    CHECK(info.found);
+    CHECK(info.status == ACTIVATION_LICENSE_LICENSED);
+    CHECK(strcmp(info.channel, "RETAIL") == 0);
+    CHECK(strcmp(info.partial_key, "3V66T") == 0);
+    CHECK(strcmp(info.expiration_text, "The machine is permanently activated.") == 0);
+
+    CHECK(!activation_parse_slmgr_dlv("", &details, NULL));
+    CHECK(details.count == 0);
 }
 
 static void test_product_key_validation(void) {
@@ -233,8 +269,15 @@ static void test_service_script_execution_and_cancel(void) {
     CHECK(got_event);
     CHECK(ev.kind == ACTIVATION_EVENT_SUCCEEDED);
     CHECK(ev.exit_code == 0);
+    CHECK(strcmp(ev.detail, "GOT_HELLO_STDIN") == 0);
     CHECK(strstr(captured, "WINKIT_ACT_LINE_1") != NULL);
     CHECK(strstr(captured, "GOT_HELLO_STDIN") != NULL);
+
+    activation_service_status st;
+    activation_service_get_status(svc, &st);
+    CHECK(st.has_exit_code);
+    CHECK(st.last_exit_code == 0);
+    CHECK(strcmp(st.last_message, "GOT_HELLO_STDIN") == 0);
 
     /* Run long script and cancel it cleanly */
     CHECK(activation_service_run_script(svc, wait_script, err, sizeof err));
@@ -290,8 +333,23 @@ static void test_activation_page_headless_render(void) {
     CHECK(strcmp(page.script_path, "https://get.activated.win") == 0);
     CHECK(activation_detect_script_kind(page.script_path) == ACTIVATION_SCRIPT_URL);
 
+    cui_ctx *ui = cui_create(NULL);
+    CHECK(ui != NULL);
+    cui_set_reduced_motion(ui, true);
+
+    /* Render once with live service attached (screenshot_mode skips background scan) */
+    cui_set_viewport(ui, 1080.0f, 720.0f, 1.0f);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    activation_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
+    /* Detach service to exercise mocked license, sheet, activity bar, and completed states */
+    activation_service_destroy(page.service);
+    page.service = NULL;
+
     page.status.is_admin = true;
     page.status.status_loaded = true;
+    page.status.details_loaded = true;
     page.status.license.queried = true;
     page.status.license.found = true;
     page.status.license.status = ACTIVATION_LICENSE_LICENSED;
@@ -303,10 +361,14 @@ static void test_activation_page_headless_render(void) {
     snprintf(page.status.license.expiration_text, sizeof page.status.license.expiration_text,
              "The machine is permanently activated.");
     page.key_panel_open = true;
-
-    cui_ctx *ui = cui_create(NULL);
-    CHECK(ui != NULL);
-    cui_set_reduced_motion(ui, true);
+    page.details_open = true;
+    CHECK(activation_parse_slmgr_dlv(
+        "Software licensing service version: 10.0.19041.6456\n"
+        "Name: Windows(R), Professional edition\n"
+        "Activation ID: 4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c\n"
+        "Partial Product Key: 3V66T\n"
+        "License Status: Licensed\n",
+        &page.details, NULL));
 
     static const float widths[] = { 1080.0f, 520.0f };
     static const float heights[] = { 720.0f, 460.0f };
@@ -321,8 +383,21 @@ static void test_activation_page_headless_render(void) {
         }
     }
 
+    /* Render running activity bar & completed last-run status without terminal */
+    page.details_open = false;
     snprintf(page.script_path, sizeof page.script_path, "C:\\Scripts\\activate.ps1");
+    page.status.script_running = true;
+    snprintf(page.status.active_label, sizeof page.status.active_label, "activate.ps1");
     cui_set_viewport(ui, 1080.0f, 720.0f, 1.0f);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    activation_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
+    page.status.script_running = false;
+    page.status.has_exit_code = true;
+    page.status.last_exit_code = 0;
+    snprintf(page.status.last_label, sizeof page.status.last_label, "Activate Windows (slmgr /ato)");
+    snprintf(page.status.last_message, sizeof page.status.last_message, "Product activated successfully.");
     cui_begin_frame(ui, 1.0f / 60.0f);
     activation_page_draw(&page, ui, NULL, false);
     cui_end_frame(ui);

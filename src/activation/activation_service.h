@@ -19,6 +19,7 @@ typedef struct {
     char label[160];
     int exit_code;
     char error[160];
+    char detail[160];
 } activation_event;
 
 typedef struct {
@@ -26,6 +27,7 @@ typedef struct {
 
     bool status_busy;
     bool status_loaded;
+    bool details_loaded;
     uint64_t status_generation;
     activation_status_info license;
 
@@ -36,6 +38,8 @@ typedef struct {
     bool has_exit_code;
     int last_exit_code;
     bool last_cancelled;
+    char last_label[160];
+    char last_message[160];
     uint64_t run_generation;
 } activation_service_status;
 
@@ -43,9 +47,10 @@ activation_service *activation_service_create(void);
 void activation_service_destroy(activation_service *svc);
 
 void activation_service_get_status(activation_service *svc, activation_service_status *out);
+bool activation_service_copy_details(activation_service *svc, activation_details_info *out);
 bool activation_service_is_busy(activation_service *svc);
 
-/* Trigger an async refresh of Windows activation status via slmgr.vbs /dli and /xpr. */
+/* Trigger an async refresh of Windows activation status and details via slmgr.vbs /dlv and /xpr. */
 void activation_service_request_status_scan(activation_service *svc);
 
 /* Run an HTTPS script URL or local script file (.ps1, .cmd, .bat, .vbs)
@@ -64,7 +69,7 @@ bool activation_service_send_input(activation_service *svc, const char *line);
 /* Stop the currently running script process tree. */
 void activation_service_cancel(activation_service *svc);
 
-/* Drain streamed terminal output (UTF-8 / ANSI) into `out`. */
+/* Drain streamed process output (UTF-8) into `out`. */
 size_t activation_service_drain_output(activation_service *svc, char *out, size_t cap);
 
 /* Pop the next completion event for UI notifications. */
