@@ -158,6 +158,14 @@ add_library(app_cleaner STATIC
 target_include_directories(app_cleaner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/cleaner")
 target_link_libraries(app_cleaner PUBLIC app_chrome PRIVATE app_common shell32)
 
+add_library(app_disk STATIC
+    src/disk/disk_model.c
+    src/disk/disk_virus.c
+    src/disk/disk_service.c
+    src/disk/disk_page.c)
+target_include_directories(app_disk PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/disk")
+target_link_libraries(app_disk PUBLIC app_chrome PRIVATE app_common setupapi cfgmgr32 bcrypt advapi32 ole32 uuid shell32)
+
 add_library(app_bloat STATIC
     src/bloat/bloat_model.c
     src/bloat/bloat_service.c)
@@ -193,7 +201,7 @@ target_include_directories(app_fresh PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/fre
 target_link_libraries(app_fresh PUBLIC app_apps app_tweak app_bloat app_chrome PRIVATE app_common yyjson shell32)
 
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_drivers app_startup app_repair app_activation app_sysinfo app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_disk app_drivers app_startup app_repair app_activation app_sysinfo app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -270,6 +278,10 @@ if(BUILD_TESTING)
     add_executable(cleaner_tests tests/cleaner_tests.c)
     target_link_libraries(cleaner_tests PRIVATE app_cleaner app_common)
     add_test(NAME cleaner_tests COMMAND cleaner_tests)
+
+    add_executable(disk_tests tests/disk_tests.c)
+    target_link_libraries(disk_tests PRIVATE app_disk app_common)
+    add_test(NAME disk_tests COMMAND disk_tests)
 
     add_executable(bloat_tests tests/bloat_tests.c)
     target_link_libraries(bloat_tests PRIVATE app_bloat app_common)

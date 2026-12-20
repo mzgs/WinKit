@@ -1,0 +1,154 @@
+#ifndef WINKIT_DISK_SERVICE_H
+#define WINKIT_DISK_SERVICE_H
+
+#include "disk_model.h"
+#include "disk_virus.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct disk_service disk_service;
+
+typedef struct {
+    disk_wipe_scope scope;
+
+    /* Target for DISK_WIPE_SCOPE_ENTIRE_DRIVE */
+    int disk_index;
+    char expected_model[160];
+    char expected_serial[96];
+    uint64_t expected_size_bytes;
+
+    /* Target for DISK_WIPE_SCOPE_FREE_SPACE */
+    char volume_root[16];          /* e.g. "E:\\" */
+
+    /* Wipe options */
+    disk_wipe_method method;
+    bool verify_after_wipe;        /* Spot-check written sectors after final pass */
+    bool format_after_wipe;        /* Re-initialize & quick-format after entire-drive wipe */
+    disk_format_fs format_fs;
+    bool format_use_gpt;           /* true = GPT, false = MBR */
+    char format_label[DISK_WIPE_LABEL_MAX + 1];
+    bool scrub_filenames;          /* Free-space mode: scrub MFT / deleted filenames */
+} disk_wipe_request;
+
+typedef struct {
+    int disk_index;
+    char expected_model[160];
+    char expected_serial[96];
+    uint64_t expected_size_bytes;
+    disk_format_fs format_fs;
+    bool format_use_gpt;           /* true = GPT, false = MBR */
+    char format_label[DISK_WIPE_LABEL_MAX + 1];
+} disk_fix_request;
+
+typedef struct {
+    bool is_admin;
+    bool scan_busy;
+    bool scan_loaded;
+    uint64_t generation;
+
+    bool wipe_active;
+    bool fix_active;
+    bool wipe_cancelling;
+
+    /* USB Virus Cleaner & Defender status */
+    bool virus_scan_busy;
+    bool virus_clean_busy;
+    bool defender_busy;
+    bool defender_available;
+    uint64_t virus_generation;
+    uint64_t defender_generation;
+    disk_wipe_scope wipe_scope;
+    disk_wipe_method wipe_method;
+    int wipe_disk_index;
+    char wipe_target_label[192];
+    char wipe_phase[96];
+    int pass_current;
+    int pass_total;
+    uint64_t pass_bytes_done;
+    uint64_t pass_bytes_total;
+    uint64_t overall_bytes_done;
+    uint64_t overall_bytes_total;
+    float overall_progress;        /* 0.0f .. 1.0f */
+    double speed_bps;
+    double eta_seconds;
+    double elapsed_seconds;
+} disk_service_status;
+
+typedef struct {
+    bool is_wipe;                  /* true = wipe finished */
+    bool is_fix;                   /* true = fix & restore capacity finished */
+    bool is_virus_clean;           /* true = USB virus clean/unhide finished */
+    bool succeeded;
+    bool cancelled;
+    bool verified;
+    bool formatted;
+    disk_wipe_scope scope;
+    int disk_index;
+    char target_label[192];
+    char summary[320];
+    char error[256];
+    double elapsed_seconds;
+    uint64_t bytes_overwritten;
+    int passes_completed;
+} disk_service_event;
+
+/* Lifecycle */
+disk_service *disk_service_create(void);
+void disk_service_destroy(disk_service *svc);
+
+/* Inventory scan */
+void disk_service_request_scan(disk_service *svc);
+void disk_service_scan_sync(disk_service *svc);
+void disk_service_get_status(disk_service *svc, disk_service_status *out);
+bool disk_service_copy_inventory(disk_service *svc, disk_inventory *out);
+bool disk_service_is_busy(disk_service *svc);
+
+/* Irreversible Drive Wiper */
+bool disk_service_start_wipe(disk_service *svc, const disk_wipe_request *req,
+                             char *err, size_t err_cap);
+void disk_service_cancel_wipe(disk_service *svc);
+
+/* Fix partitioned / reduced-capacity USB flash & external drives (reset & restore full capacity) */
+bool disk_service_start_fix_capacity(disk_service *svc, const disk_fix_request *req,
+                                     char *err, size_t err_cap);
+
+/* USB Flash Drive Virus Cleaner & Microsoft Defender Scan */
+bool disk_service_request_virus_scan(disk_service *svc, const char *volume_root,
+                                     char *err, size_t err_cap);
+bool disk_service_copy_virus_report(disk_service *svc, disk_virus_report *out);
+bool disk_service_start_virus_clean(disk_service *svc, const disk_virus_report *report,
+                                    const bool *selected, size_t count,
+                                    char *err, size_t err_cap);
+bool disk_service_start_defender_scan(disk_service *svc, const char *volume_root,
+                                      char *err, size_t err_cap);
+void disk_service_cancel_defender_scan(disk_service *svc);
+bool disk_service_copy_defender_result(disk_service *svc, disk_defender_result *out);
+
+/* Safe USB / External eject (runs synchronously or async — safe & quick) */
+bool disk_service_eject_disk(disk_service *svc, int disk_index, const char *pnp_instance_id,
+                             char *err, size_t err_cap);
+
+/* Completion event queue */
+bool disk_service_pop_event(disk_service *svc, disk_service_event *out);
+
+/* Utility launchers */
+bool disk_open_in_explorer(const char *root_path);
+bool disk_open_disk_management(void);
+
+/* Direct read-only enumeration and sandbox-safe engine hooks (used by unit tests) */
+bool disk_enumerate_all(disk_inventory *out);
+bool disk_wipe_test_file(const char *file_path, uint64_t length_bytes, uint32_t sector_size,
+                         disk_wipe_method method, bool verify,
+                         const volatile bool *cancel_flag,
+                         uint64_t *bytes_written_out, bool *verified_out,
+                         char *err, size_t err_cap);
+bool disk_wipe_free_space_bounded(const char *dir_root, uint64_t max_bytes,
+                                  disk_wipe_method method, bool scrub_filenames,
+                                  const volatile bool *cancel_flag,
+                                  uint64_t *bytes_written_out,
+                                  char *err, size_t err_cap);
+bool disk_clear_layout_test_file(const char *file_path, uint64_t length_bytes,
+                                 uint32_t sector_size, char *err, size_t err_cap);
+
+#endif

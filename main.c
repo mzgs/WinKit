@@ -7,6 +7,7 @@
 #include "apps_page.h"
 #include "tweak_page.h"
 #include "cleaner_page.h"
+#include "disk_page.h"
 #include "drivers_page.h"
 #include "startup_page.h"
 #include "repair_page.h"
@@ -20,6 +21,7 @@ typedef enum {
     APP_PAGE_APPS,
     APP_PAGE_TWEAK,
     APP_PAGE_CLEANER,
+    APP_PAGE_DISK_TOOLS,
     APP_PAGE_DRIVERS,
     APP_PAGE_STARTUP,
     APP_PAGE_REPAIR,
@@ -59,6 +61,12 @@ static const app_page_info k_pages[APP_PAGE_COUNT] = {
         .slug = "cleaner",
         .icon = CUI_ICON_SPARKLES,
         .description = "Clean temporary files, caches, and explore disk space usage.",
+    },
+    {
+        .label = "Disk Tools",
+        .slug = "disk-tools",
+        .icon = CUI_ICON_DATABASE,
+        .description = "Inspect internal, external, and USB drives and permanently wipe drives or free space.",
     },
     {
         .label = "Drivers",
@@ -105,6 +113,7 @@ struct app_state {
     apps_page_state apps;
     tweak_page_state tweak;
     cleaner_page_state cleaner;
+    disk_page_state disk;
     drivers_page_state drivers;
     startup_page_state startup;
     repair_page_state repair;
@@ -136,6 +145,11 @@ static app_page resolve_initial_page(const char *name) {
     if (winkit_str_eq_ci(name, "cleaner") || winkit_str_eq_ci(name, "analyzer") ||
         winkit_str_eq_ci(name, "disk-analyzer"))
         return APP_PAGE_CLEANER;
+    if (winkit_str_eq_ci(name, "disk") || winkit_str_eq_ci(name, "disks") ||
+        winkit_str_eq_ci(name, "disk-tools") || winkit_str_eq_ci(name, "disk_tools") ||
+        winkit_str_eq_ci(name, "wiper") || winkit_str_eq_ci(name, "drive-wiper") ||
+        winkit_str_eq_ci(name, "drive_wiper"))
+        return APP_PAGE_DISK_TOOLS;
     if (winkit_str_eq_ci(name, "drivers")) return APP_PAGE_DRIVERS;
     if (winkit_str_eq_ci(name, "startup") || winkit_str_eq_ci(name, "startup-services") ||
         winkit_str_eq_ci(name, "startup_services") || winkit_str_eq_ci(name, "autoruns") ||
@@ -207,6 +221,9 @@ static void on_find(cui_ctx *ui, void *user) {
         break;
     case APP_PAGE_CLEANER:
         cleaner_page_focus_search(&app->cleaner);
+        break;
+    case APP_PAGE_DISK_TOOLS:
+        disk_page_focus_search(&app->disk);
         break;
     case APP_PAGE_DRIVERS:
         drivers_page_focus_search(&app->drivers);
@@ -280,6 +297,7 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
     apps_page_provide_palette_commands(&app->apps, builder);
     tweak_page_provide_palette_commands(&app->tweak, builder);
     cleaner_page_provide_palette_commands(&app->cleaner, builder);
+    disk_page_provide_palette_commands(&app->disk, builder);
     drivers_page_provide_palette_commands(&app->drivers, builder);
     startup_page_provide_palette_commands(&app->startup, builder);
     repair_page_provide_palette_commands(&app->repair, builder);
@@ -303,6 +321,7 @@ static void draw_sidebar_items(cui_ctx *ui, app_state *app, const char *group) {
         else if (i == APP_PAGE_APPS) badge = apps_page_sidebar_badge(&app->apps);
         else if (i == APP_PAGE_TWEAK) badge = tweak_page_sidebar_badge(&app->tweak);
         else if (i == APP_PAGE_CLEANER) badge = cleaner_page_sidebar_badge(&app->cleaner);
+        else if (i == APP_PAGE_DISK_TOOLS) badge = disk_page_sidebar_badge(&app->disk);
         else if (i == APP_PAGE_DRIVERS) badge = drivers_page_sidebar_badge(&app->drivers);
         else if (i == APP_PAGE_STARTUP) badge = startup_page_sidebar_badge(&app->startup);
         else if (i == APP_PAGE_REPAIR) badge = repair_page_sidebar_badge(&app->repair);
@@ -358,6 +377,8 @@ static void tick_inactive_pages(app_state *app, cui_ctx *ui) {
         tweak_page_tick_background(&app->tweak, ui, &app->chrome);
     if (app->active_page != APP_PAGE_CLEANER)
         cleaner_page_tick_background(&app->cleaner, ui, &app->chrome);
+    if (app->active_page != APP_PAGE_DISK_TOOLS)
+        disk_page_tick_background(&app->disk, ui, &app->chrome);
     if (app->active_page != APP_PAGE_DRIVERS)
         drivers_page_tick_background(&app->drivers, ui, &app->chrome);
     if (app->active_page != APP_PAGE_STARTUP)
@@ -401,6 +422,9 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
             break;
         case APP_PAGE_CLEANER:
             cleaner_page_draw(&app->cleaner, ui, &app->chrome, narrow);
+            break;
+        case APP_PAGE_DISK_TOOLS:
+            disk_page_draw(&app->disk, ui, &app->chrome, narrow);
             break;
         case APP_PAGE_DRIVERS:
             drivers_page_draw(&app->drivers, ui, &app->chrome, narrow);
@@ -518,6 +542,25 @@ static bool check_active_jobs(char *summary, size_t summary_cap, void *user) {
         if (st.clean_busy && !st.clean_dry_run) {
             busy = true;
             append_busy_line(summary, summary_cap, &pos, "Cleaner (deleting cleanup targets)");
+        }
+    }
+
+    if (app->disk.service) {
+        disk_service_status st;
+        disk_service_get_status(app->disk.service, &st);
+        if (st.wipe_active) {
+            busy = true;
+            char line[224];
+            snprintf(line, sizeof line, "Disk Tools (wiping %s — %.0f%%)",
+                     st.wipe_target_label[0] ? st.wipe_target_label : "drive",
+                     (double)(st.overall_progress * 100.0f));
+            append_busy_line(summary, summary_cap, &pos, line);
+        } else if (st.fix_active) {
+            busy = true;
+            char line[224];
+            snprintf(line, sizeof line, "Disk Tools (restoring full capacity on %s)",
+                     st.wipe_target_label[0] ? st.wipe_target_label : "drive");
+            append_busy_line(summary, summary_cap, &pos, line);
         }
     }
 
@@ -689,6 +732,8 @@ int main(int argc, char **argv) {
     fresh_page_set_winget_service(&app.fresh, app.apps.service);
     tweak_page_init(&app.tweak, app.chrome.env_screenshot_mode, settings_dir);
     cleaner_page_init(&app.cleaner, app.chrome.env_screenshot_mode);
+    disk_page_init(&app.disk, app.chrome.env_screenshot_mode);
+    disk_page_set_navigator(&app.disk, on_fresh_navigate, &app);
     drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);
     startup_page_init(&app.startup, app.chrome.env_screenshot_mode);
     repair_page_init(&app.repair, app.chrome.env_screenshot_mode);
@@ -697,6 +742,10 @@ int main(int argc, char **argv) {
     if (start_page && (winkit_str_eq_ci(start_page, "analyzer") ||
                        winkit_str_eq_ci(start_page, "disk-analyzer"))) {
         app.cleaner.active_tab = CLEANER_TAB_ANALYZER;
+    } else if (start_page && (winkit_str_eq_ci(start_page, "wiper") ||
+                              winkit_str_eq_ci(start_page, "drive-wiper") ||
+                              winkit_str_eq_ci(start_page, "drive_wiper"))) {
+        app.disk.active_tab = DISK_TAB_WIPER;
     } else if (start_page && winkit_str_eq_ci(start_page, "restore-points")) {
         app.repair.active_tab = REPAIR_TAB_RESTORE_POINTS;
     } else if (start_page && (winkit_str_eq_ci(start_page, "tasks") ||
@@ -724,6 +773,7 @@ int main(int argc, char **argv) {
     repair_page_shutdown(&app.repair);
     startup_page_shutdown(&app.startup);
     drivers_page_shutdown(&app.drivers);
+    disk_page_shutdown(&app.disk);
     cleaner_page_shutdown(&app.cleaner);
     tweak_page_shutdown(&app.tweak);
     fresh_page_shutdown(&app.fresh);
