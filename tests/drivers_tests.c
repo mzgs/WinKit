@@ -283,7 +283,119 @@ static void test_live_local_scan_and_page_lifecycle(void) {
 
     drivers_page_state page;
     drivers_page_init(&page, true);
+    CHECK(!page.create_restore_point);
     CHECK(drivers_page_sidebar_badge(&page) == NULL);
+
+    /* Seed mock devices, updates, and store entries so all 3 tabs and activity bar render. */
+    driver_device dev;
+    memset(&dev, 0, sizeof dev);
+    snprintf(dev.name, sizeof dev.name, "NVIDIA GeForce RTX 4090");
+    snprintf(dev.device_class, sizeof dev.device_class, "Display");
+    snprintf(dev.provider, sizeof dev.provider, "NVIDIA");
+    snprintf(dev.version, sizeof dev.version, "32.0.15.6636");
+    snprintf(dev.date, sizeof dev.date, "2025-11-12");
+    dev.date_ymd = 20251112u;
+    snprintf(dev.inf_name, sizeof dev.inf_name, "oem42.inf");
+    dev.is_third_party = true;
+    dev.is_key_hardware = true;
+    snprintf(dev.instance_id, sizeof dev.instance_id, "PCI\\VEN_10DE&DEV_2684\\0001");
+    snprintf(dev.hardware_id, sizeof dev.hardware_id, "PCI\\VEN_10DE&DEV_2684");
+    dev.category = DRIVER_CAT_DISPLAY;
+    dev.is_present = true;
+    dev.status = DRIVER_STATUS_UPDATE_AVAILABLE;
+    dev.matched_update_idx = 0;
+    CHECK(driver_device_list_push(&page.devices, &dev));
+
+    driver_update upd;
+    memset(&upd, 0, sizeof upd);
+    snprintf(upd.update_id, sizeof upd.update_id, "11111111-2222-3333-4444-555555555555");
+    snprintf(upd.title, sizeof upd.title, "NVIDIA - Display - 32.0.15.7216");
+    snprintf(upd.driver_model, sizeof upd.driver_model, "NVIDIA GeForce RTX 4090");
+    snprintf(upd.driver_provider, sizeof upd.driver_provider, "NVIDIA");
+    snprintf(upd.driver_version, sizeof upd.driver_version, "32.0.15.7216");
+    snprintf(upd.driver_date, sizeof upd.driver_date, "2026-01-15");
+    upd.driver_date_ymd = 20260115u;
+    upd.download_bytes = 640ULL * 1024ULL * 1024ULL;
+    upd.category = DRIVER_CAT_DISPLAY;
+    upd.matched_device_idx = 0;
+    snprintf(upd.matched_device_name, sizeof upd.matched_device_name, "NVIDIA GeForce RTX 4090");
+    snprintf(upd.installed_version, sizeof upd.installed_version, "32.0.15.6636");
+    CHECK(driver_update_list_push(&page.updates, &upd));
+
+    driver_store_entry se;
+    memset(&se, 0, sizeof se);
+    snprintf(se.published_name, sizeof se.published_name, "oem42.inf");
+    snprintf(se.original_name, sizeof se.original_name, "nv_dispi.inf");
+    snprintf(se.provider, sizeof se.provider, "NVIDIA");
+    snprintf(se.class_name, sizeof se.class_name, "Display adapters");
+    snprintf(se.version, sizeof se.version, "32.0.15.6636");
+    snprintf(se.date, sizeof se.date, "2025-11-12");
+    se.date_ymd = 20251112u;
+    se.in_use = true;
+    CHECK(driver_store_list_push(&page.store, &se));
+
+    const char *badge = drivers_page_sidebar_badge(&page);
+    CHECK(badge != NULL && strcmp(badge, "1") == 0);
+
+    cui_ctx *ui = cui_create(NULL);
+    CHECK(ui != NULL);
+    if (ui) {
+        cui_set_reduced_motion(ui, true);
+        drivers_service *saved_svc = page.service;
+        page.service = NULL;
+        page.status.local_loaded = true;
+        page.status.wua_loaded = true;
+        page.status.wua_status = WUA_STATUS_READY;
+        page.status.key_device_count = 1;
+        page.status.store_count = 1;
+
+        const float widths[2] = { 1024.0f, 520.0f };
+        const cui_theme_mode themes[2] = { CUI_THEME_LIGHT, CUI_THEME_DARK };
+        for (int t = 0; t < 2; ++t) {
+            cui_set_theme(ui, themes[t]);
+            for (int w = 0; w < 2; ++w) {
+                cui_set_viewport(ui, widths[w], 700.0f, 1.0f);
+                for (int tab = 0; tab < DRIVERS_TAB_COUNT; ++tab) {
+                    page.active_tab = tab;
+                    cui_begin_frame(ui, 1.0f / 60.0f);
+                    drivers_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+                    cui_end_frame(ui);
+                }
+
+                /* Exercise compact active progress/cancel bar (single & multi-job) */
+                page.active_tab = DRIVERS_TAB_UPDATES;
+                page.status.queue_running = true;
+                page.status.queued_count = 0;
+                page.job_count = 1;
+                memset(page.jobs, 0, sizeof page.jobs[0] * 2);
+                page.jobs[0].job_id = 1;
+                page.jobs[0].kind = DRIVER_JOB_INSTALL_UPDATE;
+                page.jobs[0].status = DRIVER_JOB_RUNNING;
+                snprintf(page.jobs[0].target_id, sizeof page.jobs[0].target_id, "%s", upd.update_id);
+                snprintf(page.jobs[0].name, sizeof page.jobs[0].name, "NVIDIA GeForce RTX 4090");
+                cui_begin_frame(ui, 1.0f / 60.0f);
+                drivers_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+                cui_end_frame(ui);
+
+                page.status.queued_count = 1;
+                page.job_count = 2;
+                page.jobs[1].job_id = 2;
+                page.jobs[1].kind = DRIVER_JOB_BACKUP_ALL;
+                page.jobs[1].status = DRIVER_JOB_QUEUED;
+                snprintf(page.jobs[1].name, sizeof page.jobs[1].name, "Backup all third-party drivers");
+                cui_begin_frame(ui, 1.0f / 60.0f);
+                drivers_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+                cui_end_frame(ui);
+
+                page.status.queue_running = false;
+                page.status.queued_count = 0;
+                page.job_count = 0;
+            }
+        }
+        page.service = saved_svc;
+        cui_destroy(ui);
+    }
+
     drivers_page_shutdown(&page);
 }
 

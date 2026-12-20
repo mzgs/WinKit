@@ -1,12 +1,8 @@
 #include "drivers_page.h"
 #include <cui/cui_app.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define DRIVERS_TERM_TEXT_CAP  (256 * 1024)
-#define DRIVERS_TERM_LINE_CAP  4096
 
 /* ---------------- Memory & lookup helpers ---------------- */
 
@@ -94,15 +90,16 @@ static const driver_device *find_device_by_instance(const drivers_page_state *pa
     return NULL;
 }
 
-static const char *job_kind_verb(driver_job_kind kind) {
-    switch (kind) {
-    case DRIVER_JOB_INSTALL_UPDATE:       return "Update";
-    case DRIVER_JOB_BACKUP_ALL:           return "Backup";
-    case DRIVER_JOB_BACKUP_ONE:           return "Backup";
-    case DRIVER_JOB_RESTORE_FOLDER:       return "Restore";
-    case DRIVER_JOB_DELETE_STORE_PKG:     return "Remove";
-    case DRIVER_JOB_CREATE_RESTORE_POINT: return "Restore Point";
-    default:                              return "Task";
+static bool is_queue_busy(const drivers_page_state *page) {
+    return page && (page->status.queue_running || page->status.queued_count > 0);
+}
+
+static void clear_finished_if_idle(drivers_page_state *page) {
+    if (!page || !page->service) return;
+    drivers_service_status st;
+    drivers_service_get_status(page->service, &st);
+    if (!st.queue_running && st.queued_count == 0) {
+        drivers_service_clear_finished(page->service);
     }
 }
 
@@ -166,6 +163,7 @@ static bool enqueue_driver_update(drivers_page_state *page, cui_ctx *ui, app_chr
         }
         return false;
     }
+    clear_finished_if_idle(page);
     if (page->create_restore_point && !page->restore_point_created_session) {
         if (drivers_service_enqueue_restore_point(page->service, NULL)) {
             page->restore_point_created_session = true;
@@ -173,9 +171,7 @@ static bool enqueue_driver_update(drivers_page_state *page, cui_ctx *ui, app_chr
     }
     const char *label = upd->matched_device_name[0] ? upd->matched_device_name
                       : (upd->driver_model[0] ? upd->driver_model : upd->title);
-    bool ok = drivers_service_enqueue_update(page->service, upd->update_id, label, NULL);
-    if (ok && page->auto_open_log) page->drawer_open = true;
-    return ok;
+    return drivers_service_enqueue_update(page->service, upd->update_id, label, NULL);
 }
 
 static void trigger_backup_all_dialog(drivers_page_state *page, cui_ctx *ui, app_chrome *chrome) {
@@ -184,8 +180,8 @@ static void trigger_backup_all_dialog(drivers_page_state *page, cui_ctx *ui, app
             .kind = CUI_FILE_FOLDER,
             .title = "Choose folder to export all third-party drivers",
         }, folder, sizeof folder)) {
+        clear_finished_if_idle(page);
         if (drivers_service_enqueue_backup_all(page->service, folder, NULL)) {
-            if (page->auto_open_log) page->drawer_open = true;
             if (chrome && ui) {
                 app_chrome_notify(chrome, ui, "Queued full third-party driver backup.", CUI_TONE_INFO);
             }
@@ -200,8 +196,8 @@ static void trigger_backup_one_dialog(drivers_page_state *page, cui_ctx *ui, app
             .kind = CUI_FILE_FOLDER,
             .title = "Choose folder to export driver package",
         }, folder, sizeof folder)) {
+        clear_finished_if_idle(page);
         if (drivers_service_enqueue_backup_one(page->service, oem_inf, display_name, folder, NULL)) {
-            if (page->auto_open_log) page->drawer_open = true;
             if (chrome && ui) {
                 char msg[192];
                 snprintf(msg, sizeof msg, "Queued backup for %s.", oem_inf);
@@ -225,8 +221,8 @@ static void trigger_restore_folder_dialog(drivers_page_state *page, cui_ctx *ui,
             .kind = CUI_FILE_FOLDER,
             .title = "Choose driver backup or .INF folder to install",
         }, folder, sizeof folder)) {
+        clear_finished_if_idle(page);
         if (drivers_service_enqueue_restore_folder(page->service, folder, NULL)) {
-            if (page->auto_open_log) page->drawer_open = true;
             if (chrome && ui) {
                 app_chrome_notify(chrome, ui, "Queued driver installation from local folder.", CUI_TONE_INFO);
             }
@@ -274,14 +270,10 @@ static void sync_service_state(drivers_page_state *page, cui_ctx *ui, app_chrome
         page->job_count = drivers_service_copy_jobs(page->service, page->jobs, DRIVER_MAX_JOBS);
     }
 
+    /* Discard streaming output bytes so the service ring buffer stays drained. */
     char chunk[4096];
     for (int iter = 0; iter < 16; ++iter) {
-        size_t got = drivers_service_drain_output(page->service, chunk, sizeof chunk);
-        if (got == 0) break;
-        if (page->term_text && page->term_lines) {
-            cui_terminal_write(&page->term, chunk, (int)got);
-            page->has_term_output = true;
-        }
+        if (drivers_service_drain_output(page->service, chunk, sizeof chunk) == 0) break;
     }
 
     driver_job ev;
@@ -301,7 +293,7 @@ static void sync_service_state(drivers_page_state *page, cui_ctx *ui, app_chrome
             app_chrome_notify(chrome, ui, msg, CUI_TONE_WARNING);
         } else if (ev.status == DRIVER_JOB_FAILED) {
             snprintf(msg, sizeof msg, "Failed: %s — %s",
-                     ev.name, ev.error[0] ? ev.error : "See output log.");
+                     ev.name, ev.error[0] ? ev.error : "Operation failed.");
             app_chrome_notify(chrome, ui, msg, CUI_TONE_DANGER);
         }
     }
@@ -316,7 +308,6 @@ void drivers_page_init(drivers_page_state *page, bool screenshot_mode) {
     memset(page, 0, sizeof *page);
     page->screenshot_mode = screenshot_mode;
     page->active_tab = DRIVERS_TAB_UPDATES;
-    page->auto_open_log = true;
     page->create_restore_point = false;
     page->installed_sort.column = 5; /* Sort by Status first so updates/issues rise to the top */
     page->installed_sort.descending = false;
@@ -325,15 +316,6 @@ void drivers_page_init(drivers_page_state *page, bool screenshot_mode) {
     driver_device_list_init(&page->devices);
     driver_update_list_init(&page->updates);
     driver_store_list_init(&page->store);
-
-    page->term_text = malloc(DRIVERS_TERM_TEXT_CAP);
-    page->term_lines = malloc(DRIVERS_TERM_LINE_CAP * sizeof *page->term_lines);
-    if (page->term_text && page->term_lines) {
-        cui_terminal_init(&page->term, page->term_text, DRIVERS_TERM_TEXT_CAP,
-                          page->term_lines, DRIVERS_TERM_LINE_CAP);
-        cui_terminal_printf(&page->term,
-                            "\x1b[2mReady. Driver update, backup, restore, and cleanup logs stream here.\x1b[0m\n");
-    }
 
     page->service = drivers_service_create();
     if (page->service) {
@@ -353,8 +335,6 @@ void drivers_page_shutdown(drivers_page_state *page) {
     free(page->updates_sel);
     free(page->view_indices);
     free(page->view_sel);
-    free(page->term_text);
-    free(page->term_lines);
     memset(page, 0, sizeof *page);
 }
 
@@ -1355,11 +1335,9 @@ static void draw_backup_tab(drivers_page_state *page, cui_ctx *ui, app_chrome *c
                                         .description = "Deletes this unused driver package from the Windows Driver Store.",
                                         .confirm_label = "Remove",
                                         .danger = true)) {
-                    if (drivers_service_enqueue_delete_store_pkg(page->service, e->published_name,
-                                                                 e->original_name, NULL) &&
-                        page->auto_open_log) {
-                        page->drawer_open = true;
-                    }
+                    clear_finished_if_idle(page);
+                    drivers_service_enqueue_delete_store_pkg(page->service, e->published_name,
+                                                             e->original_name, NULL);
                 }
                 if (cui_confirm_popover(ui, "store-elevate",
                                         .title = "Administrator privileges required",
@@ -1531,72 +1509,10 @@ static void draw_device_inspector_sheet(drivers_page_state *page, cui_ctx *ui,
     }
 }
 
-/* ---------------- Collapsible Activity Queue & Output Drawer ---------------- */
+/* ---------------- Active Task Progress Bar ---------------- */
 
-static void draw_queue_list(drivers_page_state *page, cui_ctx *ui) {
-    if (page->job_count == 0) {
-        cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 12,
-                   .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-            cui_muted(ui, "No driver tasks in queue.");
-        }
-        return;
-    }
-
-    cui_scroll(ui, .id = "drivers-queue-scroll", .width = CUI_FILL, .height = CUI_FILL,
-               .pad = 8, .gap = 6) {
-        for (size_t i = 0; i < page->job_count; ++i) {
-            const driver_job *j = &page->jobs[i];
-            cui_push_id_int(ui, (int)j->job_id);
-            cui_row(ui, .width = CUI_FILL, .gap = 8, .pad_x = 8, .pad_y = 6,
-                    .radius = 8, .bg = CUI_COLOR_SURFACE, .border = 1,
-                    .border_color = CUI_COLOR_BORDER_SUBTLE, .align = CUI_ALIGN_CENTER) {
-                if (j->status == DRIVER_JOB_RUNNING) {
-                    cui_spinner(ui, 14);
-                } else if (j->status == DRIVER_JOB_SUCCEEDED) {
-                    cui_icon(ui, CUI_ICON_CIRCLE_CHECK, 15, CUI_COLOR_SUCCESS);
-                } else if (j->status == DRIVER_JOB_FAILED) {
-                    cui_icon(ui, CUI_ICON_CIRCLE_X, 15, CUI_COLOR_DANGER);
-                } else if (j->status == DRIVER_JOB_CANCELLED) {
-                    cui_icon(ui, CUI_ICON_CIRCLE_ALERT, 15, CUI_COLOR_WARNING);
-                } else {
-                    cui_icon(ui, CUI_ICON_CLOCK, 15, CUI_COLOR_TEXT_MUTED);
-                }
-
-                cui_column(ui, .width = CUI_FILL, .gap = 1) {
-                    char line1[256];
-                    snprintf(line1, sizeof line1, "%s · %s", job_kind_verb(j->kind), j->name);
-                    cui_text(ui, line1, .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
-                    if (j->error[0]) {
-                        cui_text(ui, j->error, .size = 11,
-                                 .color = j->status == DRIVER_JOB_FAILED
-                                     ? CUI_COLOR_DANGER : CUI_COLOR_TEXT_MUTED,
-                                 .nowrap = true);
-                    } else if (j->target_id[0]) {
-                        cui_text(ui, j->target_id, .font = CUI_FONT_MONO, .size = 11,
-                                 .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
-                    }
-                }
-
-                if (j->status == DRIVER_JOB_QUEUED) {
-                    if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM,
-                                        .tooltip = "Remove from queue")) {
-                        drivers_service_remove_job(page->service, j->job_id);
-                    }
-                } else if (j->status == DRIVER_JOB_FAILED || j->status == DRIVER_JOB_CANCELLED) {
-                    if (cui_icon_button(ui, CUI_ICON_ROTATE_CCW, .size = CUI_SIZE_SM,
-                                        .tooltip = "Retry task")) {
-                        drivers_service_retry_job(page->service, j->job_id);
-                    }
-                }
-            }
-            cui_pop_id(ui);
-        }
-    }
-}
-
-static void draw_output_drawer(drivers_page_state *page, cui_ctx *ui) {
-    bool show_bar = page->drawer_open || page->job_count > 0 || page->status.queue_running;
-    if (!show_bar) return;
+static void draw_activity_bar(drivers_page_state *page, cui_ctx *ui, float pad_x) {
+    if (!is_queue_busy(page)) return;
 
     const driver_job *running = find_running_job(page);
     size_t finished_count = 0;
@@ -1608,119 +1524,57 @@ static void draw_output_drawer(drivers_page_state *page, cui_ctx *ui) {
     }
 
     cui_vec2 vp = cui_viewport_size(ui);
-    bool split_drawer = vp.x >= 880.0f;
 
     cui_separator(ui);
-    cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED) {
-        cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 6,
-                .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
-            if (cui_icon_button(ui, page->drawer_open ? CUI_ICON_CHEVRON_DOWN : CUI_ICON_CHEVRON_UP,
-                                .size = CUI_SIZE_SM,
-                                .tooltip = page->drawer_open ? "Collapse output log" : "Expand output log")) {
-                page->drawer_open = !page->drawer_open;
-            }
+    cui_row(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
+            .pad_x = pad_x, .pad_y = 7, .gap = 10,
+            .align = CUI_ALIGN_CENTER, .wrap = true) {
+        cui_spinner(ui, 14);
 
-            if (running) {
-                cui_spinner(ui, 14);
-                char summary[256];
+        char summary[256];
+        if (running) {
+            const char *prefix = (running->kind == DRIVER_JOB_INSTALL_UPDATE) ? "Updating " : "";
+            if (page->job_count > 1) {
                 size_t done_now = finished_count + 1;
-                if (page->job_count > 1) {
-                    snprintf(summary, sizeof summary, "%s (%zu of %zu)…",
-                             running->name, done_now, page->job_count);
-                } else {
-                    snprintf(summary, sizeof summary, "%s…", running->name);
-                }
-                cui_text(ui, summary, .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
-                if (vp.x >= 600.0f) {
-                    if (page->job_count > 1) {
-                        float frac = (float)finished_count / (float)page->job_count;
-                        cui_progress(ui, frac, .width = CUI_PX(96), .height = 5);
-                    } else {
-                        cui_progress(ui, 0.0f, .indeterminate = true, .width = CUI_PX(84), .height = 5);
-                    }
-                }
+                if (done_now > page->job_count) done_now = page->job_count;
+                snprintf(summary, sizeof summary, "%s%s (%zu of %zu)…",
+                         prefix, running->name, done_now, page->job_count);
             } else {
-                cui_icon(ui, CUI_ICON_TERMINAL, 14, CUI_COLOR_TEXT_SECONDARY);
-                char summary[128];
-                if (page->job_count == 0) {
-                    snprintf(summary, sizeof summary, "Driver output log");
-                } else if (page->status.failed_count > 0) {
-                    snprintf(summary, sizeof summary, "Queue idle · %zu done, %zu failed",
-                             page->status.succeeded_count, page->status.failed_count);
-                } else {
-                    snprintf(summary, sizeof summary, "Queue idle · %zu completed",
-                             page->status.succeeded_count);
-                }
-                cui_text(ui, summary, .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
+                snprintf(summary, sizeof summary, "%s%s…", prefix, running->name);
             }
+        } else if (page->status.queued_count == 1) {
+            snprintf(summary, sizeof summary, "Starting queued driver task…");
+        } else if (page->status.queued_count > 1) {
+            snprintf(summary, sizeof summary, "Starting %zu queued driver tasks…",
+                     page->status.queued_count);
+        } else {
+            snprintf(summary, sizeof summary, "Finishing driver task…");
+        }
+        cui_text(ui, summary, .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true);
 
-            cui_spacer(ui);
-
-            if (page->drawer_open && !split_drawer) {
-                char q_label[32];
-                snprintf(q_label, sizeof q_label, "Queue (%zu)", page->job_count);
-                const char *panes[2] = { "Output", q_label };
-                cui_segmented(ui, "drivers-drawer-pane", panes, 2, &page->drawer_narrow_tab,
-                              .size = CUI_SIZE_SM);
-            }
-
-            if (running) {
-                if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM,
-                               .icon = CUI_ICON_X)) {
-                    drivers_service_cancel_current(page->service);
-                }
-                if (page->status.queued_count > 0) {
-                    if (cui_button(ui, "Cancel All", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
-                        drivers_service_cancel_all(page->service);
-                    }
-                }
-            } else if (finished_count > 0) {
-                if (cui_button(ui, "Clear Done", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
-                    drivers_service_clear_finished(page->service);
-                }
-            }
-
-            if (page->drawer_open && page->has_term_output) {
-                if (cui_button(ui, "Clear Log", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
-                               .icon = CUI_ICON_TRASH_2)) {
-                    cui_terminal_clear(&page->term);
-                    page->has_term_output = false;
-                }
+        if (vp.x >= 600.0f) {
+            if (page->job_count > 1) {
+                float frac = (float)finished_count / (float)page->job_count;
+                cui_progress(ui, frac, .width = CUI_PX(96), .height = 5);
+            } else {
+                cui_progress(ui, 0.0f, .indeterminate = true, .width = CUI_PX(84), .height = 5);
             }
         }
 
-        if (page->drawer_open) {
-            cui_separator(ui);
-            float body_h = fmaxf(150.0f, fminf(vp.y * 0.30f, 250.0f));
-            if (split_drawer) {
-                cui_row(ui, .width = CUI_FILL, .height = CUI_PX(body_h),
-                        .align = CUI_ALIGN_STRETCH) {
-                    cui_box(ui, .width = CUI_PX(270), .height = CUI_FILL) {
-                        draw_queue_list(page, ui);
-                    }
-                    cui_separator(ui);
-                    cui_box(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 6) {
-                        if (page->term_text && page->term_lines) {
-                            cui_terminal_result tr = cui_terminal(ui, "drivers-terminal",
-                                                                  &page->term, .height = -1,
-                                                                  .size = 12, .no_input = true);
-                            if (tr.link) cui_app_open_url(tr.link);
-                        }
-                    }
-                }
-            } else {
-                cui_box(ui, .width = CUI_FILL, .height = CUI_PX(body_h)) {
-                    if (page->drawer_narrow_tab == 1) {
-                        draw_queue_list(page, ui);
-                    } else if (page->term_text && page->term_lines) {
-                        cui_box(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 6) {
-                            cui_terminal_result tr = cui_terminal(ui, "drivers-terminal",
-                                                                  &page->term, .height = -1,
-                                                                  .size = 12, .no_input = true);
-                            if (tr.link) cui_app_open_url(tr.link);
-                        }
-                    }
-                }
+        cui_spacer(ui);
+
+        if (running) {
+            if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM,
+                           .icon = CUI_ICON_X)) {
+                drivers_service_cancel_current(page->service);
+            }
+        }
+        if (page->status.queued_count > 0) {
+            if (cui_button(ui, running ? "Cancel All" : "Cancel",
+                           .variant = running ? CUI_BUTTON_GHOST : CUI_BUTTON_DANGER,
+                           .size = CUI_SIZE_SM,
+                           .icon = running ? NULL : CUI_ICON_X)) {
+                drivers_service_cancel_all(page->service);
             }
         }
     }
@@ -1735,7 +1589,7 @@ void drivers_page_draw(drivers_page_state *page, cui_ctx *ui, app_chrome *chrome
     float pad_x = narrow ? 14.0f : 22.0f;
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL) {
-        /* Top tab bar + Scan + Options + Log controls */
+        /* Top tab bar + Scan + Options */
         cui_row(ui, .width = CUI_FILL, .pad_x = pad_x, .pad_y = 8,
                 .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
             char upd_tab[32];
@@ -1786,38 +1640,14 @@ void drivers_page_draw(drivers_page_state *page, cui_ctx *ui, app_chrome *chrome
                 }
 
                 if (cui_icon_button(ui, CUI_ICON_SLIDERS_HORIZONTAL, .size = CUI_SIZE_SM,
-                                    .tooltip = "Driver options and permissions")) {
+                                    .tooltip = "Driver options")) {
                     cui_popover_toggle(ui, "drivers-options-popover");
                 }
                 cui_popover(ui, "drivers-options-popover", .placement = CUI_PLACE_BOTTOM_END,
                             .width = 300, .pad = 14, .gap = 10) {
                     cui_label(ui, "Driver options");
-                    cui_switch(ui, "Auto-open output log", &page->auto_open_log,
-                               .description = "Show the live drawer when driver tasks start");
                     cui_switch(ui, "Create Restore Point first", &page->create_restore_point,
                                .description = "Create a Windows System Restore Point before installing updates");
-                }
-
-                char log_btn_label[32];
-                if (page->status.queue_running) {
-                    snprintf(log_btn_label, sizeof log_btn_label, "Log (%zu)###drv-log-btn",
-                             page->job_count);
-                } else {
-                    snprintf(log_btn_label, sizeof log_btn_label, "Log###drv-log-btn");
-                }
-                if (narrow) {
-                    if (cui_icon_button(ui, CUI_ICON_TERMINAL, .size = CUI_SIZE_SM,
-                                        .selected = page->drawer_open,
-                                        .tooltip = "Toggle driver output log")) {
-                        page->drawer_open = !page->drawer_open;
-                    }
-                } else {
-                    if (cui_button(ui, log_btn_label, .icon = CUI_ICON_TERMINAL,
-                                   .variant = page->drawer_open ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST,
-                                   .size = CUI_SIZE_SM, .selected = page->drawer_open,
-                                   .tooltip = "Toggle task queue and live output log")) {
-                        page->drawer_open = !page->drawer_open;
-                    }
                 }
             }
         }
@@ -1857,7 +1687,8 @@ void drivers_page_draw(drivers_page_state *page, cui_ctx *ui, app_chrome *chrome
             }
         }
 
-        draw_output_drawer(page, ui);
+        /* Compact progress/cancel bar while driver tasks are active */
+        draw_activity_bar(page, ui, pad_x);
     }
 
     draw_device_inspector_sheet(page, ui, chrome, narrow);
@@ -1881,12 +1712,6 @@ static void cmd_backup_drivers(cui_ctx *ui, void *user) {
     }
 }
 
-static void cmd_toggle_driver_log(cui_ctx *ui, void *user) {
-    (void)ui;
-    drivers_page_state *page = user;
-    if (page) page->drawer_open = !page->drawer_open;
-}
-
 void drivers_page_provide_palette_commands(drivers_page_state *page, app_palette_builder *builder) {
     if (!page || !builder) return;
     app_palette_add(builder, &(app_palette_command){
@@ -1901,13 +1726,6 @@ void drivers_page_provide_palette_commands(drivers_page_state *page, app_palette
         .icon = CUI_ICON_ARCHIVE,
         .group = "Drivers",
         .on_trigger = cmd_backup_drivers,
-        .user = page,
-    });
-    app_palette_add(builder, &(app_palette_command){
-        .title = "Drivers: Toggle Output Log",
-        .icon = CUI_ICON_TERMINAL,
-        .group = "Drivers",
-        .on_trigger = cmd_toggle_driver_log,
         .user = page,
     });
 }

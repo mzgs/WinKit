@@ -1198,7 +1198,7 @@ static bool run_pnputil_job(drivers_service *s, const char *cmdline_utf8,
                       r.exit_code == ERROR_SUCCESS_REBOOT_REQUIRED ? " (reboot required)" : "");
         return true;
     }
-    snprintf(err_out, err_cap, "Command exited with code %lu. See output log for details.",
+    snprintf(err_out, err_cap, "Command exited with code %lu.",
              (unsigned long)r.exit_code);
     output_printf(s, "\x1b[31mFailed with exit code %lu.\x1b[0m\n\n", (unsigned long)r.exit_code);
     return false;

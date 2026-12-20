@@ -43,7 +43,7 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
 
     if (cui_switch(ui, "Create Restore Point before changes",
                    &chrome->settings.general.create_restore_point,
-                   .description = "Automatically create a Windows System Restore Point before driver installs, bloat removal, or system tweaks")) {
+                   .description = "Automatically create a Windows System Restore Point before Fresh Install, bloat removal, or system tweaks")) {
         changed = true;
     }
 

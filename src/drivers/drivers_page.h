@@ -39,7 +39,6 @@ typedef struct {
     bool focus_search_pending;
 
     /* Options */
-    bool auto_open_log;
     bool create_restore_point;
     bool restore_point_created_session;
     bool reboot_banner_dismissed;
@@ -47,10 +46,6 @@ typedef struct {
     /* Device inspector sheet */
     bool inspector_open;
     char inspector_instance_id[DRIVER_ID_MAX];
-
-    /* Collapsible output / queue drawer */
-    bool drawer_open;
-    int drawer_narrow_tab; /* 0 = Output, 1 = Queue */
 
     /* Cached UI snapshots from drivers_service */
     drivers_service_status status;
@@ -73,12 +68,6 @@ typedef struct {
     int *view_indices;
     bool *view_sel;
     size_t view_cap;
-
-    /* Live terminal output buffer */
-    char *term_text;
-    cui_terminal_line *term_lines;
-    cui_terminal_buffer term;
-    bool has_term_output;
 
     /* Sidebar badge text cache */
     char badge_buf[16];

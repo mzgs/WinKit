@@ -409,7 +409,6 @@ static void sync_general_settings(app_state *app, bool force_all) {
     if (bulk || st->general.auto_open_log != app->synced_auto_open_log) {
         app->fresh.auto_open_log = st->general.auto_open_log;
         app->cleaner.auto_open_log = st->general.auto_open_log;
-        app->drivers.auto_open_log = st->general.auto_open_log;
         app->repair.auto_open_log = st->general.auto_open_log;
         app->synced_auto_open_log = st->general.auto_open_log;
     }
@@ -417,7 +416,6 @@ static void sync_general_settings(app_state *app, bool force_all) {
         app->fresh.plan.create_restore_point = st->general.create_restore_point;
         app->fresh.plan.profile = fresh_plan_detect_profile(&app->fresh.plan);
         app->tweak.create_restore_point = st->general.create_restore_point;
-        app->drivers.create_restore_point = st->general.create_restore_point;
         app->synced_create_restore_point = st->general.create_restore_point;
     }
     app->synced_bulk_revision = app->chrome.settings_bulk_revision;
