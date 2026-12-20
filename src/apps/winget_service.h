@@ -50,6 +50,8 @@ typedef struct {
 
     bool inventory_busy;
     bool inventory_loaded;
+    bool inventory_from_cache;
+    bool inventory_preliminary;
     char inventory_error[160];
     uint64_t inventory_generation;
     size_t installed_count;
@@ -73,9 +75,17 @@ typedef struct {
 } winget_service_status;
 
 typedef struct winget_service winget_service;
+typedef void (*winget_wakeup_fn)(void *user);
 
 winget_service *winget_service_create(void);
 void winget_service_destroy(winget_service *svc);
+
+/* Optional thread-safe UI wakeup callback invoked when worker state changes. */
+void winget_service_set_wakeup(winget_service *svc, winget_wakeup_fn fn, void *user);
+
+/* Optional persistent JSON cache path for instant repeat-launch inventory loading. */
+void winget_service_set_cache_path(winget_service *svc, const char *path_utf8);
+bool winget_service_load_cache(winget_service *svc);
 
 /* Trigger asynchronous operations. */
 void winget_service_request_refresh(winget_service *svc);

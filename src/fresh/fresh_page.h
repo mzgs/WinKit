@@ -67,6 +67,7 @@ typedef struct {
 void fresh_page_init(fresh_page_state *page, bool screenshot_mode, const char *backup_dir);
 void fresh_page_set_navigator(fresh_page_state *page, fresh_navigate_fn fn, void *user);
 void fresh_page_set_icon_cache(fresh_page_state *page, app_icon_cache *icons);
+void fresh_page_set_winget_service(fresh_page_state *page, winget_service *shared_winget);
 void fresh_page_shutdown(fresh_page_state *page);
 
 void fresh_page_draw(fresh_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow);

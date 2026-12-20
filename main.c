@@ -647,7 +647,9 @@ int main(int argc, char **argv) {
     fresh_page_init(&app.fresh, app.chrome.env_screenshot_mode, settings_dir);
     fresh_page_set_navigator(&app.fresh, on_fresh_navigate, &app);
     apps_page_init(&app.apps, app.chrome.env_screenshot_mode);
+    apps_page_configure_cache(&app.apps, settings_dir);
     fresh_page_set_icon_cache(&app.fresh, app.apps.icons);
+    fresh_page_set_winget_service(&app.fresh, app.apps.service);
     tweak_page_init(&app.tweak, app.chrome.env_screenshot_mode, settings_dir);
     cleaner_page_init(&app.cleaner, app.chrome.env_screenshot_mode);
     drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);

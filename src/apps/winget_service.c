@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
 #undef _WIN32_WINNT
@@ -15,6 +16,7 @@ enum {
     OUTPUT_RING_CAP = 128 * 1024,
     JOB_EVENT_CAP = 64,
     CAPTURE_MAX_BYTES = 4 * 1024 * 1024,
+    CACHE_FILE_MAX_BYTES = 4 * 1024 * 1024,
 };
 
 struct winget_service {
@@ -28,8 +30,15 @@ struct winget_service {
     HANDLE th_search;
     HANDLE th_queue;
 
+    winget_wakeup_fn wakeup_fn;
+    void *wakeup_user;
+    ULONGLONG last_stream_wake_ms;
+
     wchar_t winget_exe[MAX_PATH];
     bool has_winget_exe;
+
+    wchar_t cache_path[MAX_PATH];
+    bool has_cache_path;
 
     /* Availability & inventory */
     winget_availability availability;
@@ -37,6 +46,8 @@ struct winget_service {
     bool inventory_requested;
     bool inventory_busy;
     bool inventory_loaded;
+    bool inventory_from_cache;
+    bool inventory_preliminary;
     char inventory_error[160];
     uint64_t inventory_generation;
     winget_package_list installed;
@@ -79,6 +90,19 @@ struct winget_service {
 static void lock_svc(winget_service *s) { EnterCriticalSection(&s->mu); }
 static void unlock_svc(winget_service *s) { LeaveCriticalSection(&s->mu); }
 
+static void notify_wakeup(winget_service *s) {
+    if (!s) return;
+    winget_wakeup_fn fn = NULL;
+    void *user = NULL;
+    lock_svc(s);
+    if (!s->shutdown) {
+        fn = s->wakeup_fn;
+        user = s->wakeup_user;
+    }
+    unlock_svc(s);
+    if (fn) fn(user);
+}
+
 static void output_push_locked(winget_service *s, const char *data, size_t len) {
     if (!data || len == 0) return;
     if (len >= OUTPUT_RING_CAP) {
@@ -103,9 +127,16 @@ static void output_push_locked(winget_service *s, const char *data, size_t len) 
 }
 
 static void output_push(winget_service *s, const char *data, size_t len) {
+    bool wake = false;
+    ULONGLONG now = GetTickCount64();
     lock_svc(s);
     output_push_locked(s, data, len);
+    if (!s->shutdown && s->wakeup_fn && (now - s->last_stream_wake_ms >= 20)) {
+        s->last_stream_wake_ms = now;
+        wake = true;
+    }
     unlock_svc(s);
+    if (wake) notify_wakeup(s);
 }
 
 static void output_printf(winget_service *s, const char *fmt, ...) {
@@ -267,7 +298,7 @@ static proc_run_result run_winget_process(winget_service *s, const char *cmdline
             res.cancelled = true;
             break;
         }
-        DWORD wait = WaitForSingleObject(pi.hProcess, 40);
+        DWORD wait = WaitForSingleObject(pi.hProcess, 8);
         if (wait == WAIT_OBJECT_0) {
             if (PeekNamedPipe(read_pipe, NULL, 0, NULL, &avail, NULL) && avail > 0) {
                 continue;
@@ -376,6 +407,282 @@ static void merge_upgrades_into_installed(winget_package_list *installed,
     }
 }
 
+static bool wide_to_utf8_buf(const wchar_t *w, char *out, size_t cap) {
+    if (!w || !out || cap == 0) return false;
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+    if (n <= 0) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static bool utf8_to_wide_buf(const char *s, wchar_t *out, size_t cap) {
+    if (!s || !out || cap == 0) return false;
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, out, (int)cap);
+    if (n <= 0) {
+        out[0] = L'\0';
+        return false;
+    }
+    return true;
+}
+
+static void format_winget_version(const char *raw, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!raw || !raw[0]) return;
+
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, "%s", raw);
+    /* Trim trailing ".0" on 4-part AppX versions (e.g. "1.30.320.0" -> "1.30.320"). */
+    int dots = 0;
+    for (const char *p = tmp; *p; ++p) {
+        if (*p == '.') ++dots;
+    }
+    size_t len = strlen(tmp);
+    if (dots == 3 && len > 2 && tmp[len - 2] == '.' && tmp[len - 1] == '0') {
+        tmp[len - 2] = '\0';
+    }
+    if (tmp[0] == 'v' || tmp[0] == 'V') {
+        snprintf(out, cap, "%s", tmp);
+    } else {
+        snprintf(out, cap, "v%s", tmp);
+    }
+}
+
+/* Detect winget version in <1 ms from the AppInstaller MSIX registry key without spawning winget.exe. */
+static bool detect_winget_version_from_registry(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+
+    HKEY hroot = NULL;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages",
+            0, KEY_READ, &hroot) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    static const wchar_t k_prefix[] = L"Microsoft.DesktopAppInstaller_";
+    const size_t prefix_len = (sizeof k_prefix / sizeof k_prefix[0]) - 1;
+    wchar_t subname[256];
+    bool found = false;
+
+    for (DWORD i = 0; ; ++i) {
+        DWORD sublen = (DWORD)(sizeof subname / sizeof subname[0]);
+        if (RegEnumKeyExW(hroot, i, subname, &sublen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+            break;
+        }
+        if (sublen > prefix_len && _wcsnicmp(subname, k_prefix, prefix_len) == 0) {
+            const wchar_t *vstart = subname + prefix_len;
+            const wchar_t *vend = wcschr(vstart, L'_');
+            if (vend && vend > vstart && (size_t)(vend - vstart) < 48) {
+                wchar_t vw[48];
+                size_t vlen = (size_t)(vend - vstart);
+                memcpy(vw, vstart, vlen * sizeof(wchar_t));
+                vw[vlen] = L'\0';
+                char vutf8[48];
+                if (wide_to_utf8_buf(vw, vutf8, sizeof vutf8)) {
+                    format_winget_version(vutf8, out, cap);
+                    found = out[0] != '\0';
+                    break;
+                }
+            }
+        }
+    }
+    RegCloseKey(hroot);
+    return found;
+}
+
+static bool extract_version_from_installed(const winget_package_list *list, char *out, size_t cap) {
+    if (!list || !out || cap == 0) return false;
+    for (size_t i = 0; i < list->count; ++i) {
+        if (winget_str_eq_ci(list->items[i].id, "Microsoft.AppInstaller") &&
+            list->items[i].version[0]) {
+            format_winget_version(list->items[i].version, out, cap);
+            return out[0] != '\0';
+        }
+    }
+    return false;
+}
+
+static bool reg_read_wstr_val(HKEY key, const wchar_t *name, wchar_t *out, size_t cap) {
+    DWORD type = 0;
+    DWORD bytes = (DWORD)(cap * sizeof(wchar_t));
+    if (RegQueryValueExW(key, name, NULL, &type, (LPBYTE)out, &bytes) != ERROR_SUCCESS) {
+        return false;
+    }
+    if (type != REG_SZ && type != REG_EXPAND_SZ) return false;
+    out[cap - 1] = L'\0';
+    return out[0] != L'\0';
+}
+
+static bool reg_read_dword_val(HKEY key, const wchar_t *name, DWORD *out) {
+    DWORD type = 0;
+    DWORD val = 0;
+    DWORD bytes = sizeof val;
+    if (RegQueryValueExW(key, name, NULL, &type, (LPBYTE)&val, &bytes) != ERROR_SUCCESS) {
+        return false;
+    }
+    if (type != REG_DWORD) return false;
+    *out = val;
+    return true;
+}
+
+static void scan_arp_hive_preliminary(HKEY root, const wchar_t *subpath,
+                                      const char *arp_prefix, winget_package_list *out) {
+    HKEY hroot = NULL;
+    if (RegOpenKeyExW(root, subpath, 0, KEY_READ, &hroot) != ERROR_SUCCESS) return;
+
+    wchar_t subname[256];
+    for (DWORD i = 0; ; ++i) {
+        DWORD sublen = (DWORD)(sizeof subname / sizeof subname[0]);
+        if (RegEnumKeyExW(hroot, i, subname, &sublen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+            break;
+        }
+        HKEY hsub = NULL;
+        if (RegOpenKeyExW(hroot, subname, 0, KEY_READ, &hsub) != ERROR_SUCCESS) continue;
+
+        DWORD sys_comp = 0;
+        wchar_t parent_key[64] = { 0 };
+        wchar_t rel_type[64] = { 0 };
+        wchar_t disp_w[256] = { 0 };
+        wchar_t uninst_w[32] = { 0 };
+
+        bool skip = false;
+        if (reg_read_dword_val(hsub, L"SystemComponent", &sys_comp) && sys_comp == 1) skip = true;
+        if (!skip && reg_read_wstr_val(hsub, L"ParentKeyName", parent_key, 64)) skip = true;
+        if (!skip && reg_read_wstr_val(hsub, L"ReleaseType", rel_type, 64)) {
+            if (_wcsicmp(rel_type, L"Update") == 0 ||
+                _wcsicmp(rel_type, L"Hotfix") == 0 ||
+                _wcsicmp(rel_type, L"Security Update") == 0 ||
+                _wcsicmp(rel_type, L"Service Pack") == 0) {
+                skip = true;
+            }
+        }
+        if (!skip && !reg_read_wstr_val(hsub, L"DisplayName", disp_w, 256)) skip = true;
+        if (!skip &&
+            !reg_read_wstr_val(hsub, L"UninstallString", uninst_w, 32) &&
+            !reg_read_wstr_val(hsub, L"QuietUninstallString", uninst_w, 32)) {
+            skip = true;
+        }
+
+        if (!skip) {
+            wchar_t ver_w[64] = { 0 };
+            reg_read_wstr_val(hsub, L"DisplayVersion", ver_w, 64);
+
+            char name_utf8[WINGET_NAME_MAX] = "";
+            char sub_utf8[WINGET_ID_MAX] = "";
+            char ver_utf8[WINGET_VERSION_MAX] = "";
+            if (wide_to_utf8_buf(disp_w, name_utf8, sizeof name_utf8) &&
+                wide_to_utf8_buf(subname, sub_utf8, sizeof sub_utf8)) {
+                if (!ver_w[0] || !wide_to_utf8_buf(ver_w, ver_utf8, sizeof ver_utf8)) {
+                    snprintf(ver_utf8, sizeof ver_utf8, "Unknown");
+                }
+                winget_package pkg;
+                memset(&pkg, 0, sizeof pkg);
+                snprintf(pkg.name, sizeof pkg.name, "%s", name_utf8);
+                snprintf(pkg.id, sizeof pkg.id, "%s%s", arp_prefix, sub_utf8);
+                snprintf(pkg.version, sizeof pkg.version, "%s", ver_utf8);
+
+                bool dup = false;
+                for (size_t k = 0; k < out->count; ++k) {
+                    if (winget_str_eq_ci(out->items[k].id, pkg.id) ||
+                        (winget_str_eq_ci(out->items[k].name, pkg.name) &&
+                         winget_str_eq_ci(out->items[k].version, pkg.version))) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    winget_package_list_push(out, &pkg);
+                }
+            }
+        }
+        RegCloseKey(hsub);
+    }
+    RegCloseKey(hroot);
+}
+
+/* Fast (~15 ms) native ARP registry scan used on cold start when no disk cache exists yet. */
+static bool seed_local_arp_inventory(winget_package_list *out) {
+    if (!out) return false;
+    winget_package_list_clear(out);
+    scan_arp_hive_preliminary(HKEY_LOCAL_MACHINE,
+                              L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+                              "ARP\\Machine\\X64\\", out);
+    scan_arp_hive_preliminary(HKEY_LOCAL_MACHINE,
+                              L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+                              "ARP\\Machine\\X86\\", out);
+    scan_arp_hive_preliminary(HKEY_CURRENT_USER,
+                              L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+                              "ARP\\User\\X64\\", out);
+    return out->count > 0;
+}
+
+static void save_cache_file_atomic(const wchar_t *path, const char *json, size_t len) {
+    if (!path || !path[0] || !json || len == 0) return;
+    wchar_t tmp[MAX_PATH];
+    int n = _snwprintf(tmp, MAX_PATH, L"%ls.%lu.tmp", path, (unsigned long)GetCurrentThreadId());
+    if (n <= 0 || n >= MAX_PATH) return;
+
+    FILE *f = _wfopen(tmp, L"wb");
+    if (!f) return;
+    size_t wrote = fwrite(json, 1, len, f);
+    fclose(f);
+    if (wrote == len) {
+        if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(tmp);
+        }
+    } else {
+        DeleteFileW(tmp);
+    }
+}
+
+static void save_cache_snapshot(winget_service *s) {
+    wchar_t path[MAX_PATH] = { 0 };
+    char ver[64] = "";
+    winget_package_list inst, upd;
+    winget_package_list_init(&inst);
+    winget_package_list_init(&upd);
+
+    bool ok = false;
+    lock_svc(s);
+    if (s->has_cache_path && !s->shutdown && s->inventory_loaded && !s->inventory_preliminary) {
+        wcsncpy(path, s->cache_path, MAX_PATH - 1);
+        snprintf(ver, sizeof ver, "%s", s->winget_version);
+        ok = copy_package_list(&s->installed, &inst) && copy_package_list(&s->updates, &upd);
+    }
+    unlock_svc(s);
+
+    if (ok && path[0]) {
+        uint64_t now_epoch = (uint64_t)time(NULL);
+        char *json = winget_inventory_cache_to_json(&inst, &upd, ver, now_epoch);
+        if (json) {
+            save_cache_file_atomic(path, json, strlen(json));
+            free(json);
+        }
+    }
+    winget_package_list_free(&inst);
+    winget_package_list_free(&upd);
+}
+
+static bool list_contains_id(const winget_package_list *list, const char *id) {
+    if (!list || !id || !id[0]) return false;
+    for (size_t i = 0; i < list->count; ++i) {
+        if (winget_str_eq_ci(list->items[i].id, id)) return true;
+    }
+    return false;
+}
+
+static bool list_contains_name(const winget_package_list *list, const char *name) {
+    if (!list || !name || !name[0]) return false;
+    for (size_t i = 0; i < list->count; ++i) {
+        if (winget_str_eq_ci(list->items[i].name, name)) return true;
+    }
+    return false;
+}
+
 static void run_inventory_refresh(winget_service *s) {
     lock_svc(s);
     if (s->availability == WINGET_AVAIL_UNKNOWN || s->availability == WINGET_AVAIL_UNAVAILABLE) {
@@ -383,44 +690,73 @@ static void run_inventory_refresh(winget_service *s) {
     }
     s->inventory_busy = true;
     s->inventory_error[0] = '\0';
+    bool have_exe = s->has_winget_exe;
     bool need_version = !s->winget_version[0];
+    bool already_loaded = s->inventory_loaded;
     unlock_svc(s);
 
-    if (need_version) {
-        capture_buf vbuf = { 0 };
-        proc_run_result vres = run_winget_process(
-            s, "winget.exe --version", &s->active_inv_proc,
-            inv_should_cancel, capture_chunk, &vbuf);
-        if (vres.cancelled) {
-            free(vbuf.data);
-            return;
-        }
-        char ver[64] = "";
-        bool ok = vres.started && vres.exit_code == 0 &&
-                  winget_parse_version_output(vbuf.data ? vbuf.data : "", ver, sizeof ver);
-        free(vbuf.data);
-
-        if (!ok) {
+    /* Fast path: check winget.exe presence & AppInstaller version via Win32 APIs (<1 ms)
+     * instead of spawning a blocking `winget.exe --version` subprocess (~150-300 ms). */
+    if (!have_exe) {
+        wchar_t exe_path[MAX_PATH] = { 0 };
+        if (resolve_winget_exe(exe_path, MAX_PATH)) {
             lock_svc(s);
-            s->availability = WINGET_AVAIL_UNAVAILABLE;
-            s->inventory_busy = false;
-            snprintf(s->inventory_error, sizeof s->inventory_error,
-                     "Windows Package Manager (winget) was not found.");
-            s->inventory_generation++;
+            wcsncpy(s->winget_exe, exe_path, MAX_PATH - 1);
+            s->has_winget_exe = true;
             unlock_svc(s);
-            app_log_warn("winget not available (started=%d, err=%lu)",
-                         vres.started ? 1 : 0, (unsigned long)vres.win32_err);
-            return;
+            have_exe = true;
         }
-
-        lock_svc(s);
-        s->availability = WINGET_AVAIL_READY;
-        snprintf(s->winget_version, sizeof s->winget_version, "%s", ver);
-        unlock_svc(s);
-        app_log_info("Detected winget %s", ver);
     }
 
-    /* Step 1: winget list */
+    if (!have_exe) {
+        lock_svc(s);
+        s->availability = WINGET_AVAIL_UNAVAILABLE;
+        s->inventory_busy = false;
+        snprintf(s->inventory_error, sizeof s->inventory_error,
+                 "Windows Package Manager (winget) was not found.");
+        s->inventory_generation++;
+        unlock_svc(s);
+        app_log_warn("winget.exe not found on PATH or WindowsApps");
+        notify_wakeup(s);
+        return;
+    }
+
+    if (need_version) {
+        char reg_ver[64] = "";
+        if (detect_winget_version_from_registry(reg_ver, sizeof reg_ver)) {
+            lock_svc(s);
+            snprintf(s->winget_version, sizeof s->winget_version, "%s", reg_ver);
+            if (s->availability == WINGET_AVAIL_CHECKING) {
+                s->availability = WINGET_AVAIL_READY;
+            }
+            unlock_svc(s);
+            app_log_info("Detected winget %s (registry)", reg_ver);
+        }
+    }
+
+    /* Cold-start fast path: when no cached snapshot is loaded yet, seed the UI immediately
+     * from Windows Uninstall registry keys (~15 ms) while `winget list` runs. */
+    if (!already_loaded) {
+        winget_package_list prelim;
+        winget_package_list_init(&prelim);
+        if (seed_local_arp_inventory(&prelim)) {
+            lock_svc(s);
+            if (!s->shutdown && !s->inventory_loaded) {
+                winget_package_list_free(&s->installed);
+                s->installed = prelim;
+                memset(&prelim, 0, sizeof prelim);
+                s->inventory_loaded = true;
+                s->inventory_from_cache = true;
+                s->inventory_preliminary = true;
+                s->inventory_generation++;
+            }
+            unlock_svc(s);
+            notify_wakeup(s);
+        }
+        winget_package_list_free(&prelim);
+    }
+
+    /* Step 1: winget list (returns installed apps + Available column for both winget & msstore). */
     char list_cmd[256];
     winget_build_list_cmdline(list_cmd, sizeof list_cmd);
     capture_buf lbuf = { 0 };
@@ -436,12 +772,27 @@ static void run_inventory_refresh(winget_service *s) {
     winget_package_list_init(&installed);
     winget_package_list preliminary_updates;
     winget_package_list_init(&preliminary_updates);
+    winget_package_list msstore_updates;
+    winget_package_list_init(&msstore_updates);
+
+    bool has_winget_upd = false;
+    bool has_other_src_upd = false;
 
     if (lres.started) {
         winget_parse_table_output(lbuf.data ? lbuf.data : "", WINGET_PARSE_LIST, &installed);
         for (size_t i = 0; i < installed.count; ++i) {
-            if (installed.items[i].available[0]) {
-                winget_package_list_push(&preliminary_updates, &installed.items[i]);
+            const winget_package *p = &installed.items[i];
+            if (p->available[0]) {
+                winget_package_list_push(&preliminary_updates, p);
+                if (winget_str_eq_ci(p->source, "winget")) {
+                    has_winget_upd = true;
+                } else if (winget_str_eq_ci(p->source, "msstore")) {
+                    winget_package_list_push(&msstore_updates, p);
+                } else if (p->source[0]) {
+                    has_other_src_upd = true;
+                } else {
+                    has_winget_upd = true;
+                }
             }
         }
     }
@@ -450,39 +801,79 @@ static void run_inventory_refresh(winget_service *s) {
     if (!lres.started) {
         winget_package_list_free(&installed);
         winget_package_list_free(&preliminary_updates);
+        winget_package_list_free(&msstore_updates);
         lock_svc(s);
         s->availability = WINGET_AVAIL_UNAVAILABLE;
         s->inventory_busy = false;
         snprintf(s->inventory_error, sizeof s->inventory_error, "Could not launch winget.");
         s->inventory_generation++;
         unlock_svc(s);
+        notify_wakeup(s);
         return;
     }
 
-    /* Publish installed apps immediately so the UI feels snappy while upgrade check runs. */
+    char fallback_ver[64] = "";
+    extract_version_from_installed(&installed, fallback_ver, sizeof fallback_ver);
+
+    size_t inst_count = installed.count;
+    size_t prelim_upd_count = preliminary_updates.count;
+
+    /* Preserve explicit_target hints from previous updates snapshot to avoid badge flicker. */
     lock_svc(s);
+    for (size_t i = 0; i < preliminary_updates.count; ++i) {
+        for (size_t j = 0; j < s->updates.count; ++j) {
+            if (s->updates.items[j].explicit_target &&
+                winget_str_eq_ci(preliminary_updates.items[i].id, s->updates.items[j].id)) {
+                preliminary_updates.items[i].explicit_target = true;
+                break;
+            }
+        }
+    }
     s->availability = WINGET_AVAIL_READY;
+    if (!s->winget_version[0] && fallback_ver[0]) {
+        snprintf(s->winget_version, sizeof s->winget_version, "%s", fallback_ver);
+        app_log_info("Detected winget %s (list)", fallback_ver);
+    }
     winget_package_list_free(&s->installed);
     s->installed = installed;
-    if (!s->inventory_loaded) {
-        winget_package_list_free(&s->updates);
-        s->updates = preliminary_updates;
-    } else {
-        winget_package_list_free(&preliminary_updates);
-    }
+    winget_package_list_free(&s->updates);
+    s->updates = preliminary_updates;
     s->inventory_loaded = true;
+    s->inventory_from_cache = false;
+    s->inventory_preliminary = false;
+
+    /* Skip Step 2 (winget upgrade) when there are 0 updates or only msstore updates
+     * (which `winget list` already queried live from StoreEdgeFD). */
+    bool need_upgrade_pass = (prelim_upd_count > 0) && (has_winget_upd || has_other_src_upd);
+    if (!need_upgrade_pass && inst_count > 0) {
+        s->inventory_busy = false;
+    } else if (inst_count == 0) {
+        need_upgrade_pass = true;
+    }
     s->inventory_generation++;
     unlock_svc(s);
 
-    /* Step 2: winget upgrade */
+    notify_wakeup(s);
+
+    if (!need_upgrade_pass) {
+        winget_package_list_free(&msstore_updates);
+        save_cache_snapshot(s);
+        return;
+    }
+
+    /* Step 2: refine upgrades (explicit-target & pins). When no custom 3rd-party source is
+     * present, query only `--source winget` (~2x faster by avoiding a duplicate msstore REST
+     * round-trip) and keep msstore updates already discovered in Step 1. */
+    bool winget_only = has_winget_upd && !has_other_src_upd && inst_count > 0;
     char upg_cmd[256];
-    winget_build_upgrade_list_cmdline(upg_cmd, sizeof upg_cmd);
+    winget_build_upgrade_list_source_cmdline(winget_only ? "winget" : NULL, upg_cmd, sizeof upg_cmd);
     capture_buf ubuf = { 0 };
     proc_run_result ures = run_winget_process(
         s, upg_cmd, &s->active_inv_proc,
         inv_should_cancel, capture_chunk, &ubuf);
     if (ures.cancelled) {
         free(ubuf.data);
+        winget_package_list_free(&msstore_updates);
         return;
     }
 
@@ -493,14 +884,48 @@ static void run_inventory_refresh(winget_service *s) {
     }
     free(ubuf.data);
 
+    if (winget_only) {
+        winget_package_list merged;
+        winget_package_list_init(&merged);
+
+        lock_svc(s);
+        for (size_t i = 0; i < upgrades.count; ++i) {
+            winget_package pkg = upgrades.items[i];
+            if (!pkg.source[0]) {
+                snprintf(pkg.source, sizeof pkg.source, "winget");
+            }
+            /* If winget list correlated this app to msstore, skip its winget-source alias. */
+            if (!list_contains_id(&s->installed, pkg.id) &&
+                list_contains_name(&msstore_updates, pkg.name)) {
+                continue;
+            }
+            winget_package_list_push(&merged, &pkg);
+        }
+        unlock_svc(s);
+
+        for (size_t i = 0; i < msstore_updates.count; ++i) {
+            if (!list_contains_id(&merged, msstore_updates.items[i].id)) {
+                winget_package_list_push(&merged, &msstore_updates.items[i]);
+            }
+        }
+        winget_package_list_free(&upgrades);
+        upgrades = merged;
+    }
+    winget_package_list_free(&msstore_updates);
+
     lock_svc(s);
     merge_upgrades_into_installed(&s->installed, &upgrades);
     winget_package_list_free(&s->updates);
     s->updates = upgrades;
     s->inventory_busy = false;
     s->inventory_loaded = true;
+    s->inventory_from_cache = false;
+    s->inventory_preliminary = false;
     s->inventory_generation++;
     unlock_svc(s);
+
+    save_cache_snapshot(s);
+    notify_wakeup(s);
 }
 
 static DWORD WINAPI inventory_thread_main(LPVOID param) {
@@ -577,6 +1002,7 @@ static void run_search_query(winget_service *s, const char *query, const char *s
         winget_package_list_free(&parsed);
     }
     unlock_svc(s);
+    notify_wakeup(s);
 }
 
 static DWORD WINAPI search_thread_main(LPVOID param) {
@@ -733,6 +1159,7 @@ static DWORD WINAPI queue_thread_main(LPVOID param) {
             }
             s->queue_generation++;
             unlock_svc(s);
+            notify_wakeup(s);
         }
 
         if (did_any_success) {
@@ -777,6 +1204,8 @@ void winget_service_destroy(winget_service *svc) {
 
     lock_svc(svc);
     svc->shutdown = true;
+    svc->wakeup_fn = NULL;
+    svc->wakeup_user = NULL;
     svc->cancel_current_job = true;
     svc->search_cancel = true;
     if (svc->active_inv_proc) TerminateProcess(svc->active_inv_proc, 1);
@@ -809,6 +1238,121 @@ void winget_service_destroy(winget_service *svc) {
     winget_package_list_free(&svc->search_results);
     DeleteCriticalSection(&svc->mu);
     free(svc);
+}
+
+void winget_service_set_wakeup(winget_service *svc, winget_wakeup_fn fn, void *user) {
+    if (!svc) return;
+    lock_svc(svc);
+    svc->wakeup_fn = fn;
+    svc->wakeup_user = user;
+    unlock_svc(svc);
+}
+
+void winget_service_set_cache_path(winget_service *svc, const char *path_utf8) {
+    if (!svc) return;
+    wchar_t wpath[MAX_PATH] = { 0 };
+    bool ok = path_utf8 && path_utf8[0] && utf8_to_wide_buf(path_utf8, wpath, MAX_PATH);
+    lock_svc(svc);
+    if (ok) {
+        wcsncpy(svc->cache_path, wpath, MAX_PATH - 1);
+        svc->cache_path[MAX_PATH - 1] = L'\0';
+        svc->has_cache_path = true;
+    } else {
+        svc->cache_path[0] = L'\0';
+        svc->has_cache_path = false;
+    }
+    unlock_svc(svc);
+}
+
+bool winget_service_load_cache(winget_service *svc) {
+    if (!svc) return false;
+
+    wchar_t path[MAX_PATH] = { 0 };
+    lock_svc(svc);
+    bool have_path = svc->has_cache_path && !svc->shutdown;
+    if (have_path) {
+        wcsncpy(path, svc->cache_path, MAX_PATH - 1);
+    }
+    unlock_svc(svc);
+    if (!have_path || !path[0]) return false;
+
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return false;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return false;
+    }
+    long sz = ftell(f);
+    if (sz <= 0 || sz > CACHE_FILE_MAX_BYTES) {
+        fclose(f);
+        return false;
+    }
+    rewind(f);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(f);
+        return false;
+    }
+    size_t nread = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[nread] = '\0';
+
+    winget_package_list inst, upd;
+    winget_package_list_init(&inst);
+    winget_package_list_init(&upd);
+    char ver[64] = "";
+    uint64_t saved_at = 0;
+
+    bool parsed = winget_inventory_cache_from_json(buf, &inst, &upd, ver, sizeof ver, &saved_at);
+    free(buf);
+    if (!parsed || inst.count == 0) {
+        winget_package_list_free(&inst);
+        winget_package_list_free(&upd);
+        return false;
+    }
+
+    wchar_t exe_path[MAX_PATH] = { 0 };
+    bool have_exe = resolve_winget_exe(exe_path, MAX_PATH);
+
+    lock_svc(svc);
+    if (!svc->shutdown && !svc->inventory_loaded) {
+        winget_package_list_free(&svc->installed);
+        winget_package_list_free(&svc->updates);
+        svc->installed = inst;
+        svc->updates = upd;
+        memset(&inst, 0, sizeof inst);
+        memset(&upd, 0, sizeof upd);
+        if (ver[0] && !svc->winget_version[0]) {
+            snprintf(svc->winget_version, sizeof svc->winget_version, "%s", ver);
+        }
+        if (have_exe) {
+            if (!svc->has_winget_exe) {
+                wcsncpy(svc->winget_exe, exe_path, MAX_PATH - 1);
+                svc->has_winget_exe = true;
+            }
+            if (svc->availability == WINGET_AVAIL_UNKNOWN ||
+                svc->availability == WINGET_AVAIL_CHECKING) {
+                svc->availability = WINGET_AVAIL_READY;
+            }
+        }
+        svc->inventory_loaded = true;
+        svc->inventory_from_cache = true;
+        svc->inventory_preliminary = false;
+        svc->inventory_generation++;
+    }
+    bool loaded = svc->inventory_loaded;
+    size_t loaded_inst = svc->installed.count;
+    size_t loaded_upd = svc->updates.count;
+    unlock_svc(svc);
+
+    winget_package_list_free(&inst);
+    winget_package_list_free(&upd);
+    if (loaded) {
+        app_log_info("Loaded cached WinGet inventory (%zu installed, %zu updates)",
+                     loaded_inst, loaded_upd);
+        notify_wakeup(svc);
+    }
+    return loaded;
 }
 
 void winget_service_request_refresh(winget_service *svc) {
@@ -1010,6 +1554,8 @@ void winget_service_get_status(winget_service *svc, winget_service_status *out) 
 
     out->inventory_busy = svc->inventory_busy;
     out->inventory_loaded = svc->inventory_loaded;
+    out->inventory_from_cache = svc->inventory_from_cache;
+    out->inventory_preliminary = svc->inventory_preliminary;
     snprintf(out->inventory_error, sizeof out->inventory_error, "%s", svc->inventory_error);
     out->inventory_generation = svc->inventory_generation;
     out->installed_count = svc->installed.count;

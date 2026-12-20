@@ -285,7 +285,11 @@ static void test_service_lifecycle(void) {
     CHECK(strcmp(fresh_step_status_label(FRESH_STEP_CANCELLED), "Cancelled") == 0);
 
     fresh_service_reset_run_state(svc);
+    winget_service *shared_wg = winget_service_create();
+    CHECK(shared_wg != NULL);
+    fresh_service_set_shared_winget(svc, shared_wg);
     fresh_service_destroy(svc);
+    winget_service_destroy(shared_wg);
 }
 
 static void on_test_nav(cui_ctx *ui, const char *slug, void *user) {
@@ -304,6 +308,9 @@ static void test_page_headless_render(void) {
     app_icon_cache *icons = app_icons_create(true);
     CHECK(icons != NULL);
     fresh_page_set_icon_cache(&page, icons);
+    winget_service *shared_wg = winget_service_create();
+    CHECK(shared_wg != NULL);
+    fresh_page_set_winget_service(&page, shared_wg);
     char last_nav[64] = { 0 };
     fresh_page_set_navigator(&page, on_test_nav, last_nav);
 
@@ -399,6 +406,7 @@ static void test_page_headless_render(void) {
     CHECK(!fresh_page_consume_changes(&page, &cb, &ct, &ca));
 
     fresh_page_shutdown(&page);
+    winget_service_destroy(shared_wg);
     app_icons_destroy(icons);
     cui_destroy(ui);
 }

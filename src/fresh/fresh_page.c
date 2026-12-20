@@ -264,6 +264,11 @@ void fresh_page_set_icon_cache(fresh_page_state *page, app_icon_cache *icons) {
     page->icons = icons;
 }
 
+void fresh_page_set_winget_service(fresh_page_state *page, winget_service *shared_winget) {
+    if (!page || !page->service) return;
+    fresh_service_set_shared_winget(page->service, shared_winget);
+}
+
 void fresh_page_shutdown(fresh_page_state *page) {
     if (!page) return;
     if (page->service) {

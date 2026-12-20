@@ -1,5 +1,6 @@
 #include "winget_parser.h"
 #include "winkit_common.h"
+#include <yyjson.h>
 #include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -617,7 +618,18 @@ bool winget_build_list_cmdline(char *out, size_t cap) {
 }
 
 bool winget_build_upgrade_list_cmdline(char *out, size_t cap) {
+    return winget_build_upgrade_list_source_cmdline(NULL, out, cap);
+}
+
+bool winget_build_upgrade_list_source_cmdline(const char *source, char *out, size_t cap) {
     if (!out || cap == 0) return false;
+    if (source && source[0]) {
+        if (!winget_is_valid_source(source)) return false;
+        size_t pos = 0;
+        if (!append_raw(out, cap, &pos, "winget.exe upgrade --source")) return false;
+        if (!append_arg(out, cap, &pos, source)) return false;
+        return append_raw(out, cap, &pos, " --accept-source-agreements --disable-interactivity");
+    }
     int n = snprintf(out, cap, "winget.exe upgrade --accept-source-agreements --disable-interactivity");
     return n > 0 && (size_t)n < cap;
 }
@@ -685,4 +697,157 @@ bool winget_build_upgrade_cmdline(const char *id, const char *source, bool silen
 bool winget_build_uninstall_cmdline(const char *id, const char *source, bool silent,
                                     char *out, size_t cap) {
     return build_pkg_action_cmdline("uninstall", id, source, false, silent, out, cap);
+}
+
+/* ---------------- Inventory Cache JSON Serialization ---------------- */
+
+static void append_pkg_array_json(yyjson_mut_doc *doc, yyjson_mut_val *arr,
+                                  const winget_package_list *list) {
+    if (!list) return;
+    for (size_t i = 0; i < list->count; ++i) {
+        const winget_package *p = &list->items[i];
+        if (!p->name[0] || !p->id[0]) continue;
+        yyjson_mut_val *obj = yyjson_mut_obj(doc);
+        if (!obj) continue;
+        yyjson_mut_obj_add_str(doc, obj, "name", p->name);
+        yyjson_mut_obj_add_str(doc, obj, "id", p->id);
+        yyjson_mut_obj_add_str(doc, obj, "version", p->version);
+        if (p->available[0]) {
+            yyjson_mut_obj_add_str(doc, obj, "available", p->available);
+        }
+        if (p->source[0]) {
+            yyjson_mut_obj_add_str(doc, obj, "source", p->source);
+        }
+        if (p->explicit_target) {
+            yyjson_mut_obj_add_bool(doc, obj, "explicit_target", true);
+        }
+        yyjson_mut_arr_append(arr, obj);
+    }
+}
+
+static bool parse_pkg_array_json(yyjson_val *arr, winget_package_list *out) {
+    if (!yyjson_is_arr(arr) || !out) return false;
+    size_t idx = 0, max = 0;
+    yyjson_val *item = NULL;
+    yyjson_arr_foreach(arr, idx, max, item) {
+        if (!yyjson_is_obj(item)) continue;
+        yyjson_val *v_name = yyjson_obj_get(item, "name");
+        yyjson_val *v_id = yyjson_obj_get(item, "id");
+        if (!yyjson_is_str(v_name) || !yyjson_is_str(v_id)) continue;
+
+        const char *name = yyjson_get_str(v_name);
+        const char *id = yyjson_get_str(v_id);
+        if (!name || !name[0] || !id || !id[0]) continue;
+
+        winget_package pkg;
+        memset(&pkg, 0, sizeof pkg);
+        snprintf(pkg.name, sizeof pkg.name, "%s", name);
+        snprintf(pkg.id, sizeof pkg.id, "%s", id);
+
+        yyjson_val *v_ver = yyjson_obj_get(item, "version");
+        if (yyjson_is_str(v_ver)) {
+            snprintf(pkg.version, sizeof pkg.version, "%s", yyjson_get_str(v_ver));
+        }
+        yyjson_val *v_avail = yyjson_obj_get(item, "available");
+        if (yyjson_is_str(v_avail)) {
+            snprintf(pkg.available, sizeof pkg.available, "%s", yyjson_get_str(v_avail));
+        }
+        yyjson_val *v_src = yyjson_obj_get(item, "source");
+        if (yyjson_is_str(v_src)) {
+            snprintf(pkg.source, sizeof pkg.source, "%s", yyjson_get_str(v_src));
+        }
+        yyjson_val *v_exp = yyjson_obj_get(item, "explicit_target");
+        if (yyjson_is_bool(v_exp)) {
+            pkg.explicit_target = yyjson_get_bool(v_exp);
+        }
+        if (!winget_package_list_push(out, &pkg)) return false;
+    }
+    return true;
+}
+
+char *winget_inventory_cache_to_json(const winget_package_list *installed,
+                                     const winget_package_list *updates,
+                                     const char *winget_version,
+                                     uint64_t saved_at_epoch) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return NULL;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    yyjson_mut_obj_add_int(doc, root, "schema", 1);
+    yyjson_mut_obj_add_uint(doc, root, "saved_at", saved_at_epoch);
+    if (winget_version && winget_version[0]) {
+        yyjson_mut_obj_add_str(doc, root, "winget_version", winget_version);
+    }
+
+    yyjson_mut_val *inst_arr = yyjson_mut_arr(doc);
+    append_pkg_array_json(doc, inst_arr, installed);
+    yyjson_mut_obj_add_val(doc, root, "installed", inst_arr);
+
+    yyjson_mut_val *upd_arr = yyjson_mut_arr(doc);
+    append_pkg_array_json(doc, upd_arr, updates);
+    yyjson_mut_obj_add_val(doc, root, "updates", upd_arr);
+
+    char *out = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+bool winget_inventory_cache_from_json(const char *json,
+                                      winget_package_list *installed_out,
+                                      winget_package_list *updates_out,
+                                      char *version_out, size_t version_cap,
+                                      uint64_t *saved_at_out) {
+    if (!json || !json[0] || !installed_out || !updates_out) return false;
+
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    if (!doc) return false;
+
+    bool ok = false;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (yyjson_is_obj(root)) {
+        yyjson_val *v_schema = yyjson_obj_get(root, "schema");
+        yyjson_val *v_inst = yyjson_obj_get(root, "installed");
+        yyjson_val *v_upd = yyjson_obj_get(root, "updates");
+
+        if (yyjson_is_int(v_schema) && yyjson_get_int(v_schema) == 1 &&
+            yyjson_is_arr(v_inst)) {
+            winget_package_list parsed_inst, parsed_upd;
+            winget_package_list_init(&parsed_inst);
+            winget_package_list_init(&parsed_upd);
+
+            bool inst_ok = parse_pkg_array_json(v_inst, &parsed_inst);
+            bool upd_ok = !v_upd || parse_pkg_array_json(v_upd, &parsed_upd);
+            if (inst_ok && upd_ok) {
+                winget_package_list_free(installed_out);
+                winget_package_list_free(updates_out);
+                *installed_out = parsed_inst;
+                *updates_out = parsed_upd;
+
+                if (version_out && version_cap > 0) {
+                    version_out[0] = '\0';
+                    yyjson_val *v_ver = yyjson_obj_get(root, "winget_version");
+                    if (yyjson_is_str(v_ver)) {
+                        snprintf(version_out, version_cap, "%s", yyjson_get_str(v_ver));
+                    }
+                }
+                if (saved_at_out) {
+                    *saved_at_out = 0;
+                    yyjson_val *v_ts = yyjson_obj_get(root, "saved_at");
+                    if (yyjson_is_uint(v_ts)) {
+                        *saved_at_out = yyjson_get_uint(v_ts);
+                    } else if (yyjson_is_int(v_ts) && yyjson_get_sint(v_ts) > 0) {
+                        *saved_at_out = (uint64_t)yyjson_get_sint(v_ts);
+                    }
+                }
+                ok = true;
+            } else {
+                winget_package_list_free(&parsed_inst);
+                winget_package_list_free(&parsed_upd);
+            }
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return ok;
 }

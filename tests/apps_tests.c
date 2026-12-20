@@ -4,7 +4,9 @@
 #include "winget_parser.h"
 #include "winget_service.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <windows.h>
 
 static int failures = 0;
 
@@ -202,6 +204,123 @@ static void test_version_and_cmdlines(void) {
     CHECK(strstr(cmd, "--count 50") != NULL);
     CHECK(!winget_build_search_cmdline("", NULL, 50, cmd, sizeof cmd));
     CHECK(!winget_build_install_cmdline("--evil", NULL, true, cmd, sizeof cmd));
+
+    CHECK(winget_build_upgrade_list_source_cmdline(NULL, cmd, sizeof cmd));
+    CHECK(strstr(cmd, "winget.exe upgrade --accept-source-agreements") != NULL);
+    CHECK(strstr(cmd, "--source") == NULL);
+    CHECK(winget_build_upgrade_list_source_cmdline("winget", cmd, sizeof cmd));
+    CHECK(strstr(cmd, "winget.exe upgrade --source winget --accept-source-agreements") != NULL);
+    CHECK(!winget_build_upgrade_list_source_cmdline("--evil", cmd, sizeof cmd));
+}
+
+static void on_test_winget_wakeup(void *user) {
+    int *count = (int *)user;
+    if (count) (*count)++;
+}
+
+static void test_inventory_cache_roundtrip_and_load(void) {
+    winget_package_list inst, upd;
+    winget_package_list_init(&inst);
+    winget_package_list_init(&upd);
+
+    winget_package a = {
+        .name = "7-Zip 26.04",
+        .id = "7zip.7zip",
+        .version = "26.04",
+        .available = "26.06",
+        .source = "winget",
+    };
+    winget_package b = {
+        .name = "Android Studio",
+        .id = "Google.AndroidStudio",
+        .version = "2026.2",
+        .available = "2026.2.3.7",
+        .source = "winget",
+        .explicit_target = true,
+    };
+    winget_package c = {
+        .name = "Local Tool",
+        .id = "ARP\\Machine\\X64\\LocalTool",
+        .version = "1.0",
+    };
+    CHECK(winget_package_list_push(&inst, &a));
+    CHECK(winget_package_list_push(&inst, &b));
+    CHECK(winget_package_list_push(&inst, &c));
+    CHECK(winget_package_list_push(&upd, &a));
+    CHECK(winget_package_list_push(&upd, &b));
+
+    char *json = winget_inventory_cache_to_json(&inst, &upd, "v1.30.320", 1797720000ULL);
+    CHECK(json != NULL);
+    CHECK(strstr(json, "\"schema\":1") != NULL);
+
+    winget_package_list inst2, upd2;
+    winget_package_list_init(&inst2);
+    winget_package_list_init(&upd2);
+    char ver[64] = "";
+    uint64_t saved_at = 0;
+
+    CHECK(winget_inventory_cache_from_json(json, &inst2, &upd2, ver, sizeof ver, &saved_at));
+    CHECK(strcmp(ver, "v1.30.320") == 0);
+    CHECK(saved_at == 1797720000ULL);
+    CHECK(inst2.count == 3);
+    CHECK(upd2.count == 2);
+    if (inst2.count == 3 && upd2.count == 2) {
+        CHECK(strcmp(inst2.items[0].id, "7zip.7zip") == 0);
+        CHECK(strcmp(inst2.items[0].available, "26.06") == 0);
+        CHECK(strcmp(inst2.items[2].id, "ARP\\Machine\\X64\\LocalTool") == 0);
+        CHECK(inst2.items[2].source[0] == '\0');
+        CHECK(!upd2.items[0].explicit_target);
+        CHECK(upd2.items[1].explicit_target);
+    }
+
+    /* Invalid JSON or wrong schema must fail cleanly without clobbering lists. */
+    CHECK(!winget_inventory_cache_from_json("", &inst2, &upd2, ver, sizeof ver, &saved_at));
+    CHECK(!winget_inventory_cache_from_json("{\"schema\":99,\"installed\":[]}", &inst2, &upd2, ver, sizeof ver, &saved_at));
+    CHECK(!winget_inventory_cache_from_json("{\"schema\":1}", &inst2, &upd2, ver, sizeof ver, &saved_at));
+    CHECK(inst2.count == 3);
+    CHECK(upd2.count == 2);
+
+    /* File-backed winget_service_load_cache + wakeup callback test in %TEMP%. */
+    char temp_dir[MAX_PATH] = "";
+    DWORD tn = GetTempPathA(MAX_PATH, temp_dir);
+    CHECK(tn > 0 && tn < MAX_PATH);
+    if (tn > 0 && tn < MAX_PATH) {
+        char cache_file[MAX_PATH];
+        snprintf(cache_file, sizeof cache_file, "%swinkit_test_apps_cache_%lu.json",
+                 temp_dir, (unsigned long)GetCurrentProcessId());
+        FILE *f = fopen(cache_file, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fwrite(json, 1, strlen(json), f);
+            fclose(f);
+
+            winget_service *svc = winget_service_create();
+            CHECK(svc != NULL);
+            int wake_hits = 0;
+            winget_service_set_wakeup(svc, on_test_winget_wakeup, &wake_hits);
+            winget_service_set_cache_path(svc, cache_file);
+            CHECK(winget_service_load_cache(svc));
+            CHECK(wake_hits >= 1);
+
+            winget_service_status st;
+            winget_service_get_status(svc, &st);
+            CHECK(st.inventory_loaded);
+            CHECK(st.inventory_from_cache);
+            CHECK(!st.inventory_preliminary);
+            CHECK(st.installed_count == 3);
+            CHECK(st.updates_count == 2);
+            CHECK(strcmp(st.winget_version, "v1.30.320") == 0);
+
+            winget_service_destroy(svc);
+            DeleteFileA(cache_file);
+        }
+    }
+
+    free(json);
+    winget_package_list_free(&inst);
+    winget_package_list_free(&upd);
+    winget_package_list_free(&inst2);
+    winget_package_list_free(&upd2);
 }
 
 static void test_service_and_page_ui_smoke(void) {
@@ -296,6 +415,21 @@ static void test_service_and_page_ui_smoke(void) {
                 apps_page_draw(&page, ui, NULL, widths[w] < 640.0f);
                 cui_end_frame(ui);
             }
+
+            /* Exercise cached filter/sort invalidation on Installed & Updates */
+            page.active_tab = APPS_TAB_INSTALLED;
+            snprintf(page.installed_filter, sizeof page.installed_filter, "7-zip");
+            page.installed_source_filter = 1;
+            page.installed_sort.column = 1;
+            page.installed_sort.descending = true;
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            apps_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+            CHECK(page.inst_view_valid && page.inst_view_count == 1);
+            page.installed_filter[0] = '\0';
+            page.installed_source_filter = 0;
+            page.installed_sort.column = 0;
+            page.installed_sort.descending = false;
         }
     }
 
@@ -494,6 +628,24 @@ static void test_icon_helpers(void) {
     CHECK(rgba48[mid + 2] <= 24);
     CHECK(rgba48[mid + 3] == 255);
 
+    /* Pre-scaled 48x48 RGBA disk cache blob pack/unpack round-trip */
+    uint8_t blob[APP_ICON_RGBA48_BLOB_BYTES];
+    uint8_t unpacked[48 * 48 * 4];
+    bool unpacked_local = false;
+    app_icons_pack_rgba48_blob(rgba48, true, blob);
+    CHECK(app_icons_unpack_rgba48_blob(blob, sizeof blob, unpacked, &unpacked_local));
+    CHECK(unpacked_local == true);
+    CHECK(memcmp(rgba48, unpacked, sizeof rgba48) == 0);
+
+    app_icons_pack_rgba48_blob(rgba48, false, blob);
+    CHECK(app_icons_unpack_rgba48_blob(blob, sizeof blob, unpacked, &unpacked_local));
+    CHECK(unpacked_local == false);
+
+    /* Bad length or corrupt magic must fail */
+    CHECK(!app_icons_unpack_rgba48_blob(blob, sizeof blob - 1, unpacked, &unpacked_local));
+    blob[0] = 'X';
+    CHECK(!app_icons_unpack_rgba48_blob(blob, sizeof blob, unpacked, &unpacked_local));
+
     app_icon_cache *icons = app_icons_create(true);
     CHECK(icons != NULL);
     CHECK(!app_icons_is_busy(icons));
@@ -509,6 +661,7 @@ int main(void) {
     test_parse_winget_upgrade();
     test_parse_winget_search();
     test_version_and_cmdlines();
+    test_inventory_cache_roundtrip_and_load();
     test_icon_helpers();
     test_popular_catalog();
     test_service_and_page_ui_smoke();

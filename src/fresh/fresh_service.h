@@ -105,6 +105,10 @@ const char *fresh_step_status_label(fresh_step_status st);
 fresh_service *fresh_service_create(const char *backup_dir);
 void fresh_service_destroy(fresh_service *svc);
 
+/* Optional non-owning shared winget_service (e.g. from Apps page) used to share
+ * inventory snapshots and avoid running duplicate concurrent winget scans. */
+void fresh_service_set_shared_winget(fresh_service *svc, winget_service *shared_winget);
+
 /* Async readiness scan (tweaks, bloatware, installed WinGet packages & updates). */
 void fresh_service_request_scan(fresh_service *svc);
 

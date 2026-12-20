@@ -39,6 +39,7 @@ typedef struct {
     bool discover_hide_results;
 
     bool focus_search_pending;
+    bool wakeup_bound;
 
     /* Options */
     bool silent_mode;
@@ -68,10 +69,43 @@ typedef struct {
     winget_job jobs[WINGET_MAX_JOBS];
     size_t job_count;
 
-    /* Reusable scratch buffers for filtered/sorted data grids */
-    int *view_indices;
+    /* Cached filtered/sorted indices for data grids & popular cards */
+    int *inst_view_indices;
+    size_t inst_view_count;
+    size_t inst_view_cap;
+    uint64_t inst_view_gen;
+    size_t inst_view_src_count;
+    char inst_view_filter[128];
+    int inst_view_source_filter;
+    cui_table_sort inst_view_sort;
+    bool inst_view_valid;
+
+    int *upd_view_indices;
+    size_t upd_view_count;
+    size_t upd_view_cap;
+    uint64_t upd_view_gen;
+    size_t upd_view_src_count;
+    char upd_view_filter[128];
+    cui_table_sort upd_view_sort;
+    bool upd_view_valid;
+
+    int *disc_view_indices;
+    size_t disc_view_count;
+    size_t disc_view_cap;
+    uint64_t disc_view_gen;
+    size_t disc_view_src_count;
+    cui_table_sort disc_view_sort;
+    bool disc_view_valid;
+
+    int pop_inst_idx[64];
+    int pop_upd_idx[64];
+    uint64_t pop_cache_gen;
+    size_t pop_cache_inst_count;
+    size_t pop_cache_upd_count;
+    bool pop_cache_valid;
+
     bool *view_sel;
-    size_t view_cap;
+    size_t view_sel_cap;
 
     /* Live terminal output buffer */
     char *term_text;
@@ -84,6 +118,9 @@ typedef struct {
 } apps_page_state;
 
 void apps_page_init(apps_page_state *page, bool screenshot_mode);
+/* Configure disk inventory cache dir, load cached snapshot, pre-warm top icons,
+ * and start background WinGet refresh before window creation. */
+void apps_page_configure_cache(apps_page_state *page, const char *cache_dir_utf8);
 void apps_page_shutdown(apps_page_state *page);
 
 /* Draw the complete Apps page inside a bounded FILL column. */

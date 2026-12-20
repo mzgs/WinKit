@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 enum {
     WINGET_NAME_MAX = 160,
@@ -54,6 +55,7 @@ bool winget_format_win32_arg(const char *arg, char *out, size_t cap);
 
 bool winget_build_list_cmdline(char *out, size_t cap);
 bool winget_build_upgrade_list_cmdline(char *out, size_t cap);
+bool winget_build_upgrade_list_source_cmdline(const char *source, char *out, size_t cap);
 bool winget_build_search_cmdline(const char *query, const char *source, int count,
                                  char *out, size_t cap);
 bool winget_build_install_cmdline(const char *id, const char *source, bool silent,
@@ -62,6 +64,17 @@ bool winget_build_upgrade_cmdline(const char *id, const char *source, bool silen
                                   char *out, size_t cap);
 bool winget_build_uninstall_cmdline(const char *id, const char *source, bool silent,
                                     char *out, size_t cap);
+
+/* Serialize / deserialize cached inventory snapshots (caller frees returned JSON string). */
+char *winget_inventory_cache_to_json(const winget_package_list *installed,
+                                     const winget_package_list *updates,
+                                     const char *winget_version,
+                                     uint64_t saved_at_epoch);
+bool winget_inventory_cache_from_json(const char *json,
+                                      winget_package_list *installed_out,
+                                      winget_package_list *updates_out,
+                                      char *version_out, size_t version_cap,
+                                      uint64_t *saved_at_out);
 
 /* Case-insensitive ASCII equality helper for winget IDs and sources. */
 bool winget_str_eq_ci(const char *a, const char *b);

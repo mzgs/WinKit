@@ -32,6 +32,8 @@ struct fresh_service {
     tweak_service *tweak_svc;
     bloat_service *bloat_svc;
     winget_service *winget_svc;
+    winget_service *shared_winget; /* Non-owning inventory source shared with Apps page */
+    uint64_t synced_shared_wg_gen;
 
     /* Requests */
     bool scan_requested;
@@ -191,6 +193,24 @@ const char *fresh_step_status_label(fresh_step_status st) {
 
 /* ---------------- Sub-service Helpers (Worker Thread Only) ---------------- */
 
+static winget_service *get_shared_winget(fresh_service *s) {
+    lock_svc(s);
+    winget_service *shared = s->shared_winget;
+    unlock_svc(s);
+    return shared;
+}
+
+static winget_service *get_inventory_winget(fresh_service *s) {
+    winget_service *shared = get_shared_winget(s);
+    return shared ? shared : s->winget_svc;
+}
+
+static void ensure_winget_job_service(fresh_service *s) {
+    if (!s->winget_svc) {
+        s->winget_svc = winget_service_create();
+    }
+}
+
 static void ensure_subservices(fresh_service *s) {
     if (!s->tweak_svc) {
         s->tweak_svc = tweak_service_create(s->backup_dir);
@@ -198,7 +218,7 @@ static void ensure_subservices(fresh_service *s) {
     if (!s->bloat_svc) {
         s->bloat_svc = bloat_service_create();
     }
-    if (!s->winget_svc) {
+    if (!get_shared_winget(s) && !s->winget_svc) {
         s->winget_svc = winget_service_create();
     }
 }
@@ -273,16 +293,20 @@ static void sync_bloat_snapshot(fresh_service *s) {
 }
 
 static void sync_winget_snapshot(fresh_service *s) {
-    if (!s->winget_svc) return;
+    winget_service *wg = get_inventory_winget(s);
+    if (!wg) return;
     winget_service_status st;
-    winget_service_get_status(s->winget_svc, &st);
+    winget_service_get_status(wg, &st);
     winget_package_list inst, upd;
     winget_package_list_init(&inst);
     winget_package_list_init(&upd);
-    winget_service_copy_installed(s->winget_svc, &inst);
-    winget_service_copy_updates(s->winget_svc, &upd);
+    winget_service_copy_installed(wg, &inst);
+    winget_service_copy_updates(wg, &upd);
 
     lock_svc(s);
+    if (wg == s->shared_winget) {
+        s->synced_shared_wg_gen = st.inventory_generation;
+    }
     s->winget_scan_busy = st.inventory_busy || (st.availability == WINGET_AVAIL_CHECKING);
     s->winget_scan_loaded = st.inventory_loaded || (st.availability == WINGET_AVAIL_UNAVAILABLE);
     s->winget_avail = st.availability;
@@ -300,8 +324,12 @@ static void sync_winget_snapshot(fresh_service *s) {
 
 static void run_readiness_scan(fresh_service *s) {
     ensure_subservices(s);
+    winget_service *inv_wg = get_inventory_winget(s);
+    bool using_shared_wg = (inv_wg != NULL && inv_wg == get_shared_winget(s));
 
     uint64_t twk_gen0 = 0, blt_gen0 = 0, wg_gen0 = 0;
+    bool wg_done = (inv_wg == NULL);
+
     if (s->tweak_svc) {
         tweak_service_status st;
         tweak_service_get_status(s->tweak_svc, &st);
@@ -314,24 +342,47 @@ static void run_readiness_scan(fresh_service *s) {
         blt_gen0 = st.apps_generation;
         bloat_service_request_apps_scan(s->bloat_svc);
     }
-    if (s->winget_svc) {
+    if (inv_wg) {
         winget_service_status st;
-        winget_service_get_status(s->winget_svc, &st);
+        winget_service_get_status(inv_wg, &st);
         wg_gen0 = st.inventory_generation;
-        winget_service_request_refresh(s->winget_svc);
+
+        if (using_shared_wg) {
+            lock_svc(s);
+            uint64_t prev_synced = s->synced_shared_wg_gen;
+            unlock_svc(s);
+
+            if (!st.inventory_busy && st.availability != WINGET_AVAIL_CHECKING &&
+                ((st.inventory_loaded && !st.inventory_from_cache) ||
+                 st.availability == WINGET_AVAIL_UNAVAILABLE) &&
+                st.inventory_generation != prev_synced) {
+                /* Apps page already completed a fresh live WinGet scan: reuse immediately. */
+                sync_winget_snapshot(s);
+                wg_done = true;
+            } else if (st.inventory_busy || st.availability == WINGET_AVAIL_CHECKING) {
+                /* Live refresh is already in flight on Apps page; show cached snapshot now
+                 * and wait for it to finish instead of starting a competing winget process. */
+                if (st.inventory_loaded) {
+                    sync_winget_snapshot(s);
+                }
+            } else {
+                winget_service_request_refresh(inv_wg);
+            }
+        } else {
+            winget_service_request_refresh(inv_wg);
+        }
     }
 
     lock_svc(s);
     s->scan_busy = true;
     s->tweak_scan_busy = (s->tweak_svc != NULL);
     s->bloat_scan_busy = (s->bloat_svc != NULL);
-    s->winget_scan_busy = (s->winget_svc != NULL);
+    s->winget_scan_busy = !wg_done && (inv_wg != NULL);
     s->readiness_generation++;
     unlock_svc(s);
 
     bool twk_done = (s->tweak_svc == NULL);
     bool blt_done = (s->bloat_svc == NULL);
-    bool wg_done = (s->winget_svc == NULL);
 
     while (!(twk_done && blt_done && wg_done)) {
         if (is_shutdown(s)) break;
@@ -361,10 +412,11 @@ static void run_readiness_scan(fresh_service *s) {
         }
         if (!wg_done) {
             winget_service_status st;
-            winget_service_get_status(s->winget_svc, &st);
+            winget_service_get_status(inv_wg, &st);
             if (!st.inventory_busy &&
                 st.availability != WINGET_AVAIL_CHECKING &&
-                (st.inventory_generation != wg_gen0 || st.inventory_loaded ||
+                (st.inventory_generation != wg_gen0 ||
+                 (st.inventory_loaded && !st.inventory_preliminary) ||
                  st.availability == WINGET_AVAIL_UNAVAILABLE)) {
                 sync_winget_snapshot(s);
                 wg_done = true;
@@ -383,7 +435,7 @@ static void run_readiness_scan(fresh_service *s) {
     }
     s->tweak_scan_busy = !twk_done && s->tweak_svc != NULL;
     s->bloat_scan_busy = !blt_done && s->bloat_svc != NULL;
-    s->winget_scan_busy = !wg_done && s->winget_svc != NULL;
+    s->winget_scan_busy = !wg_done && inv_wg != NULL;
     s->readiness_generation++;
     unlock_svc(s);
 }
@@ -432,18 +484,20 @@ static bool wait_for_tweak_scan(fresh_service *s) {
 
 static bool wait_for_winget_scan(fresh_service *s) {
     ensure_subservices(s);
-    if (!s->winget_svc) return false;
+    winget_service *wg = get_inventory_winget(s);
+    if (!wg) return false;
     winget_service_status st;
-    winget_service_get_status(s->winget_svc, &st);
-    if (!st.inventory_loaded && !st.inventory_busy &&
+    winget_service_get_status(wg, &st);
+    if ((!st.inventory_loaded || st.inventory_preliminary) && !st.inventory_busy &&
         st.availability != WINGET_AVAIL_UNAVAILABLE &&
         st.availability != WINGET_AVAIL_CHECKING) {
-        winget_service_request_refresh(s->winget_svc);
+        winget_service_request_refresh(wg);
     }
     while (!is_cancelled_or_shutdown(s)) {
-        winget_service_get_status(s->winget_svc, &st);
+        winget_service_get_status(wg, &st);
         if (!st.inventory_busy && st.availability != WINGET_AVAIL_CHECKING &&
-            (st.inventory_loaded || st.availability == WINGET_AVAIL_UNAVAILABLE)) {
+            ((st.inventory_loaded && !st.inventory_preliminary) ||
+             st.availability == WINGET_AVAIL_UNAVAILABLE)) {
             sync_winget_snapshot(s);
             return st.availability == WINGET_AVAIL_READY;
         }
@@ -804,6 +858,13 @@ static bool run_winget_batch_step(fresh_service *s,
         return false;
     }
 
+    ensure_winget_job_service(s);
+    if (!s->winget_svc) {
+        update_step(s, step_id, FRESH_STEP_FAILED, req_count, 0, 0, req_count,
+                    "Could not initialize WinGet runner");
+        return false;
+    }
+
     winget_service_clear_finished(s->winget_svc);
     winget_job stale;
     while (winget_service_pop_event(s->winget_svc, &stale)) {}
@@ -891,6 +952,13 @@ static bool run_winget_batch_step(fresh_service *s,
     }
 
     forward_winget_output(s);
+    ensure_winget_job_service(s);
+    if (!s->winget_svc) {
+        update_step(s, step_id, FRESH_STEP_FAILED, req_count, 0, 0, req_count,
+                    "Could not initialize WinGet runner");
+        return false;
+    }
+
     winget_service_clear_finished(s->winget_svc);
 
     if (cancel_sent || is_cancelled_or_shutdown(s)) {
@@ -1057,7 +1125,8 @@ static void execute_fresh_plan(fresh_service *s, const fresh_plan *plan) {
         fresh_pkg_req *reqs = NULL;
         size_t req_count = 0;
         if (wg_ok) {
-            winget_service_copy_updates(s->winget_svc, &updates);
+            winget_service *inv_wg = get_inventory_winget(s);
+            if (inv_wg) winget_service_copy_updates(inv_wg, &updates);
             if (updates.count > 0) {
                 size_t cap = updates.count > WINGET_MAX_JOBS ? WINGET_MAX_JOBS : updates.count;
                 reqs = malloc(cap * sizeof *reqs);
@@ -1255,6 +1324,14 @@ void fresh_service_destroy(fresh_service *svc) {
     winget_package_list_free(&svc->winget_updates);
     DeleteCriticalSection(&svc->mu);
     free(svc);
+}
+
+void fresh_service_set_shared_winget(fresh_service *svc, winget_service *shared_winget) {
+    if (!svc) return;
+    lock_svc(svc);
+    svc->shared_winget = shared_winget;
+    svc->synced_shared_wg_gen = 0;
+    unlock_svc(svc);
 }
 
 void fresh_service_request_scan(fresh_service *svc) {

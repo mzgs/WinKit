@@ -1,3 +1,9 @@
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#include <windows.h>
+#include <cui/cui_app.h>
 #include "apps_page.h"
 #include "apps_popular.h"
 #include "winkit_common.h"
@@ -31,18 +37,39 @@ static bool ensure_bool_array(bool **arr, size_t *cap, size_t needed) {
     return true;
 }
 
-static bool ensure_view_scratch(apps_page_state *page, size_t needed) {
-    if (needed <= page->view_cap) return true;
-    size_t next = page->view_cap ? page->view_cap * 2 : 64;
+static bool ensure_int_array(int **arr, size_t *cap, size_t needed) {
+    if (needed <= *cap) return true;
+    size_t next = *cap ? *cap * 2 : 64;
     while (next < needed) next *= 2;
-    int *idx = realloc(page->view_indices, next * sizeof(int));
-    if (!idx) return false;
-    page->view_indices = idx;
-    bool *sel = realloc(page->view_sel, next * sizeof(bool));
-    if (!sel) return false;
-    page->view_sel = sel;
-    page->view_cap = next;
+    int *grown = realloc(*arr, next * sizeof(int));
+    if (!grown) return false;
+    *arr = grown;
+    *cap = next;
     return true;
+}
+
+static bool ensure_view_sel(apps_page_state *page, size_t needed) {
+    return ensure_bool_array(&page->view_sel, &page->view_sel_cap, needed);
+}
+
+static void win32_hwnd_wakeup(void *user) {
+    HWND hwnd = (HWND)user;
+    if (hwnd) {
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+    }
+}
+
+static void bind_window_wakeup_if_ready(apps_page_state *page) {
+    if (!page || page->wakeup_bound || page->screenshot_mode) return;
+    void *native = cui_app_native_window(NULL);
+    if (!native) return;
+    page->wakeup_bound = true;
+    if (page->service) {
+        winget_service_set_wakeup(page->service, win32_hwnd_wakeup, native);
+    }
+    if (page->icons) {
+        app_icons_set_wakeup(page->icons, win32_hwnd_wakeup, native);
+    }
 }
 
 static const winget_package *find_pkg_by_id(const winget_package_list *list, const char *id) {
@@ -139,6 +166,8 @@ static bool enqueue_job(apps_page_state *page, winget_job_kind kind,
 static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *chrome) {
     if (!page || !page->service) return;
 
+    bind_window_wakeup_if_ready(page);
+
     if (!page->initial_refresh_started && !page->screenshot_mode) {
         page->initial_refresh_started = true;
         winget_service_request_refresh(page->service);
@@ -148,6 +177,9 @@ static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *c
 
     if (page->status.inventory_generation != page->synced_inv_gen) {
         page->synced_inv_gen = page->status.inventory_generation;
+        page->inst_view_valid = false;
+        page->upd_view_valid = false;
+        page->pop_cache_valid = false;
 
         winget_package_list next_installed;
         winget_package_list_init(&next_installed);
@@ -174,6 +206,7 @@ static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *c
 
     if (page->status.search_generation != page->synced_search_gen) {
         page->synced_search_gen = page->status.search_generation;
+        page->disc_view_valid = false;
         page->discover_hide_results = false;
         winget_service_copy_search(page->service, &page->search_results, &page->search_truncated);
     }
@@ -194,9 +227,13 @@ static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *c
         }
     }
 
-    /* Drain finished job notifications into toasts. */
+    /* Drain finished job notifications into toasts (deduplicating icon index refreshes). */
+    bool need_icon_refresh = false;
     winget_job ev;
     while (winget_service_pop_event(page->service, &ev)) {
+        if (ev.status == WINGET_JOB_SUCCEEDED) {
+            need_icon_refresh = true;
+        }
         if (!chrome || !ui) continue;
         char msg[256];
         if (ev.status == WINGET_JOB_SUCCEEDED) {
@@ -209,7 +246,6 @@ static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *c
                 snprintf(msg, sizeof msg, "%s %s.", past, ev.name);
             }
             app_chrome_notify(chrome, ui, msg, CUI_TONE_SUCCESS);
-            if (page->icons) app_icons_refresh_index(page->icons);
         } else if (ev.status == WINGET_JOB_CANCELLED) {
             snprintf(msg, sizeof msg, "Cancelled %s (%s).", ev.name, job_kind_verb(ev.kind));
             app_chrome_notify(chrome, ui, msg, CUI_TONE_WARNING);
@@ -222,13 +258,16 @@ static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *c
             app_chrome_notify(chrome, ui, msg, CUI_TONE_DANGER);
         }
     }
+    if (need_icon_refresh && page->icons) {
+        app_icons_refresh_index(page->icons);
+    }
 
     if (page->icons && ui) {
         app_icons_poll(page->icons, ui);
     }
 
     if (ui && winget_service_is_busy(page->service)) {
-        cui_request_wakeup(ui, 0.08f);
+        cui_request_wakeup(ui, page->wakeup_bound ? 0.25f : 0.08f);
     }
 }
 
@@ -258,6 +297,68 @@ void apps_page_init(apps_page_state *page, bool screenshot_mode) {
     page->icons = app_icons_create(screenshot_mode);
 }
 
+static void sort_view_indices(const winget_package_list *list, int *indices, size_t count,
+                              int col, bool desc);
+
+static void prewarm_initial_icons(apps_page_state *page) {
+    if (!page || !page->icons || page->screenshot_mode || page->installed.count == 0) return;
+    if (!ensure_int_array(&page->inst_view_indices, &page->inst_view_cap, page->installed.count))
+        return;
+
+    for (size_t i = 0; i < page->installed.count; ++i) {
+        page->inst_view_indices[i] = (int)i;
+    }
+    sort_view_indices(&page->installed, page->inst_view_indices, page->installed.count,
+                      page->installed_sort.column, page->installed_sort.descending);
+    page->inst_view_count = page->installed.count;
+    page->inst_view_gen = page->synced_inv_gen;
+    page->inst_view_src_count = page->installed.count;
+    page->inst_view_filter[0] = '\0';
+    page->inst_view_source_filter = page->installed_source_filter;
+    page->inst_view_sort = page->installed_sort;
+    page->inst_view_valid = true;
+
+    /* Pre-request the top visible screen of icons while the window & GPU initialize. */
+    size_t prewarm_n = page->inst_view_count < 24 ? page->inst_view_count : 24;
+    for (size_t r = 0; r < prewarm_n; ++r) {
+        const winget_package *p = &page->installed.items[page->inst_view_indices[r]];
+        const apps_popular_entry *pop = apps_popular_find_by_id(p->id);
+        app_icons_get_discover_url(page->icons, p->id, p->name,
+                                   p->version, p->source,
+                                   pop ? pop->homepage_url : NULL);
+    }
+}
+
+void apps_page_configure_cache(apps_page_state *page, const char *cache_dir_utf8) {
+    if (!page || !page->service) return;
+
+    if (cache_dir_utf8 && cache_dir_utf8[0]) {
+        char path[4096];
+        size_t len = strlen(cache_dir_utf8);
+        bool has_sep = (len > 0 && (cache_dir_utf8[len - 1] == '\\' || cache_dir_utf8[len - 1] == '/'));
+        snprintf(path, sizeof path, "%s%sapps-cache.json", cache_dir_utf8, has_sep ? "" : "\\");
+        winget_service_set_cache_path(page->service, path);
+    }
+
+    if (!page->screenshot_mode) {
+        if (winget_service_load_cache(page->service)) {
+            winget_service_get_status(page->service, &page->status);
+            page->synced_inv_gen = page->status.inventory_generation;
+            winget_service_copy_installed(page->service, &page->installed);
+            winget_service_copy_updates(page->service, &page->updates);
+            ensure_bool_array(&page->installed_sel, &page->installed_sel_cap, page->installed.count);
+            ensure_bool_array(&page->updates_sel, &page->updates_sel_cap, page->updates.count);
+            prewarm_initial_icons(page);
+        }
+        /* Pre-warm live WinGet refresh immediately in parallel with window/renderer init. */
+        if (!page->initial_refresh_started) {
+            page->initial_refresh_started = true;
+            winget_service_request_refresh(page->service);
+            winget_service_get_status(page->service, &page->status);
+        }
+    }
+}
+
 void apps_page_shutdown(apps_page_state *page) {
     if (!page) return;
     if (page->icons) {
@@ -273,7 +374,9 @@ void apps_page_shutdown(apps_page_state *page) {
     winget_package_list_free(&page->search_results);
     free(page->installed_sel);
     free(page->updates_sel);
-    free(page->view_indices);
+    free(page->inst_view_indices);
+    free(page->upd_view_indices);
+    free(page->disc_view_indices);
     free(page->view_sel);
     free(page->term_text);
     free(page->term_lines);
@@ -398,37 +501,62 @@ static bool matches_source_filter(const char *src, int filter) {
 }
 
 static void draw_installed_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
-    bool actions_enabled = winget_ready_for_actions(page);
+    bool actions_enabled = winget_ready_for_actions(page) && !page->status.inventory_preliminary;
 
     if (!ensure_bool_array(&page->installed_sel, &page->installed_sel_cap, page->installed.count))
         return;
-    if (!ensure_view_scratch(page, page->installed.count))
+    if (!ensure_int_array(&page->inst_view_indices, &page->inst_view_cap, page->installed.count))
         return;
 
-    size_t view_count = 0;
+    bool need_rebuild = !page->inst_view_valid ||
+                        page->inst_view_gen != page->synced_inv_gen ||
+                        page->inst_view_src_count != page->installed.count ||
+                        page->inst_view_source_filter != page->installed_source_filter ||
+                        page->inst_view_sort.column != page->installed_sort.column ||
+                        page->inst_view_sort.descending != page->installed_sort.descending ||
+                        strcmp(page->inst_view_filter, page->installed_filter) != 0;
+
+    if (need_rebuild) {
+        size_t vc = 0;
+        bool has_filter = page->installed_filter[0] != '\0';
+        for (size_t i = 0; i < page->installed.count; ++i) {
+            const winget_package *p = &page->installed.items[i];
+            if (!matches_source_filter(p->source, page->installed_source_filter)) continue;
+            if (has_filter &&
+                !str_contains_ci(p->name, page->installed_filter) &&
+                !str_contains_ci(p->id, page->installed_filter) &&
+                !str_contains_ci(p->version, page->installed_filter) &&
+                !str_contains_ci(source_display_name(p->source), page->installed_filter)) {
+                continue;
+            }
+            page->inst_view_indices[vc++] = (int)i;
+        }
+        sort_view_indices(&page->installed, page->inst_view_indices, vc,
+                          page->installed_sort.column, page->installed_sort.descending);
+        page->inst_view_count = vc;
+        page->inst_view_gen = page->synced_inv_gen;
+        page->inst_view_src_count = page->installed.count;
+        snprintf(page->inst_view_filter, sizeof page->inst_view_filter, "%s", page->installed_filter);
+        page->inst_view_source_filter = page->installed_source_filter;
+        page->inst_view_sort = page->installed_sort;
+        page->inst_view_valid = true;
+    }
+
+    size_t view_count = page->inst_view_count;
+    if (!ensure_view_sel(page, view_count))
+        return;
+
     size_t sel_count = 0;
     size_t sel_upgradeable = 0;
     for (size_t i = 0; i < page->installed.count; ++i) {
-        const winget_package *p = &page->installed.items[i];
         if (page->installed_sel[i]) {
             sel_count++;
-            if (p->available[0]) sel_upgradeable++;
+            if (page->installed.items[i].available[0]) sel_upgradeable++;
         }
-        if (!matches_source_filter(p->source, page->installed_source_filter)) continue;
-        if (!str_contains_ci(p->name, page->installed_filter) &&
-            !str_contains_ci(p->id, page->installed_filter) &&
-            !str_contains_ci(p->version, page->installed_filter) &&
-            !str_contains_ci(source_display_name(p->source), page->installed_filter)) {
-            continue;
-        }
-        page->view_indices[view_count++] = (int)i;
     }
 
-    sort_view_indices(&page->installed, page->view_indices, view_count,
-                      page->installed_sort.column, page->installed_sort.descending);
-
     for (size_t r = 0; r < view_count; ++r) {
-        page->view_sel[r] = page->installed_sel[page->view_indices[r]];
+        page->view_sel[r] = page->installed_sel[page->inst_view_indices[r]];
     }
 
     /* Toolbar */
@@ -535,7 +663,7 @@ static void draw_installed_tab(apps_page_state *page, cui_ctx *ui, app_chrome *c
                             .height = CUI_FILL, .row_height = 42, .striped = true,
                             .selected = page->view_sel, .sort = &page->installed_sort)) {
         for (int r = first; r < last; ++r) {
-            const winget_package *p = &page->installed.items[page->view_indices[r]];
+            const winget_package *p = &page->installed.items[page->inst_view_indices[r]];
             const winget_job *active_job = find_active_job_for_id(page, p->id);
 
             cui_data_grid_row(ui, r);
@@ -601,7 +729,7 @@ static void draw_installed_tab(apps_page_state *page, cui_ctx *ui, app_chrome *c
     }
 
     for (size_t r = 0; r < view_count; ++r) {
-        page->installed_sel[page->view_indices[r]] = page->view_sel[r];
+        page->installed_sel[page->inst_view_indices[r]] = page->view_sel[r];
     }
 }
 
@@ -612,30 +740,53 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
 
     if (!ensure_bool_array(&page->updates_sel, &page->updates_sel_cap, page->updates.count))
         return;
-    if (!ensure_view_scratch(page, page->updates.count))
+    if (!ensure_int_array(&page->upd_view_indices, &page->upd_view_cap, page->updates.count))
         return;
 
-    size_t view_count = 0;
-    size_t sel_count = 0;
-    for (size_t i = 0; i < page->updates.count; ++i) {
-        const winget_package *p = &page->updates.items[i];
-        if (page->updates_sel[i]) sel_count++;
-        if (!str_contains_ci(p->name, page->updates_filter) &&
-            !str_contains_ci(p->id, page->updates_filter) &&
-            !str_contains_ci(p->version, page->updates_filter) &&
-            !str_contains_ci(p->available, page->updates_filter)) {
-            continue;
+    bool need_rebuild = !page->upd_view_valid ||
+                        page->upd_view_gen != page->synced_inv_gen ||
+                        page->upd_view_src_count != page->updates.count ||
+                        page->upd_view_sort.column != page->updates_sort.column ||
+                        page->upd_view_sort.descending != page->updates_sort.descending ||
+                        strcmp(page->upd_view_filter, page->updates_filter) != 0;
+
+    if (need_rebuild) {
+        size_t vc = 0;
+        bool has_filter = page->updates_filter[0] != '\0';
+        for (size_t i = 0; i < page->updates.count; ++i) {
+            const winget_package *p = &page->updates.items[i];
+            if (has_filter &&
+                !str_contains_ci(p->name, page->updates_filter) &&
+                !str_contains_ci(p->id, page->updates_filter) &&
+                !str_contains_ci(p->version, page->updates_filter) &&
+                !str_contains_ci(p->available, page->updates_filter)) {
+                continue;
+            }
+            page->upd_view_indices[vc++] = (int)i;
         }
-        page->view_indices[view_count++] = (int)i;
+        int sort_col = page->updates_sort.column;
+        if (sort_col == 4) sort_col = 3; /* Source column index in comparator */
+        sort_view_indices(&page->updates, page->upd_view_indices, vc,
+                          sort_col, page->updates_sort.descending);
+        page->upd_view_count = vc;
+        page->upd_view_gen = page->synced_inv_gen;
+        page->upd_view_src_count = page->updates.count;
+        snprintf(page->upd_view_filter, sizeof page->upd_view_filter, "%s", page->updates_filter);
+        page->upd_view_sort = page->updates_sort;
+        page->upd_view_valid = true;
     }
 
-    int sort_col = page->updates_sort.column;
-    if (sort_col == 4) sort_col = 3; /* Source column index in comparator */
-    sort_view_indices(&page->updates, page->view_indices, view_count,
-                      sort_col, page->updates_sort.descending);
+    size_t view_count = page->upd_view_count;
+    if (!ensure_view_sel(page, view_count))
+        return;
+
+    size_t sel_count = 0;
+    for (size_t i = 0; i < page->updates.count; ++i) {
+        if (page->updates_sel[i]) sel_count++;
+    }
 
     for (size_t r = 0; r < view_count; ++r) {
-        page->view_sel[r] = page->updates_sel[page->view_indices[r]];
+        page->view_sel[r] = page->updates_sel[page->upd_view_indices[r]];
     }
 
     cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
@@ -726,7 +877,7 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
                             .height = CUI_FILL, .row_height = 42, .striped = true,
                             .selected = page->view_sel, .sort = &page->updates_sort)) {
         for (int r = first; r < last; ++r) {
-            const winget_package *p = &page->updates.items[page->view_indices[r]];
+            const winget_package *p = &page->updates.items[page->upd_view_indices[r]];
             const winget_job *active_job = find_active_job_for_id(page, p->id);
 
             cui_data_grid_row(ui, r);
@@ -781,7 +932,7 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
     }
 
     for (size_t r = 0; r < view_count; ++r) {
-        page->updates_sel[page->view_indices[r]] = page->view_sel[r];
+        page->updates_sel[page->upd_view_indices[r]] = page->view_sel[r];
     }
 }
 
@@ -800,15 +951,58 @@ static void trigger_discover_search(apps_page_state *page) {
                                   discover_source_arg(page->discover_source));
 }
 
+static void refresh_popular_status_cache(apps_page_state *page) {
+    if (page->pop_cache_valid &&
+        page->pop_cache_gen == page->synced_inv_gen &&
+        page->pop_cache_inst_count == page->installed.count &&
+        page->pop_cache_upd_count == page->updates.count) {
+        return;
+    }
+    size_t total = apps_popular_count();
+    if (total > 64) total = 64;
+    for (size_t i = 0; i < total; ++i) {
+        const apps_popular_entry *entry = apps_popular_get(i);
+        page->pop_inst_idx[i] = -1;
+        page->pop_upd_idx[i] = -1;
+        if (!entry) continue;
+        for (size_t j = 0; j < page->installed.count; ++j) {
+            if (winget_str_eq_ci(page->installed.items[j].id, entry->id)) {
+                page->pop_inst_idx[i] = (int)j;
+                break;
+            }
+        }
+        for (size_t j = 0; j < page->updates.count; ++j) {
+            if (winget_str_eq_ci(page->updates.items[j].id, entry->id)) {
+                page->pop_upd_idx[i] = (int)j;
+                break;
+            }
+        }
+    }
+    page->pop_cache_gen = page->synced_inv_gen;
+    page->pop_cache_inst_count = page->installed.count;
+    page->pop_cache_upd_count = page->updates.count;
+    page->pop_cache_valid = true;
+}
+
 static void draw_popular_app_card(apps_page_state *page, cui_ctx *ui,
+                                  size_t pop_index,
                                   const apps_popular_entry *entry, bool actions_enabled) {
     if (!entry) return;
     const apps_popular_category_info *cinfo = apps_popular_category_meta(entry->category);
     const char *cat_label = cinfo ? cinfo->label : "App";
     const char *cat_icon = cinfo ? cinfo->icon : CUI_ICON_PACKAGE;
 
-    const winget_package *inst = find_pkg_by_id(&page->installed, entry->id);
-    const winget_package *upd = find_pkg_by_id(&page->updates, entry->id);
+    const winget_package *inst = NULL;
+    const winget_package *upd = NULL;
+    if (pop_index < 64) {
+        int ii = page->pop_inst_idx[pop_index];
+        int ui_idx = page->pop_upd_idx[pop_index];
+        if (ii >= 0 && (size_t)ii < page->installed.count) inst = &page->installed.items[ii];
+        if (ui_idx >= 0 && (size_t)ui_idx < page->updates.count) upd = &page->updates.items[ui_idx];
+    } else {
+        inst = find_pkg_by_id(&page->installed, entry->id);
+        upd = find_pkg_by_id(&page->updates, entry->id);
+    }
     const winget_job *active_job = find_active_job_for_id(page, entry->id);
     bool has_upd = (upd != NULL) || (inst && inst->available[0] != '\0');
 
@@ -855,6 +1049,7 @@ static void draw_popular_app_card(apps_page_state *page, cui_ctx *ui,
 }
 
 static void draw_popular_apps_section(apps_page_state *page, cui_ctx *ui, bool actions_enabled) {
+    refresh_popular_status_cache(page);
     size_t total = apps_popular_count();
     size_t visible = 0;
     size_t installed_count = 0;
@@ -864,7 +1059,9 @@ static void draw_popular_apps_section(apps_page_state *page, cui_ctx *ui, bool a
         bool matches_cat = (page->popular_category < 0 || (int)entry->category == page->popular_category);
         if (!matches_cat) continue;
         visible++;
-        if (find_pkg_by_id(&page->installed, entry->id)) installed_count++;
+        if (i < 64 ? (page->pop_inst_idx[i] >= 0) : (find_pkg_by_id(&page->installed, entry->id) != NULL)) {
+            installed_count++;
+        }
     }
 
     cui_column(ui, .width = CUI_FILL, .pad_top = 14, .pad_bottom = 6, .gap = 10) {
@@ -909,7 +1106,7 @@ static void draw_popular_apps_section(apps_page_state *page, cui_ctx *ui, bool a
                 if (page->popular_category >= 0 && (int)entry->category != page->popular_category) {
                     continue;
                 }
-                draw_popular_app_card(page, ui, entry, actions_enabled);
+                draw_popular_app_card(page, ui, i, entry, actions_enabled);
             }
         }
     }
@@ -1011,13 +1208,27 @@ static void draw_discover_tab(apps_page_state *page, cui_ctx *ui, bool narrow) {
         return;
     }
 
-    if (!ensure_view_scratch(page, page->search_results.count)) return;
-    for (size_t i = 0; i < page->search_results.count; ++i) {
-        page->view_indices[i] = (int)i;
-    }
-    if (page->discover_sort.column >= 0) {
-        sort_view_indices(&page->search_results, page->view_indices, page->search_results.count,
-                          page->discover_sort.column, page->discover_sort.descending);
+    if (!ensure_int_array(&page->disc_view_indices, &page->disc_view_cap, page->search_results.count))
+        return;
+
+    bool need_disc_rebuild = !page->disc_view_valid ||
+                             page->disc_view_gen != page->synced_search_gen ||
+                             page->disc_view_src_count != page->search_results.count ||
+                             page->disc_view_sort.column != page->discover_sort.column ||
+                             page->disc_view_sort.descending != page->discover_sort.descending;
+    if (need_disc_rebuild) {
+        for (size_t i = 0; i < page->search_results.count; ++i) {
+            page->disc_view_indices[i] = (int)i;
+        }
+        if (page->discover_sort.column >= 0) {
+            sort_view_indices(&page->search_results, page->disc_view_indices, page->search_results.count,
+                              page->discover_sort.column, page->discover_sort.descending);
+        }
+        page->disc_view_count = page->search_results.count;
+        page->disc_view_gen = page->synced_search_gen;
+        page->disc_view_src_count = page->search_results.count;
+        page->disc_view_sort = page->discover_sort;
+        page->disc_view_valid = true;
     }
 
     static const cui_grid_column cols[] = {
@@ -1029,11 +1240,11 @@ static void draw_discover_tab(apps_page_state *page, cui_ctx *ui, bool narrow) {
     };
 
     int first = 0, last = 0;
-    if (cui_data_grid_begin(ui, "apps-discover-grid", cols, 5, (int)page->search_results.count,
+    if (cui_data_grid_begin(ui, "apps-discover-grid", cols, 5, (int)page->disc_view_count,
                             &first, &last, .height = CUI_FILL, .row_height = 42, .striped = true,
                             .sort = &page->discover_sort)) {
         for (int r = first; r < last; ++r) {
-            const winget_package *p = &page->search_results.items[page->view_indices[r]];
+            const winget_package *p = &page->search_results.items[page->disc_view_indices[r]];
             const winget_package *inst = find_pkg_by_id(&page->installed, p->id);
             const winget_package *upd = find_pkg_by_id(&page->updates, p->id);
             const winget_job *active_job = find_active_job_for_id(page, p->id);
@@ -1441,7 +1652,7 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
     }
 
     if (page->icons && app_icons_is_busy(page->icons)) {
-        cui_request_wakeup(ui, 0.08f);
+        cui_request_wakeup(ui, page->wakeup_bound ? 0.25f : 0.08f);
     }
 }
 
