@@ -27,6 +27,7 @@ Useful options:
 - **Tweak** (`src/tweak/`): 70+ categorized Privacy, AI, UI & Explorer, Performance, Gaming, and Network/Update tweaks (informed by `hellzerg/optimizer` and `Raphire/Win11Debloat`) plus an integrated **Remove Apps** card (powered by `src/bloat/`) for scanning and uninstalling preinstalled Microsoft promos, 3rd-party games, OEM utilities, and optional Store/WinGet apps with all-user deprovisioning and protected core runtimes — featuring live Windows Registry, SCM service, NTFS, scheduled-task, and power-plan detection, staged apply/discard review, one-click **Reinforce** policy re-application, automatic pre-change backup snapshot (`tweak-backup.json`), optional System Restore Point, Explorer restart helper, and JSON profile export/import (`Ctrl+S`).
 - **Cleaner** (`src/cleaner/`): Async disk space analysis and safe cleanup across User/Windows Temp, Recycle Bin, Windows Update & Delivery Optimization caches, DirectX/GPU shader caches, crash dumps, logs, browser caches, app caches, DISM component cleanup, and DNS cache — plus an integrated **Disk Space Analyzer** folder-size drilldown with breadcrumb path bar, breakdown bar & treemap visualizations, largest-files finder, Explorer reveal, and safe Recycle Bin deletion.
 - **Drivers** (`src/drivers/`): PnP hardware & Driver Store inventory, Windows Update Agent (WUA) WHQL driver update scan and install, driver backup/restore/cleanup via `pnputil`, device inspector sheet with Hardware IDs & vendor download links, and restore-point integration.
+- **Startup & Services** (`src/startup/`): Unified Windows control center for **Startup** apps (HKCU/HKLM/WOW6432Node Run & RunOnce, Startup Folders with `.lnk` resolution, Store/UWP StartupTasks, Task Manager `StartupApproved` sync, missing-target detection, and Add/Remove entries), **Scheduled Tasks** (native Task Scheduler 2.0 COM enumeration, Enable/Disable, Run/Stop, Delete, Third-Party filtering), **Windows Services** (SCM Start/Stop/Restart, Startup Type switching including Automatic Delayed, and core service protection), and **Running Processes** (memory, threads, CPU time, hosted service cross-references, Explorer reveal, and safe End Process), plus slide-over detail inspector and JSON snapshot export (`Ctrl+S`).
 - **Repair** (`src/repair/`): Windows Repair & Maintenance hub for `sfc /scannow`, `DISM` (`CheckHealth`, `ScanHealth`, `RestoreHealth`, and combined DISM+SFC), Windows Update service/cache reset (`SoftwareDistribution` & `catroot2`), network stack reset (`ipconfig /flushdns`, DHCP release/renew, Winsock & TCP/IP reset), live UTF-16/UTF-8 terminal streaming, and a **System Restore Point Manager** (list, create, delete via `SRRemoveRestorePoint`, shadow storage quota, and native `rstrui.exe` launcher).
 - **System Info** (`src/sysinfo/`): Detailed OS, CPU, RAM DIMM, motherboard/BIOS, GPU, display, storage, network, and battery specs with live utilization telemetry, PawnIO hardware temperature sensors, global search (`Ctrl+F`), clipboard summary copy, and `.txt`/`.md`/`.json` report export (`Ctrl+S`).
 
@@ -43,6 +44,7 @@ src/
   tweak/               Registry/power tweak catalog, live evaluator, backup/profile service, Tweak page
   cleaner/             Cleanup targets & path guards, Disk Space Analyzer drilldown, async service, Cleaner page
   drivers/             PnP/WUA/Driver Store model, service, and Drivers page
+  startup/             Startup apps, Scheduled Tasks, Windows Services, and Processes manager
   bloat/               Appx/WinGet preinstalled app model, curated bloat catalog, and async removal service
   repair/              SFC/DISM/WU/Network repair queue, System Restore Point manager, Repair page
   sysinfo/             Hardware/OS snapshot, PawnIO & thermal sensors, live telemetry, System Info page
@@ -51,15 +53,15 @@ src/
   log/                 Thread-safe, size-capped file logger & Windows crash handlers (`app_log_*`)
   settings/            JSON persistence, atomic writes, keybinding dispatch & conflicts
   platform/            Windows dark mode (DWM), window positioning, UAC elevation, WinHTTP update checks
-tests/                 Unit tests (`common`, `log`, `updater`, `actions`, `fresh`, `apps`, `tweak`, `cleaner`, `drivers`, `bloat`, `repair`, `activation`, `sysinfo`)
+tests/                 Unit tests (`common`, `log`, `updater`, `actions`, `fresh`, `apps`, `tweak`, `cleaner`, `drivers`, `startup`, `bloat`, `repair`, `activation`, `sysinfo`)
 ```
 
 ## App chrome & settings
 
-- **Menu bar & shortcuts**: **File**, **Edit**, **View**, and **Help** menus, **Ctrl+K** Command Palette (searchable across navigation and every tool's commands), **Ctrl+F** search focus on every page, **Ctrl+S** export on **Fresh Install**, **System Info**, and **Tweak**, **Ctrl+B** sidebar toggle, **Ctrl+,** Settings, **Ctrl+Q** quit, and **F11** fullscreen.
+- **Menu bar & shortcuts**: **File**, **Edit**, **View**, and **Help** menus, **Ctrl+K** Command Palette (searchable across navigation and every tool's commands), **Ctrl+F** search focus on every page, **Ctrl+S** export on **Fresh Install**, **System Info**, **Tweak**, and **Startup & Services**, **Ctrl+B** sidebar toggle, **Ctrl+,** Settings, **Ctrl+Q** quit, and **F11** fullscreen.
 - **General & Appearance settings**: Default startup page, automatic System Restore Point preference, silent WinGet default, auto-open output log, theme (**System** / **Light** / **Dark** with DWM dark titlebar), accent color, text scale (`85%`–`135%`), reduce motion, and rebindable keybindings.
 - **Persistence & Diagnostics**: Settings autosave atomically to `%LOCALAPPDATA%\WinKit\settings.json`; logs write to `app.log` (1 MiB rotating) alongside `settings.json` with Windows crash handlers; pre-change tweak backups save to `tweak-backup.json`.
-- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--page <fresh-install|apps|tweak|cleaner|drivers|repair|activation|system-info>`, `--settings <path>`, and `--software` (force software renderer).
+- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--page <fresh-install|apps|tweak|cleaner|drivers|startup|tasks|services|processes|repair|activation|system-info>`, `--settings <path>`, and `--software` (force software renderer).
 
 ## Build and test
 

@@ -14,6 +14,7 @@ or dependencies.
 - `src/tweak/`: Windows Registry/power tweak catalog, live state scanner, automatic backup snapshot, JSON profile export/import, and Tweak page with integrated Remove Apps card (`tweak_model.*`, `tweak_service.*`, `tweak_page.*`).
 - `src/cleaner/`: Windows cleanup targets & path guards, Disk Space Analyzer folder-size drilldown, safe async scan/dry-run/clean service, and Cleaner page (`cleaner_model.*`, `cleaner_analyzer.*`, `cleaner_service.*`, `cleaner_page.*`).
 - `src/drivers/`: PnP device & Driver Store inventory, WUA updates, backup/restore service, and Drivers page (`drivers_model.*`, `drivers_service.*`, `drivers_page.*`).
+- `src/startup/`: Windows Startup apps (Registry Run/RunOnce, StartupApproved, Startup folders, UWP StartupTasks), Scheduled Tasks (Task Scheduler 2.0 COM), Windows Services (SCM), and Running Processes manager (`startup_model.*`, `startup_service.*`, `startup_page.*`).
 - `src/bloat/`: Appx/Provisioned/WinGet preinstalled app model, curated safety-tier bloat catalog, and async removal service used by Tweak and Fresh Install (`bloat_model.*`, `bloat_service.*`).
 - `src/repair/`: Windows Repair & Maintenance catalog (SFC, DISM, Windows Update reset, network stack reset), System Restore Point manager (`SRRemoveRestorePoint`), async job service, and Repair page (`repair_model.*`, `repair_service.*`, `repair_page.*`).
 - `src/sysinfo/`: hardware/OS snapshot, PawnIO & thermal sensor readers, live telemetry, report export, and System Info page (`sysinfo_model.*`, `sysinfo_pawnio.*`, `sysinfo_thermal.*`, `sysinfo_service.*`, `sysinfo_page.*`).
@@ -69,5 +70,5 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-CTest runs `common_tests`, `log_tests`, `updater_tests`, `actions_tests`, `fresh_tests`, `apps_tests`, `drivers_tests`, `sysinfo_tests`, `cleaner_tests`, `bloat_tests`, `tweak_tests`, `repair_tests`, `activation_tests`, `window_smoke`, and `run_script_smoke`. The smoke tests need a graphical Windows desktop, save `build\window-smoke.png` and `build\run-smoke.png`, and check startup, rendering, and exit.
+CTest runs `common_tests`, `log_tests`, `updater_tests`, `actions_tests`, `fresh_tests`, `apps_tests`, `drivers_tests`, `startup_tests`, `sysinfo_tests`, `cleaner_tests`, `bloat_tests`, `tweak_tests`, `repair_tests`, `activation_tests`, `window_smoke`, and `run_script_smoke`. The smoke tests need a graphical Windows desktop, save `build\window-smoke.png` and `build\run-smoke.png`, and check startup, rendering, and exit.
 For UI changes, also run `.\run.ps1` and exercise the changed interactions, keyboard navigation, resizing, and light/dark themes. Report checks performed and any interaction left untested.

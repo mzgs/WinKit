@@ -134,6 +134,13 @@ add_library(app_drivers STATIC
 target_include_directories(app_drivers PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers")
 target_link_libraries(app_drivers PUBLIC app_chrome PRIVATE app_common setupapi cfgmgr32 advapi32 ole32 oleaut32 shell32 uuid)
 
+add_library(app_startup STATIC
+    src/startup/startup_model.c
+    src/startup/startup_service.c
+    src/startup/startup_page.c)
+target_include_directories(app_startup PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/startup")
+target_link_libraries(app_startup PUBLIC app_chrome PRIVATE app_common yyjson advapi32 shell32 ole32 oleaut32 uuid taskschd version psapi)
+
 add_library(app_sysinfo STATIC
     src/sysinfo/sysinfo_model.c
     src/sysinfo/sysinfo_pawnio.c
@@ -186,7 +193,7 @@ target_include_directories(app_fresh PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/fre
 target_link_libraries(app_fresh PUBLIC app_apps app_tweak app_bloat app_chrome PRIVATE app_common yyjson shell32)
 
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_drivers app_repair app_activation app_sysinfo app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_drivers app_startup app_repair app_activation app_sysinfo app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -251,6 +258,10 @@ if(BUILD_TESTING)
     add_executable(drivers_tests tests/drivers_tests.c)
     target_link_libraries(drivers_tests PRIVATE app_drivers app_common)
     add_test(NAME drivers_tests COMMAND drivers_tests)
+
+    add_executable(startup_tests tests/startup_tests.c)
+    target_link_libraries(startup_tests PRIVATE app_startup app_common yyjson)
+    add_test(NAME startup_tests COMMAND startup_tests)
 
     add_executable(sysinfo_tests tests/sysinfo_tests.c)
     target_link_libraries(sysinfo_tests PRIVATE app_sysinfo app_common)

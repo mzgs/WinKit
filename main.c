@@ -8,6 +8,7 @@
 #include "tweak_page.h"
 #include "cleaner_page.h"
 #include "drivers_page.h"
+#include "startup_page.h"
 #include "repair_page.h"
 #include "activation_page.h"
 #include "sysinfo_page.h"
@@ -20,6 +21,7 @@ typedef enum {
     APP_PAGE_TWEAK,
     APP_PAGE_CLEANER,
     APP_PAGE_DRIVERS,
+    APP_PAGE_STARTUP,
     APP_PAGE_REPAIR,
     APP_PAGE_ACTIVATION,
     APP_PAGE_SYSTEM_INFO,
@@ -65,6 +67,12 @@ static const app_page_info k_pages[APP_PAGE_COUNT] = {
         .description = "Inspect, back up, and update hardware drivers.",
     },
     {
+        .label = "Startup & Services",
+        .slug = "startup",
+        .icon = CUI_ICON_ZAP,
+        .description = "Manage Windows startup apps, scheduled tasks, Windows services, and running processes.",
+    },
+    {
         .label = "Repair",
         .slug = "repair",
         .icon = CUI_ICON_SHIELD,
@@ -98,6 +106,7 @@ struct app_state {
     tweak_page_state tweak;
     cleaner_page_state cleaner;
     drivers_page_state drivers;
+    startup_page_state startup;
     repair_page_state repair;
     activation_page_state activation;
     sysinfo_page_state sysinfo;
@@ -128,6 +137,12 @@ static app_page resolve_initial_page(const char *name) {
         winkit_str_eq_ci(name, "disk-analyzer"))
         return APP_PAGE_CLEANER;
     if (winkit_str_eq_ci(name, "drivers")) return APP_PAGE_DRIVERS;
+    if (winkit_str_eq_ci(name, "startup") || winkit_str_eq_ci(name, "startup-services") ||
+        winkit_str_eq_ci(name, "startup_services") || winkit_str_eq_ci(name, "autoruns") ||
+        winkit_str_eq_ci(name, "tasks") || winkit_str_eq_ci(name, "scheduled-tasks") ||
+        winkit_str_eq_ci(name, "scheduled_tasks") || winkit_str_eq_ci(name, "services") ||
+        winkit_str_eq_ci(name, "processes"))
+        return APP_PAGE_STARTUP;
     if (winkit_str_eq_ci(name, "repair") || winkit_str_eq_ci(name, "maintenance") ||
         winkit_str_eq_ci(name, "restore") || winkit_str_eq_ci(name, "restore-points"))
         return APP_PAGE_REPAIR;
@@ -145,7 +160,8 @@ static bool is_narrow_viewport(cui_ctx *ui) {
 }
 
 static bool page_supports_save(app_page page) {
-    return page == APP_PAGE_FRESH_INSTALL || page == APP_PAGE_SYSTEM_INFO || page == APP_PAGE_TWEAK;
+    return page == APP_PAGE_FRESH_INSTALL || page == APP_PAGE_SYSTEM_INFO ||
+           page == APP_PAGE_TWEAK || page == APP_PAGE_STARTUP;
 }
 
 static void select_page(app_state *app, cui_ctx *ui, app_page page) {
@@ -171,6 +187,8 @@ static void on_save(cui_ctx *ui, void *user) {
         sysinfo_page_trigger_export(&app->sysinfo, ui, &app->chrome);
     } else if (app->active_page == APP_PAGE_TWEAK) {
         tweak_page_trigger_export(&app->tweak, ui, &app->chrome);
+    } else if (app->active_page == APP_PAGE_STARTUP) {
+        startup_page_trigger_export(&app->startup, ui, &app->chrome);
     }
 }
 
@@ -192,6 +210,9 @@ static void on_find(cui_ctx *ui, void *user) {
         break;
     case APP_PAGE_DRIVERS:
         drivers_page_focus_search(&app->drivers);
+        break;
+    case APP_PAGE_STARTUP:
+        startup_page_focus_search(&app->startup);
         break;
     case APP_PAGE_REPAIR:
         repair_page_focus_search(&app->repair);
@@ -260,6 +281,7 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
     tweak_page_provide_palette_commands(&app->tweak, builder);
     cleaner_page_provide_palette_commands(&app->cleaner, builder);
     drivers_page_provide_palette_commands(&app->drivers, builder);
+    startup_page_provide_palette_commands(&app->startup, builder);
     repair_page_provide_palette_commands(&app->repair, builder);
     activation_page_provide_palette_commands(&app->activation, builder);
     sysinfo_page_provide_palette_commands(&app->sysinfo, builder);
@@ -282,6 +304,7 @@ static void draw_sidebar_items(cui_ctx *ui, app_state *app, const char *group) {
         else if (i == APP_PAGE_TWEAK) badge = tweak_page_sidebar_badge(&app->tweak);
         else if (i == APP_PAGE_CLEANER) badge = cleaner_page_sidebar_badge(&app->cleaner);
         else if (i == APP_PAGE_DRIVERS) badge = drivers_page_sidebar_badge(&app->drivers);
+        else if (i == APP_PAGE_STARTUP) badge = startup_page_sidebar_badge(&app->startup);
         else if (i == APP_PAGE_REPAIR) badge = repair_page_sidebar_badge(&app->repair);
         else if (i == APP_PAGE_ACTIVATION) badge = activation_page_sidebar_badge(&app->activation);
         if (cui_nav_item(ui, page->label,
@@ -337,6 +360,8 @@ static void tick_inactive_pages(app_state *app, cui_ctx *ui) {
         cleaner_page_tick_background(&app->cleaner, ui, &app->chrome);
     if (app->active_page != APP_PAGE_DRIVERS)
         drivers_page_tick_background(&app->drivers, ui, &app->chrome);
+    if (app->active_page != APP_PAGE_STARTUP)
+        startup_page_tick_background(&app->startup, ui, &app->chrome);
     if (app->active_page != APP_PAGE_REPAIR)
         repair_page_tick_background(&app->repair, ui, &app->chrome);
     if (app->active_page != APP_PAGE_ACTIVATION)
@@ -379,6 +404,9 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
             break;
         case APP_PAGE_DRIVERS:
             drivers_page_draw(&app->drivers, ui, &app->chrome, narrow);
+            break;
+        case APP_PAGE_STARTUP:
+            startup_page_draw(&app->startup, ui, &app->chrome, narrow);
             break;
         case APP_PAGE_REPAIR:
             repair_page_draw(&app->repair, ui, &app->chrome, narrow);
@@ -502,6 +530,19 @@ static bool check_active_jobs(char *summary, size_t summary_cap, void *user) {
             char line[96];
             snprintf(line, sizeof line, "Drivers (%zu %s in progress)",
                      total, total == 1 ? "task" : "tasks");
+            append_busy_line(summary, summary_cap, &pos, line);
+        }
+    }
+
+    if (app->startup.service) {
+        startup_service_status st;
+        startup_service_get_status(app->startup.service, &st);
+        if (st.action_busy || st.queued_actions > 0) {
+            busy = true;
+            size_t total = st.queued_actions + (st.action_busy ? 1 : 0);
+            char line[128];
+            snprintf(line, sizeof line, "Startup & Services (%zu %s in progress)",
+                     total, total == 1 ? "change" : "changes");
             append_busy_line(summary, summary_cap, &pos, line);
         }
     }
@@ -649,6 +690,7 @@ int main(int argc, char **argv) {
     tweak_page_init(&app.tweak, app.chrome.env_screenshot_mode, settings_dir);
     cleaner_page_init(&app.cleaner, app.chrome.env_screenshot_mode);
     drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);
+    startup_page_init(&app.startup, app.chrome.env_screenshot_mode);
     repair_page_init(&app.repair, app.chrome.env_screenshot_mode);
     activation_page_init(&app.activation, app.chrome.env_screenshot_mode);
     sysinfo_page_init(&app.sysinfo, app.chrome.env_screenshot_mode);
@@ -657,6 +699,14 @@ int main(int argc, char **argv) {
         app.cleaner.active_tab = CLEANER_TAB_ANALYZER;
     } else if (start_page && winkit_str_eq_ci(start_page, "restore-points")) {
         app.repair.active_tab = REPAIR_TAB_RESTORE_POINTS;
+    } else if (start_page && (winkit_str_eq_ci(start_page, "tasks") ||
+                              winkit_str_eq_ci(start_page, "scheduled-tasks") ||
+                              winkit_str_eq_ci(start_page, "scheduled_tasks"))) {
+        app.startup.active_tab = STARTUP_TAB_TASKS;
+    } else if (start_page && winkit_str_eq_ci(start_page, "services")) {
+        app.startup.active_tab = STARTUP_TAB_SERVICES;
+    } else if (start_page && winkit_str_eq_ci(start_page, "processes")) {
+        app.startup.active_tab = STARTUP_TAB_PROCESSES;
     }
     sync_general_settings(&app, true);
 
@@ -672,6 +722,7 @@ int main(int argc, char **argv) {
     sysinfo_page_shutdown(&app.sysinfo);
     activation_page_shutdown(&app.activation);
     repair_page_shutdown(&app.repair);
+    startup_page_shutdown(&app.startup);
     drivers_page_shutdown(&app.drivers);
     cleaner_page_shutdown(&app.cleaner);
     tweak_page_shutdown(&app.tweak);

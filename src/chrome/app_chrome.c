@@ -1017,7 +1017,7 @@ static bool parse_cli(int argc, char **argv, app_cli_opts *opts, int *exit_code)
                     "Options:\n"
                     "  -h, --help             Show this help message and exit\n"
                     "  -v, --version          Print version information and exit\n"
-                    "  --page <name>          Open directly on a page (fresh-install, apps, tweak, cleaner, drivers, repair, activation, system-info)\n"
+                    "  --page <name>          Open directly on a page (fresh-install, apps, tweak, cleaner, drivers, startup, tasks, services, processes, repair, activation, system-info)\n"
                     "  --settings <path>      Use a custom settings.json file\n"
                     "  --software             Force the software renderer\n",
                     argc > 0 && argv[0] ? argv[0] : APP_NAME);
