@@ -9,6 +9,7 @@
 #include "app_log.h"
 #include "platform.h"
 #include "winkit_common.h"
+#include "winkit_history.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -266,7 +267,10 @@ static bool run_capture_command(repair_service *s, const char *cmd_utf8,
     return true;
 }
 
-static bool run_stream_command(repair_service *s, const char *cmd_utf8, DWORD *exit_code_out) {
+static bool run_stream_command_ex(repair_service *s, const char *cmd_utf8,
+                                  DWORD timeout_ms, bool *timed_out_out,
+                                  DWORD *exit_code_out) {
+    if (timed_out_out) *timed_out_out = false;
     if (exit_code_out) *exit_code_out = 1;
     output_printf(s, "\x1b[2m$ %s\x1b[0m\n", cmd_utf8);
 
@@ -305,12 +309,20 @@ static bool run_stream_command(repair_service *s, const char *cmd_utf8, DWORD *e
     s->active_job_proc = pi.hProcess;
     unlock_svc(s);
 
+    ULONGLONG start_ms = GetTickCount64();
     uint8_t buf[2048];
     uint8_t carry = 0;
     bool has_carry = false;
     bool utf16_mode = false;
+    bool timed_out = false;
 
     for (;;) {
+        if (timeout_ms > 0 && (GetTickCount64() - start_ms) >= (ULONGLONG)timeout_ms) {
+            timed_out = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 1500);
+            break;
+        }
         DWORD avail = 0;
         if (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail > 0) {
             DWORD offset = has_carry ? 1 : 0;
@@ -371,6 +383,7 @@ static bool run_stream_command(repair_service *s, const char *cmd_utf8, DWORD *e
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
     if (exit_code_out) *exit_code_out = code;
+    if (timed_out_out) *timed_out_out = timed_out;
 
     lock_svc(s);
     s->active_job_proc = NULL;
@@ -379,7 +392,11 @@ static bool run_stream_command(repair_service *s, const char *cmd_utf8, DWORD *e
     CloseHandle(rd);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    return code == 0;
+    return !timed_out && code == 0;
+}
+
+static bool run_stream_command(repair_service *s, const char *cmd_utf8, DWORD *exit_code_out) {
+    return run_stream_command_ex(s, cmd_utf8, 0, NULL, exit_code_out);
 }
 
 /* ---------------- Windows Update Service & Cache Reset ---------------- */
@@ -544,6 +561,407 @@ static bool execute_wu_reset(repair_service *s, char *err_out, size_t err_cap) {
     if (!renamed_any) {
         snprintf(err_out, err_cap, "Caches were locked; restart Windows and retry Windows Update reset.");
         return false;
+    }
+    return true;
+}
+
+/* ---------------- Everyday System & Shell Repair Tasks ---------------- */
+
+static bool delete_single_file_w(const wchar_t *path_w) {
+    DWORD attrs = GetFileAttributesW(path_w);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) return false;
+    if (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) {
+        SetFileAttributesW(path_w, FILE_ATTRIBUTE_NORMAL);
+    }
+    return DeleteFileW(path_w) != 0;
+}
+
+static void delete_files_matching_w(repair_service *s, const wchar_t *dir_w,
+                                    const wchar_t *pattern_w,
+                                    size_t *deleted_out, size_t *locked_out) {
+    wchar_t query[MAX_PATH + 128];
+    swprintf(query, sizeof query / sizeof query[0], L"%ls\\%ls", dir_w, pattern_w);
+
+    WIN32_FIND_DATAW fd;
+    HANDLE hfind = FindFirstFileW(query, &fd);
+    if (hfind == INVALID_HANDLE_VALUE) return;
+
+    do {
+        if (is_job_cancelled(s)) break;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+
+        wchar_t full[MAX_PATH + 128];
+        swprintf(full, sizeof full / sizeof full[0], L"%ls\\%ls", dir_w, fd.cFileName);
+        if (delete_single_file_w(full)) {
+            if (deleted_out) (*deleted_out)++;
+        } else {
+            if (locked_out) (*locked_out)++;
+        }
+    } while (FindNextFileW(hfind, &fd));
+
+    FindClose(hfind);
+}
+
+static void clear_dir_contents_recursive_w(repair_service *s, const wchar_t *dir_w,
+                                           int max_depth,
+                                           size_t *deleted_out, size_t *locked_out) {
+    if (max_depth < 0 || is_job_cancelled(s)) return;
+    DWORD root_attrs = GetFileAttributesW(dir_w);
+    if (root_attrs == INVALID_FILE_ATTRIBUTES ||
+        !(root_attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+        (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return;
+    }
+
+    wchar_t query[MAX_PATH * 2];
+    int qn = swprintf(query, sizeof query / sizeof query[0], L"%ls\\*", dir_w);
+    if (qn <= 0 || (size_t)qn >= (sizeof query / sizeof query[0])) return;
+
+    WIN32_FIND_DATAW fd;
+    HANDLE hfind = FindFirstFileW(query, &fd);
+    if (hfind == INVALID_HANDLE_VALUE) return;
+
+    do {
+        if (is_job_cancelled(s)) break;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+
+        wchar_t child[MAX_PATH * 2];
+        int cn = swprintf(child, sizeof child / sizeof child[0], L"%ls\\%ls", dir_w, fd.cFileName);
+        if (cn <= 0 || (size_t)cn >= (sizeof child / sizeof child[0])) continue;
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            clear_dir_contents_recursive_w(s, child, max_depth - 1, deleted_out, locked_out);
+            RemoveDirectoryW(child);
+        } else {
+            if (delete_single_file_w(child)) {
+                if (deleted_out) (*deleted_out)++;
+            } else {
+                if (locked_out) (*locked_out)++;
+            }
+        }
+    } while (FindNextFileW(hfind, &fd));
+
+    FindClose(hfind);
+}
+
+static bool launch_explorer_shell(void) {
+    wchar_t win_dir[MAX_PATH] = { 0 };
+    wchar_t exe_path[MAX_PATH + 32] = L"explorer.exe";
+    if (GetWindowsDirectoryW(win_dir, MAX_PATH) > 0) {
+        swprintf(exe_path, sizeof exe_path / sizeof exe_path[0], L"%ls\\explorer.exe", win_dir);
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNORMAL;
+
+    if (CreateProcessW(exe_path, NULL, NULL, NULL, FALSE,
+                       CREATE_NEW_PROCESS_GROUP, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+    HINSTANCE r = ShellExecuteW(NULL, L"open", exe_path, NULL, NULL, SW_SHOWNORMAL);
+    return (INT_PTR)r > 32;
+}
+
+static bool execute_icon_thumb_cache(repair_service *s, char *err_out, size_t err_cap) {
+    wchar_t local_app[MAX_PATH] = { 0 };
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        snprintf(err_out, err_cap, "Could not resolve %%LOCALAPPDATA%% folder.");
+        output_printf(s, "\x1b[31m%s\x1b[0m\n", err_out);
+        return false;
+    }
+
+    output_printf(s, "Step 1/3: Stopping Windows Explorer (explorer.exe)…\n");
+    DWORD tk_code = 0;
+    (void)run_stream_command_ex(s, "taskkill.exe /F /IM explorer.exe", 8000, NULL, &tk_code);
+    for (int i = 0; i < 6 && !is_job_cancelled(s); ++i) {
+        Sleep(100);
+    }
+
+    size_t deleted = 0;
+    size_t locked = 0;
+    if (!is_job_cancelled(s)) {
+        output_printf(s, "Step 2/3: Removing icon and thumbnail cache database files…\n");
+
+        wchar_t legacy_db[MAX_PATH + 64];
+        swprintf(legacy_db, sizeof legacy_db / sizeof legacy_db[0],
+                 L"%ls\\IconCache.db", local_app);
+        if (GetFileAttributesW(legacy_db) != INVALID_FILE_ATTRIBUTES) {
+            if (delete_single_file_w(legacy_db)) deleted++;
+            else locked++;
+        }
+
+        wchar_t exp_dir[MAX_PATH + 64];
+        swprintf(exp_dir, sizeof exp_dir / sizeof exp_dir[0],
+                 L"%ls\\Microsoft\\Windows\\Explorer", local_app);
+        delete_files_matching_w(s, exp_dir, L"iconcache_*.db", &deleted, &locked);
+        delete_files_matching_w(s, exp_dir, L"thumbcache_*.db", &deleted, &locked);
+
+        output_printf(s, "  [ok] Deleted %zu cache file(s)%s",
+                      deleted, locked > 0 ? "" : ".\n");
+        if (locked > 0) {
+            output_printf(s, " (%zu file(s) still locked by another process).\n", locked);
+        }
+    }
+
+    /* Always restart Explorer so the desktop and taskbar come back cleanly. */
+    output_printf(s, "Step 3/3: Restarting Windows Explorer…\n");
+    bool restarted = launch_explorer_shell();
+    if (restarted) {
+        output_printf(s, "\x1b[32m  [ok] Started explorer.exe.\x1b[0m\n");
+    } else {
+        output_printf(s, "\x1b[31m  [err] Could not restart explorer.exe automatically.\x1b[0m\n");
+    }
+
+    if (is_job_cancelled(s)) {
+        snprintf(err_out, err_cap, "Icon & thumbnail cache rebuild cancelled (Explorer restarted).");
+        return false;
+    }
+    if (!restarted) {
+        snprintf(err_out, err_cap, "Could not restart explorer.exe.");
+        return false;
+    }
+    return true;
+}
+
+static bool execute_print_spooler_reset(repair_service *s, char *err_out, size_t err_cap) {
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) {
+        snprintf(err_out, err_cap, "Could not open Service Control Manager (Administrator required).");
+        output_printf(s, "\x1b[31m%s\x1b[0m\n", err_out);
+        return false;
+    }
+
+    output_printf(s, "Step 1/3: Stopping Print Spooler service…\n");
+    bool stopped = scm_stop_service(s, scm, L"Spooler", "Print Spooler (Spooler)");
+
+    size_t deleted = 0;
+    size_t locked = 0;
+    if (!is_job_cancelled(s)) {
+        output_printf(s, "Step 2/3: Clearing stuck print job files in System32\\spool\\PRINTERS…\n");
+        wchar_t sys_dir[MAX_PATH] = { 0 };
+        if (GetSystemDirectoryW(sys_dir, MAX_PATH) > 0) {
+            wchar_t printers_dir[MAX_PATH + 64];
+            swprintf(printers_dir, sizeof printers_dir / sizeof printers_dir[0],
+                     L"%ls\\spool\\PRINTERS", sys_dir);
+            DWORD attrs = GetFileAttributesW(printers_dir);
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                delete_files_matching_w(s, printers_dir, L"*", &deleted, &locked);
+                output_printf(s, "  [ok] Removed %zu spool file(s)%s",
+                              deleted, locked > 0 ? "" : ".\n");
+                if (locked > 0) {
+                    output_printf(s, " (%zu file(s) could not be removed).\n", locked);
+                }
+            } else {
+                output_printf(s, "  [skip] Spool PRINTERS directory not found.\n");
+            }
+        }
+    }
+
+    output_printf(s, "Step 3/3: Restarting Print Spooler service…\n");
+    bool started = scm_start_service(s, scm, L"Spooler", "Print Spooler (Spooler)");
+    CloseServiceHandle(scm);
+
+    if (is_job_cancelled(s)) {
+        snprintf(err_out, err_cap, "Print Spooler reset cancelled (service restored).");
+        return false;
+    }
+    if (!stopped && locked > 0) {
+        snprintf(err_out, err_cap, "Print Spooler could not be stopped and some queue files remain locked.");
+        return false;
+    }
+    if (!started) {
+        snprintf(err_out, err_cap, "Cleared spooler queue, but Print Spooler service failed to restart.");
+        return false;
+    }
+    return true;
+}
+
+static bool scm_wait_service_running(repair_service *s, SC_HANDLE scm, const wchar_t *svc_name,
+                                     DWORD timeout_ms) {
+    SC_HANDLE h = OpenServiceW(scm, svc_name, SERVICE_QUERY_STATUS);
+    if (!h) return false;
+    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
+    bool running = false;
+    while (GetTickCount64() < deadline) {
+        if (is_job_cancelled(s)) break;
+        SERVICE_STATUS_PROCESS ssp;
+        DWORD needed = 0;
+        if (!QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof ssp, &needed)) {
+            break;
+        }
+        if (ssp.dwCurrentState == SERVICE_RUNNING) {
+            running = true;
+            break;
+        }
+        if (ssp.dwCurrentState != SERVICE_START_PENDING) break;
+        Sleep(150);
+    }
+    CloseServiceHandle(h);
+    return running;
+}
+
+static bool execute_store_cache_reset(repair_service *s, char *err_out, size_t err_cap) {
+    bool any_action_ok = false;
+
+    output_printf(s, "Step 1/3: Clearing Microsoft Store LocalCache folder…\n");
+    wchar_t local_app[MAX_PATH] = { 0 };
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        wchar_t store_cache[MAX_PATH + 96];
+        swprintf(store_cache, sizeof store_cache / sizeof store_cache[0],
+                 L"%ls\\Packages\\Microsoft.WindowsStore_8wekyb3d8bbwe\\LocalCache", local_app);
+        DWORD attrs = GetFileAttributesW(store_cache);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            size_t deleted = 0, locked = 0;
+            clear_dir_contents_recursive_w(s, store_cache, 6, &deleted, &locked);
+            output_printf(s, "  [ok] Cleared %zu Microsoft Store cache file(s)%s",
+                          deleted, locked > 0 ? "" : ".\n");
+            if (locked > 0) {
+                output_printf(s, " (%zu in use).\n", locked);
+            }
+            any_action_ok = true;
+        } else {
+            output_printf(s, "  [skip] Microsoft Store LocalCache folder not present.\n");
+        }
+    }
+
+    if (!is_job_cancelled(s)) {
+        output_printf(s, "Step 2/3: Running wsreset.exe (bounded 15s wait)…\n");
+        wchar_t wsreset_path[MAX_PATH] = { 0 };
+        if (SearchPathW(NULL, L"wsreset.exe", NULL, MAX_PATH, wsreset_path, NULL) > 0) {
+            bool timed_out = false;
+            DWORD ws_code = 0;
+            bool ws_ok = run_stream_command_ex(s, "wsreset.exe", 15000, &timed_out, &ws_code);
+            if (timed_out) {
+                output_printf(s, "  [ok] wsreset.exe cache flush wait limit reached; continuing.\n");
+                any_action_ok = true;
+            } else if (ws_ok) {
+                output_printf(s, "  [ok] wsreset.exe completed.\n");
+                any_action_ok = true;
+            } else if (!is_job_cancelled(s)) {
+                output_printf(s, "\x1b[33m  [warn] wsreset.exe exited with code %lu.\x1b[0m\n",
+                              (unsigned long)ws_code);
+            }
+        } else {
+            output_printf(s, "  [skip] wsreset.exe not installed on this Windows edition.\n");
+        }
+    }
+
+    if (!is_job_cancelled(s)) {
+        output_printf(s, "Step 3/3: Refreshing WinGet package sources…\n");
+        wchar_t winget_path[MAX_PATH] = { 0 };
+        bool has_winget = SearchPathW(NULL, L"winget.exe", NULL, MAX_PATH, winget_path, NULL) > 0;
+        if (!has_winget && n > 0 && n < MAX_PATH) {
+            swprintf(winget_path, sizeof winget_path / sizeof winget_path[0],
+                     L"%ls\\Microsoft\\WindowsApps\\winget.exe", local_app);
+            has_winget = GetFileAttributesW(winget_path) != INVALID_FILE_ATTRIBUTES;
+        }
+        if (has_winget) {
+            bool timed_out = false;
+            DWORD wg_code = 0;
+            bool wg_ok = run_stream_command_ex(s, "winget.exe source update", 45000,
+                                               &timed_out, &wg_code);
+            if (wg_ok) {
+                any_action_ok = true;
+            } else if (timed_out) {
+                output_printf(s, "\x1b[33m  [warn] winget source update timed out.\x1b[0m\n");
+            } else if (!is_job_cancelled(s)) {
+                output_printf(s, "\x1b[33m  [warn] winget source update exited with code %lu.\x1b[0m\n",
+                              (unsigned long)wg_code);
+            }
+        } else {
+            output_printf(s, "  [skip] winget.exe not detected.\n");
+        }
+    }
+
+    if (is_job_cancelled(s)) {
+        snprintf(err_out, err_cap, "Microsoft Store & WinGet cache reset cancelled.");
+        return false;
+    }
+    if (!any_action_ok) {
+        snprintf(err_out, err_cap, "Neither Microsoft Store cache nor WinGet could be refreshed.");
+        return false;
+    }
+    return true;
+}
+
+static bool execute_time_sync(repair_service *s, char *err_out, size_t err_cap) {
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) {
+        snprintf(err_out, err_cap, "Could not open Service Control Manager (Administrator required).");
+        output_printf(s, "\x1b[31m%s\x1b[0m\n", err_out);
+        return false;
+    }
+
+    output_printf(s, "Step 1/2: Ensuring Windows Time service (w32time) is running…\n");
+    bool started = scm_start_service(s, scm, L"w32time", "Windows Time (w32time)");
+    if (started && !is_job_cancelled(s)) {
+        (void)scm_wait_service_running(s, scm, L"w32time", 6000);
+    }
+    CloseServiceHandle(scm);
+
+    if (is_job_cancelled(s)) {
+        snprintf(err_out, err_cap, "Windows Time sync cancelled.");
+        return false;
+    }
+
+    output_printf(s, "Step 2/2: Forcing NTP clock resynchronization…\n");
+    DWORD code = 1;
+    bool ok = run_stream_command_ex(s, "w32tm.exe /resync /force", 30000, NULL, &code);
+    if (!ok && !is_job_cancelled(s)) {
+        snprintf(err_out, err_cap,
+                 "w32tm /resync /force exited with code %lu (check internet access or w32time config).",
+                 (unsigned long)code);
+    }
+    return ok;
+}
+
+static bool execute_chkdsk_check(repair_service *s, char *err_out, size_t err_cap) {
+    wchar_t wwin[MAX_PATH] = { 0 };
+    char drive[4] = "C:";
+    if (GetWindowsDirectoryW(wwin, MAX_PATH) >= 2 && wwin[1] == L':') {
+        drive[0] = (char)wwin[0];
+        drive[1] = ':';
+        drive[2] = '\0';
+    }
+
+    char cmd[128];
+    DWORD code = 1;
+
+    output_printf(s, "Step 1/2: Querying NTFS dirty bit on %s…\n", drive);
+    snprintf(cmd, sizeof cmd, "fsutil.exe dirty query %s", drive);
+    bool dirty_ok = run_stream_command(s, cmd, &code);
+    if (is_job_cancelled(s)) {
+        snprintf(err_out, err_cap, "System drive integrity check cancelled.");
+        return false;
+    }
+
+    output_printf(s, "\nStep 2/2: Running read-only CHKDSK verification on %s (no /f reboot forced)…\n", drive);
+    snprintf(cmd, sizeof cmd, "chkdsk.exe %s", drive);
+    bool chkdsk_ok = run_stream_command(s, cmd, &code);
+    if (is_job_cancelled(s)) {
+        snprintf(err_out, err_cap, "System drive integrity check cancelled.");
+        return false;
+    }
+    if (!chkdsk_ok) {
+        snprintf(err_out, err_cap,
+                 "chkdsk %s reported filesystem issues or exited with code %lu (see log).",
+                 drive, (unsigned long)code);
+        return false;
+    }
+    if (!dirty_ok) {
+        output_printf(s, "\x1b[33m  [warn] fsutil dirty query returned non-zero, but chkdsk completed cleanly.\x1b[0m\n");
     }
     return true;
 }
@@ -772,6 +1190,21 @@ static void execute_single_job(repair_service *s, repair_job *job) {
                 if (!ok) snprintf(err_msg, sizeof err_msg, "One or more network reset commands returned errors.");
                 break;
             }
+            case REPAIR_TASK_ICON_THUMB_CACHE:
+                ok = execute_icon_thumb_cache(s, err_msg, sizeof err_msg);
+                break;
+            case REPAIR_TASK_PRINT_SPOOLER:
+                ok = execute_print_spooler_reset(s, err_msg, sizeof err_msg);
+                break;
+            case REPAIR_TASK_STORE_CACHE:
+                ok = execute_store_cache_reset(s, err_msg, sizeof err_msg);
+                break;
+            case REPAIR_TASK_TIME_SYNC:
+                ok = execute_time_sync(s, err_msg, sizeof err_msg);
+                break;
+            case REPAIR_TASK_CHKDSK_CHECK:
+                ok = execute_chkdsk_check(s, err_msg, sizeof err_msg);
+                break;
             default:
                 snprintf(err_msg, sizeof err_msg, "Unsupported repair task.");
                 break;
@@ -803,6 +1236,17 @@ static void execute_single_job(repair_service *s, repair_job *job) {
     app_log_info("Repair: %s -> %s", job->name,
                  job->status == REPAIR_JOB_SUCCEEDED ? "OK"
                  : (job->status == REPAIR_JOB_CANCELLED ? "Cancelled" : job->error));
+
+    if (!cancelled) {
+        const char *detail = ok ? job->description : (job->error[0] ? job->error : job->description);
+        const char *undo_hint = "";
+        if (job->kind == REPAIR_JOB_CREATE_RP) {
+            undo_hint = ok ? "Delete from Repair -> Restore Points if no longer needed" : "";
+        } else if (job->kind == REPAIR_JOB_TASK && ok && job->recommends_reboot) {
+            undo_hint = "Restart Windows to finalize repair";
+        }
+        winkit_history_record("Repair", "repair", job->name, detail, undo_hint, ok);
+    }
 }
 
 /* ---------------- Worker Threads ---------------- */

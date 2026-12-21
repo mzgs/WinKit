@@ -260,6 +260,139 @@ static void test_json_roundtrip(void) {
     CHECK(intact.profile == FRESH_PROFILE_EVERYDAY);
 }
 
+static void test_extra_apps_and_capture(void) {
+    /* Custom extra WinGet package IDs + JSON round-trip */
+    fresh_plan plan;
+    fresh_plan_clear(&plan);
+    plan.install_apps = true;
+    CHECK(fresh_plan_add_extra_app(&plan, "junegunn.fzf"));
+    CHECK(fresh_plan_add_extra_app(&plan, "JUNEGUNN.FZF")); /* deduplicated */
+    CHECK(fresh_plan_add_extra_app(&plan, "Starship.Starship"));
+    CHECK(plan.extra_app_count == 2);
+    CHECK(fresh_plan_add_extra_app(&plan, "7zip.7zip")); /* maps into curated popular apps */
+    CHECK(plan.extra_app_count == 2);
+    CHECK(fresh_plan_count_selected_apps(&plan) == 3);
+    CHECK(fresh_plan_total_enabled_steps(&plan) == 1);
+    CHECK(fresh_plan_detect_profile(&plan) == FRESH_PROFILE_CUSTOM);
+
+    /* Invalid / system local IDs rejected */
+    CHECK(!fresh_plan_add_extra_app(&plan, NULL));
+    CHECK(!fresh_plan_add_extra_app(&plan, ""));
+    CHECK(!fresh_plan_add_extra_app(&plan, "--evil"));
+    CHECK(!fresh_plan_add_extra_app(&plan, "ARP\\Machine\\X64\\Local"));
+    CHECK(!fresh_plan_add_extra_app(&plan, "MSIX\\SomePkg"));
+
+    /* Pending counts include extra_app_ids */
+    winget_package_list installed;
+    winget_package_list_init(&installed);
+    winget_package ip1 = { .id = "junegunn.fzf", .name = "fzf", .source = "winget" };
+    winget_package_list_push(&installed, &ip1);
+    size_t app_need = 0, app_inst = 0;
+    fresh_plan_count_pending_packages(&plan, &installed, NULL, NULL, &app_need, &app_inst);
+    CHECK(app_inst == 1);
+    CHECK(app_need == 2);
+    winget_package_list_free(&installed);
+
+    /* JSON round-trip preserves extra_apps */
+    char *json = fresh_plan_to_json(&plan);
+    CHECK(json != NULL);
+    CHECK(strstr(json, "\"extra_apps\"") != NULL);
+    CHECK(strstr(json, "junegunn.fzf") != NULL);
+    CHECK(strstr(json, "Starship.Starship") != NULL);
+
+    fresh_plan loaded;
+    fresh_plan_clear(&loaded);
+    size_t matched = 0;
+    CHECK(fresh_plan_from_json(json, &loaded, &matched));
+    CHECK(matched == 3);
+    CHECK(loaded.extra_app_count == 2);
+    CHECK(strcmp(loaded.extra_app_ids[0], "junegunn.fzf") == 0);
+    CHECK(strcmp(loaded.extra_app_ids[1], "Starship.Starship") == 0);
+    CHECK(loaded.profile == FRESH_PROFILE_CUSTOM);
+    free(json);
+
+    /* Remove & clear extra apps */
+    CHECK(fresh_plan_remove_extra_app(&loaded, 0));
+    CHECK(loaded.extra_app_count == 1);
+    CHECK(strcmp(loaded.extra_app_ids[0], "Starship.Starship") == 0);
+    CHECK(!fresh_plan_remove_extra_app(&loaded, 5));
+    fresh_plan_clear_extra_apps(&loaded);
+    CHECK(loaded.extra_app_count == 0);
+
+    /* Legacy JSON plan without extra_apps stays 100% backward compatible */
+    const char *legacy_json =
+        "{\"version\":1,\"install_apps\":true,\"apps\":[\"7zip.7zip\"],\"create_restore_point\":true}";
+    CHECK(fresh_plan_from_json(legacy_json, &loaded, &matched));
+    CHECK(matched == 1);
+    CHECK(loaded.extra_app_count == 0);
+    CHECK(fresh_plan_count_selected_apps(&loaded) == 1);
+
+    /* Capture This PC from live installed apps + live tweaks snapshot */
+    winget_package_list sys_inst;
+    winget_package_list_init(&sys_inst);
+    const winget_package mock_pkgs[] = {
+        { .id = "Microsoft.VCRedist.2015+.x64", .name = "VC++ x64", .source = "winget" },
+        { .id = "Microsoft.DotNet.DesktopRuntime.8", .name = ".NET 8", .source = "winget" },
+        { .id = "7zip.7zip", .name = "7-Zip", .source = "winget" },
+        { .id = "Mozilla.Firefox", .name = "Firefox", .source = "winget" },
+        { .id = "Microsoft.VisualStudioCode", .name = "VS Code", .source = "winget" },
+        { .id = "junegunn.fzf", .name = "fzf", .source = "winget" },
+        { .id = "Starship.Starship", .name = "Starship", .source = "winget" },
+        { .id = "Bitwarden.CLI", .name = "Bitwarden CLI", .source = "winget" },
+        /* Must be excluded from extra_app_ids: */
+        { .id = "Microsoft.Edge", .name = "Edge", .source = "winget" },
+        { .id = "Windows.Terminal.Preview", .name = "Terminal", .source = "winget" },
+        { .id = "mzgs.WinKit", .name = "WinKit", .source = "winget" },
+        { .id = "ARP\\Machine\\X64\\LocalTool", .name = "Local Tool", .source = "" },
+        { .id = "MSIX\\SomeApp_1.0", .name = "Store App", .source = "" },
+    };
+    for (size_t i = 0; i < sizeof mock_pkgs / sizeof mock_pkgs[0]; ++i) {
+        winget_package_list_push(&sys_inst, &mock_pkgs[i]);
+    }
+
+    size_t total_tweaks = tweak_catalog_count();
+    tweak_state live_tweaks[TWEAK_MAX_ITEMS];
+    for (size_t i = 0; i < total_tweaks; ++i) {
+        const tweak_def *def = tweak_catalog_get(i);
+        live_tweaks[i] = (def && (def->presets & TWEAK_PRESET_GAMING) != 0)
+            ? TWEAK_STATE_APPLIED : TWEAK_STATE_DEFAULT;
+    }
+
+    fresh_plan captured;
+    fresh_plan_init_default(&captured);
+    size_t cap_count = fresh_plan_capture_from_system(&captured, &sys_inst, live_tweaks, total_tweaks);
+    CHECK(cap_count == 8); /* 2 runtimes + 3 popular + 3 extra */
+    CHECK(captured.profile == FRESH_PROFILE_CUSTOM);
+    CHECK(captured.install_runtimes);
+    CHECK(fresh_plan_count_selected_runtimes(&captured) == 2);
+    CHECK(captured.install_apps);
+    CHECK(captured.extra_app_count == 3);
+    CHECK(fresh_plan_count_selected_apps(&captured) == 6);
+    CHECK(captured.apply_tweaks);
+    CHECK((captured.tweak_presets & TWEAK_PRESET_GAMING) != 0);
+
+    /* Ensure excluded packages did not leak into extra_app_ids */
+    for (size_t i = 0; i < captured.extra_app_count; ++i) {
+        CHECK(!winkit_str_starts_with_ci(captured.extra_app_ids[i], "Microsoft."));
+        CHECK(!winkit_str_starts_with_ci(captured.extra_app_ids[i], "Windows."));
+        CHECK(!winkit_str_starts_with_ci(captured.extra_app_ids[i], "ARP\\"));
+        CHECK(!winkit_str_starts_with_ci(captured.extra_app_ids[i], "MSIX\\"));
+        CHECK(!winkit_str_eq_ci(captured.extra_app_ids[i], "mzgs.WinKit"));
+    }
+
+    /* Captured plan round-trips cleanly through JSON */
+    char *cap_json = fresh_plan_to_json(&captured);
+    CHECK(cap_json != NULL);
+    fresh_plan cap_reloaded;
+    fresh_plan_clear(&cap_reloaded);
+    CHECK(fresh_plan_from_json(cap_json, &cap_reloaded, &matched));
+    CHECK(matched == 8);
+    CHECK(cap_reloaded.extra_app_count == 3);
+    CHECK((cap_reloaded.tweak_presets & TWEAK_PRESET_GAMING) != 0);
+    free(cap_json);
+    winget_package_list_free(&sys_inst);
+}
+
 static void test_service_lifecycle(void) {
     fresh_service *svc = fresh_service_create(NULL);
     CHECK(svc != NULL);
@@ -275,6 +408,14 @@ static void test_service_lifecycle(void) {
     fresh_plan empty;
     fresh_plan_clear(&empty);
     CHECK(!fresh_service_start_run(svc, &empty));
+
+    /* Sync/headless runner rejects NULL and empty plans cleanly */
+    char sync_err[128] = "";
+    CHECK(!fresh_service_run_plan_sync(NULL, NULL, NULL, NULL, sync_err, sizeof sync_err));
+    CHECK(sync_err[0] != '\0');
+    sync_err[0] = '\0';
+    CHECK(!fresh_service_run_plan_sync(&empty, NULL, NULL, NULL, sync_err, sizeof sync_err));
+    CHECK(sync_err[0] != '\0');
 
     fresh_step_progress steps[FRESH_STEP_COUNT];
     CHECK(fresh_service_copy_steps(svc, steps, FRESH_STEP_COUNT) == FRESH_STEP_COUNT);
@@ -329,6 +470,22 @@ static void test_page_headless_render(void) {
     snprintf(inst.id, sizeof inst.id, "7zip.7zip");
     snprintf(inst.name, sizeof inst.name, "7-Zip");
     winget_package_list_push(&page.installed_apps, &inst);
+
+    winget_package inst2;
+    memset(&inst2, 0, sizeof inst2);
+    snprintf(inst2.id, sizeof inst2.id, "junegunn.fzf");
+    snprintf(inst2.name, sizeof inst2.name, "fzf");
+    snprintf(inst2.source, sizeof inst2.source, "winget");
+    winget_package_list_push(&page.installed_apps, &inst2);
+
+    /* Exercise Capture This PC with already-loaded snapshots & custom extra_app_ids rendering */
+    fresh_page_trigger_capture(&page, ui, NULL);
+    CHECK(page.last_captured_pc);
+    CHECK(page.plan.profile == FRESH_PROFILE_CUSTOM);
+    CHECK(page.plan.extra_app_count == 1);
+    CHECK(strcmp(page.plan.extra_app_ids[0], "junegunn.fzf") == 0);
+    fresh_plan_apply_profile(&page.plan, FRESH_PROFILE_EVERYDAY);
+    CHECK(fresh_plan_add_extra_app(&page.plan, "junegunn.fzf"));
 
     CHECK(fresh_page_sidebar_badge(&page) == NULL);
 
@@ -415,6 +572,7 @@ int main(void) {
     test_profiles_and_runtimes();
     test_matching_counts();
     test_json_roundtrip();
+    test_extra_apps_and_capture();
     test_service_lifecycle();
     test_page_headless_render();
 

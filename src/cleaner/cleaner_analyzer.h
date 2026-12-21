@@ -135,7 +135,9 @@ bool cleaner_is_safe_recycle_path(const char *path);
 /* Enumerate fixed local drives with free/used space. */
 size_t cleaner_enumerate_drives(cleaner_drive_info *out, size_t cap);
 
-/* Resolve common quick-access folders (User Profile, Downloads, AppData, Temp). */
+/* Resolve common quick-access folders:
+ * 0=User Profile, 1=Downloads, 2=AppData, 3=Program Files,
+ * 4=Documents, 5=Pictures, 6=Desktop. */
 bool cleaner_get_quick_folder(int kind, char *label_out, size_t label_cap,
                               char *path_out, size_t path_cap);
 
@@ -182,6 +184,10 @@ bool cleaner_analyzer_service_recycle(cleaner_analyzer_service *svc,
                                       int parent_node_index,
                                       uint64_t known_size_bytes,
                                       char *err_out, size_t err_cap);
+
+/* Move a single file or directory to the Windows Recycle Bin (FOF_ALLOWUNDO).
+ * Enforces cleaner_is_safe_recycle_path() before touching the filesystem. */
+bool cleaner_send_to_recycle_bin(const char *full_path, char *err_out, size_t err_cap);
 
 /* Reveal a file or folder in Windows Explorer (selects files, opens folders). */
 bool cleaner_analyzer_reveal_in_explorer(const char *path, bool is_dir);

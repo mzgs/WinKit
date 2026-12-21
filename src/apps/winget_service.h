@@ -17,6 +17,8 @@ typedef enum {
     WINGET_JOB_INSTALL = 0,
     WINGET_JOB_UPGRADE,
     WINGET_JOB_UNINSTALL,
+    WINGET_JOB_PIN,
+    WINGET_JOB_UNPIN,
 } winget_job_kind;
 
 typedef enum {
@@ -95,6 +97,9 @@ bool winget_service_request_search(winget_service *svc, const char *query, const
 bool winget_service_enqueue(winget_service *svc, winget_job_kind kind,
                             const char *pkg_id, const char *name,
                             const char *source, bool silent, uint64_t *job_id_out);
+bool winget_service_pin_package(winget_service *svc, const char *pkg_id,
+                                const char *name, const char *source,
+                                bool pin, uint64_t *job_id_out);
 bool winget_service_cancel_current(winget_service *svc);
 void winget_service_cancel_all(winget_service *svc);
 bool winget_service_remove_job(winget_service *svc, uint64_t job_id);

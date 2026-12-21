@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "winkit_common.h"
 
 /* ---------------- Startup Entries ---------------- */
 
@@ -17,6 +18,9 @@ typedef enum {
     STARTUP_SRC_FOLDER_USER,
     STARTUP_SRC_FOLDER_COMMON,
     STARTUP_SRC_UWP,
+    STARTUP_SRC_WINLOGON,
+    STARTUP_SRC_IFEO,
+    STARTUP_SRC_BHO,
     STARTUP_SRC_COUNT,
 } startup_source;
 
@@ -37,6 +41,9 @@ typedef struct {
     bool needs_admin;
     bool target_missing;
     bool is_microsoft;
+    bool is_nonstandard;
+    winkit_sig_status sig_status;
+    char sig_signer[128];
 } startup_item;
 
 typedef struct {
@@ -74,6 +81,8 @@ typedef struct {
     bool highest_privileges;
     bool hidden;
     bool is_microsoft;
+    winkit_sig_status sig_status;
+    char sig_signer[128];
 } sched_task_item;
 
 typedef struct {
@@ -121,6 +130,8 @@ typedef struct {
     bool can_stop;
     bool is_microsoft;
     bool is_protected;
+    winkit_sig_status sig_status;
+    char sig_signer[128];
 } win_service_item;
 
 typedef struct {
@@ -149,6 +160,11 @@ typedef struct {
     bool is_microsoft;
     bool is_system_critical;
     bool is_self;
+    uint32_t priority_class;
+    uint64_t affinity_mask;
+    uint64_t system_affinity_mask;
+    winkit_sig_status sig_status;
+    char sig_signer[128];
 } win_process_item;
 
 typedef struct {
@@ -186,6 +202,13 @@ const char *startup_source_short_label(startup_source src);
 bool startup_source_is_machine(startup_source src);
 bool startup_source_is_registry(startup_source src);
 bool startup_source_is_folder(startup_source src);
+bool startup_source_is_advanced_autorun(startup_source src);
+
+/* Returns true if a Winlogon Userinit or Shell value deviates from standard Windows defaults. */
+bool startup_winlogon_is_nonstandard(const char *value_name, const char *value_data);
+
+/* Returns true if status represents an unsigned or invalid digital signature. */
+bool startup_sig_is_unsigned(winkit_sig_status status);
 
 const char *sched_state_label(sched_task_state st);
 const char *win_service_state_label(win_service_state st);
@@ -222,6 +245,31 @@ void startup_format_cpu_percent(float pct, bool valid, char *out, size_t cap);
 
 /* Format a concise CPU time label (e.g. "0.4 s", "1m 12s", "2h 05m"). */
 void startup_format_cpu_time(uint64_t ms, char *out, size_t cap);
+
+/* Process priority class labels, validation, and UI index mapping. */
+const char *startup_priority_class_label(uint32_t priority_class);
+bool startup_priority_class_is_allowed(uint32_t priority_class);
+int startup_priority_class_to_index(uint32_t priority_class);
+uint32_t startup_index_to_priority_class(int index);
+
+/* CPU affinity mask validation and concise display helpers. */
+bool startup_affinity_mask_is_valid(uint64_t requested_mask, uint64_t system_mask);
+uint32_t startup_affinity_mask_count_cores(uint64_t mask);
+void startup_format_affinity_mask(uint64_t proc_mask, uint64_t sys_mask, char *out, size_t cap);
+
+/* Flat process snapshot entry for pure descendant PID tree collection. */
+typedef struct {
+    uint32_t pid;
+    uint32_t parent_pid;
+    char name[160];
+} startup_pid_node;
+
+/* Collect root_pid and all descendant PIDs in children-first (bottom-up) order.
+ * Skips PID 0, PID 4, self_pid, and critical system processes, and breaks any cycles.
+ * Returns count written into out_pids (0 if root_pid is missing, critical, or self_pid). */
+size_t startup_collect_descendant_pids(const startup_pid_node *nodes, size_t node_count,
+                                       uint32_t root_pid, uint32_t self_pid,
+                                       uint32_t *out_pids, size_t out_cap);
 
 /* Export snapshot of all loaded lists as formatted JSON (caller frees returned string). */
 char *startup_export_snapshot_json(const startup_item_list *startups,

@@ -5,6 +5,7 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include "cleaner_analyzer.h"
 #include "cleaner_model.h"
 #include "app_log.h"
@@ -313,6 +314,36 @@ bool cleaner_get_quick_folder(int kind, char *label_out, size_t label_cap,
         label = "Program Files";
         if (GetEnvironmentVariableW(L"ProgramFiles", wbuf, CLEANER_ANALYZER_PATH_MAX) > 0) {
             wide_to_utf8(wbuf, raw, sizeof raw);
+        }
+        break;
+    case 4: /* Documents */
+        label = "Documents";
+        if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, SHGFP_TYPE_CURRENT, wbuf)) && wbuf[0]) {
+            wide_to_utf8(wbuf, raw, sizeof raw);
+        } else if (GetEnvironmentVariableW(L"USERPROFILE", wbuf, CLEANER_ANALYZER_PATH_MAX) > 0) {
+            char prof[CLEANER_ANALYZER_PATH_MAX] = { 0 };
+            wide_to_utf8(wbuf, prof, sizeof prof);
+            join_path_utf8(prof, "Documents", raw, sizeof raw);
+        }
+        break;
+    case 5: /* Pictures */
+        label = "Pictures";
+        if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_MYPICTURES, NULL, SHGFP_TYPE_CURRENT, wbuf)) && wbuf[0]) {
+            wide_to_utf8(wbuf, raw, sizeof raw);
+        } else if (GetEnvironmentVariableW(L"USERPROFILE", wbuf, CLEANER_ANALYZER_PATH_MAX) > 0) {
+            char prof[CLEANER_ANALYZER_PATH_MAX] = { 0 };
+            wide_to_utf8(wbuf, prof, sizeof prof);
+            join_path_utf8(prof, "Pictures", raw, sizeof raw);
+        }
+        break;
+    case 6: /* Desktop */
+        label = "Desktop";
+        if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, SHGFP_TYPE_CURRENT, wbuf)) && wbuf[0]) {
+            wide_to_utf8(wbuf, raw, sizeof raw);
+        } else if (GetEnvironmentVariableW(L"USERPROFILE", wbuf, CLEANER_ANALYZER_PATH_MAX) > 0) {
+            char prof[CLEANER_ANALYZER_PATH_MAX] = { 0 };
+            wide_to_utf8(wbuf, prof, sizeof prof);
+            join_path_utf8(prof, "Desktop", raw, sizeof raw);
         }
         break;
     default:
@@ -773,7 +804,7 @@ bool cleaner_analyzer_reveal_in_explorer(const char *path, bool is_dir) {
     return ok;
 }
 
-static bool send_to_recycle_bin(const char *full_path, char *err_out, size_t err_cap) {
+bool cleaner_send_to_recycle_bin(const char *full_path, char *err_out, size_t err_cap) {
     if (err_out && err_cap > 0) err_out[0] = '\0';
     if (!cleaner_is_safe_recycle_path(full_path)) {
         if (err_out && err_cap > 0) {
@@ -1212,7 +1243,7 @@ bool cleaner_analyzer_service_recycle(cleaner_analyzer_service *svc,
                                       uint64_t known_size_bytes,
                                       char *err_out, size_t err_cap) {
     if (!svc || !full_path || !full_path[0]) return false;
-    if (!send_to_recycle_bin(full_path, err_out, err_cap)) return false;
+    if (!cleaner_send_to_recycle_bin(full_path, err_out, err_cap)) return false;
 
     lock_an(svc);
     if (svc->scan_loaded && svc->tree.nodes) {

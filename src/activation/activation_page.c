@@ -263,6 +263,64 @@ static void draw_license_card(activation_page_state *page, cui_ctx *ui,
                      .size = 12, .color = CUI_COLOR_TEXT_MUTED);
         }
 
+        if (lic->has_oem_key && lic->oem_product_key[0]) {
+            char masked[36];
+            if (!activation_mask_product_key(lic->oem_product_key, masked, sizeof masked)) {
+                snprintf(masked, sizeof masked, "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX");
+            }
+            const char *shown_key = page->oem_key_revealed ? lic->oem_product_key : masked;
+            bool is_unlicensed = page->status.status_loaded &&
+                                 lic->status != ACTIVATION_LICENSE_LICENSED;
+
+            cui_separator(ui);
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+                cui_icon(ui, CUI_ICON_CPU, 14, CUI_COLOR_TEXT_SECONDARY);
+                cui_text(ui, "OEM Motherboard Key (ACPI MSDM):", .size = 11.5f,
+                         .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                cui_text(ui, shown_key, .font = CUI_FONT_MONO, .size = 11.5f,
+                         .selectable = page->oem_key_revealed, .nowrap = true);
+                cui_spacer(ui);
+
+                if (cui_button(ui, page->oem_key_revealed ? "Hide###act-oem-vis" : "Reveal###act-oem-vis",
+                               .icon = page->oem_key_revealed ? CUI_ICON_EYE_OFF : CUI_ICON_EYE,
+                               .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                               .tooltip = page->oem_key_revealed
+                                   ? "Hide embedded OEM product key"
+                                   : "Reveal embedded OEM product key")) {
+                    page->oem_key_revealed = !page->oem_key_revealed;
+                }
+
+                if (cui_button(ui, "Copy Key###act-oem-copy",
+                               .icon = CUI_ICON_COPY,
+                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                               .tooltip = "Copy embedded OEM product key to clipboard")) {
+                    cui_clipboard_set(ui, lic->oem_product_key);
+                    if (chrome) {
+                        app_chrome_notify(chrome, ui, "OEM product key copied to clipboard.",
+                                          CUI_TONE_SUCCESS);
+                    }
+                }
+
+                if (is_unlicensed) {
+                    if (cui_button(ui, "Install This OEM Key###act-oem-install",
+                                   .icon = CUI_ICON_CHECK,
+                                   .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
+                                   .disabled = busy || !page->status.is_admin,
+                                   .tooltip = page->status.is_admin
+                                       ? "Install motherboard OEM key via slmgr /ipk"
+                                       : "Restart WinKit as Administrator to install a product key")) {
+                        char norm[32];
+                        if (activation_validate_product_key(lic->oem_product_key, norm, sizeof norm)) {
+                            char args[64];
+                            snprintf(args, sizeof args, "/ipk %s", norm);
+                            trigger_run_slmgr(page, "Install OEM Product Key (slmgr /ipk)",
+                                              args, true, ui, chrome);
+                        }
+                    }
+                }
+            }
+        }
+
         if (page->key_panel_open) {
             cui_separator(ui);
             cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {

@@ -11,7 +11,19 @@
 enum {
     DISK_TAB_DRIVES = 0,
     DISK_TAB_WIPER,
+    DISK_TAB_HEALTH,
     DISK_TAB_COUNT,
+};
+
+enum {
+    DISK_HEALTH_VIEW_SMART = 0,
+    DISK_HEALTH_VIEW_BENCH,
+    DISK_HEALTH_VIEW_USB,
+    DISK_HEALTH_VIEW_COUNT,
+};
+
+enum {
+    DISK_SMART_MAX_CACHED = 32,
 };
 
 typedef struct {
@@ -83,6 +95,25 @@ typedef struct {
     bool last_result_cancelled;
     char last_result_summary[320];
     char last_result_error[256];
+
+    /* Health & Tests tab: S.M.A.R.T., Speed Benchmark, Fake USB Tester */
+    int health_subview;                  /* DISK_HEALTH_VIEW_* */
+    int smart_selected_disk_index;       /* PhysicalDrive index or -1 */
+    uint64_t synced_smart_gen;
+    size_t smart_count;
+    disk_smart_info smart_items[DISK_SMART_MAX_CACHED];
+
+    char bench_selected_volume[16];      /* e.g. "C:\\" */
+    int bench_size_preset;               /* DISK_BENCH_SIZE_* */
+    uint64_t synced_bench_gen;
+    bool has_bench_result;
+    disk_bench_result bench_result;
+
+    char usb_test_selected_volume[16];   /* e.g. "E:\\" */
+    int usb_test_mode;                   /* DISK_USB_TEST_* */
+    uint64_t synced_usb_test_gen;
+    bool has_usb_test_result;
+    disk_usb_test_result usb_test_result;
 
     char badge_buf[24];
 

@@ -17,6 +17,7 @@
 #include "app_log.h"
 #include "platform.h"
 #include "winkit_common.h"
+#include "winkit_history.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -45,6 +46,8 @@ struct disk_service {
     HANDLE th_wipe;
     HANDLE ev_virus;
     HANDLE th_virus;
+    HANDLE ev_bench;
+    HANDLE th_bench;
 
     /* Scan state */
     bool scan_requested;
@@ -52,6 +55,46 @@ struct disk_service {
     bool scan_loaded;
     uint64_t generation;
     disk_inventory inventory;
+
+    /* S.M.A.R.T. health state */
+    bool smart_requested;
+    bool smart_busy;
+    bool smart_loaded;
+    uint64_t smart_generation;
+    disk_smart_info *smart_items;
+    size_t smart_count;
+
+    /* Speed Benchmark state */
+    bool bench_requested;
+    disk_bench_request bench_req;
+    bool bench_active;
+    bool bench_cancelling;
+    volatile bool bench_cancel_flag;
+    char bench_target[16];
+    char bench_phase[96];
+    float bench_progress;
+    double bench_live_mbps;
+    uint64_t bench_generation;
+    bool has_bench_result;
+    disk_bench_result bench_result;
+
+    /* Fake USB Capacity Test state */
+    bool usb_test_requested;
+    disk_usb_test_request usb_test_req;
+    bool usb_test_active;
+    bool usb_test_cancelling;
+    volatile bool usb_test_cancel_flag;
+    disk_usb_test_mode usb_test_mode;
+    char usb_test_target[16];
+    char usb_test_phase[96];
+    float usb_test_progress;
+    uint64_t usb_test_bytes_done;
+    uint64_t usb_test_bytes_total;
+    double usb_test_speed_bps;
+    double usb_test_eta_seconds;
+    uint64_t usb_test_generation;
+    bool has_usb_test_result;
+    disk_usb_test_result usb_test_result;
 
     /* Active wipe / fix state */
     bool wipe_requested;
@@ -1646,35 +1689,86 @@ static void set_wipe_phase(disk_service *s, const char *phase) {
 
 /* ---------------- Worker Threads ---------------- */
 
+typedef struct {
+    int disk_index;
+    char bus_type[32];
+} smart_target_entry;
+
 static DWORD WINAPI scan_thread_proc(LPVOID param) {
     disk_service *s = (disk_service *)param;
-    for (;;) {
+    bool running = true;
+    while (running) {
         WaitForSingleObject(s->ev_scan, INFINITE);
 
-        lock_svc(s);
-        if (s->shutdown) {
+        for (;;) {
+            lock_svc(s);
+            if (s->shutdown) {
+                running = false;
+                unlock_svc(s);
+                break;
+            }
+            if (s->scan_requested) {
+                s->scan_requested = false;
+                s->scan_busy = true;
+                unlock_svc(s);
+
+                disk_inventory fresh;
+                disk_inventory_init(&fresh);
+                disk_enumerate_all(&fresh);
+
+                lock_svc(s);
+                disk_inventory_free(&s->inventory);
+                s->inventory = fresh;
+                s->scan_busy = false;
+                s->scan_loaded = true;
+                s->generation++;
+                s->smart_requested = true;
+                unlock_svc(s);
+                continue;
+            }
+            if (s->smart_requested) {
+                s->smart_requested = false;
+                s->smart_busy = true;
+                size_t cnt = s->inventory.drive_count;
+                smart_target_entry *targets = cnt > 0 ? calloc(cnt, sizeof *targets) : NULL;
+                if (targets) {
+                    for (size_t i = 0; i < cnt; ++i) {
+                        targets[i].disk_index = s->inventory.drives[i].disk_index;
+                        snprintf(targets[i].bus_type, sizeof targets[i].bus_type, "%s",
+                                 s->inventory.drives[i].bus_type);
+                    }
+                } else {
+                    cnt = 0;
+                }
+                unlock_svc(s);
+
+                disk_smart_info *results = cnt > 0 ? calloc(cnt, sizeof *results) : NULL;
+                size_t res_count = 0;
+                if (results && targets) {
+                    for (size_t i = 0; i < cnt; ++i) {
+                        lock_svc(s);
+                        bool stop = s->shutdown;
+                        unlock_svc(s);
+                        if (stop) break;
+                        disk_smart_query_drive(targets[i].disk_index, targets[i].bus_type, &results[res_count]);
+                        res_count++;
+                    }
+                }
+                free(targets);
+
+                lock_svc(s);
+                free(s->smart_items);
+                s->smart_items = results;
+                s->smart_count = results ? res_count : 0;
+                s->smart_busy = false;
+                s->smart_loaded = true;
+                s->smart_generation++;
+                unlock_svc(s);
+                continue;
+            }
             unlock_svc(s);
             break;
         }
-        if (!s->scan_requested) {
-            unlock_svc(s);
-            continue;
-        }
-        s->scan_requested = false;
-        s->scan_busy = true;
-        unlock_svc(s);
-
-        disk_inventory fresh;
-        disk_inventory_init(&fresh);
-        disk_enumerate_all(&fresh);
-
-        lock_svc(s);
-        disk_inventory_free(&s->inventory);
-        s->inventory = fresh;
-        s->scan_busy = false;
-        s->scan_loaded = true;
-        s->generation++;
-        unlock_svc(s);
     }
     return 0;
 }
@@ -2205,6 +2299,151 @@ static DWORD WINAPI virus_thread_proc(LPVOID param) {
     return 0;
 }
 
+static void service_bench_progress_cb(const disk_bench_progress *p, void *user) {
+    disk_service *s = (disk_service *)user;
+    if (!s || !p) return;
+    lock_svc(s);
+    if (p->phase) snprintf(s->bench_phase, sizeof s->bench_phase, "%s", p->phase);
+    s->bench_progress = p->progress;
+    s->bench_live_mbps = p->speed_bps / (1024.0 * 1024.0);
+    unlock_svc(s);
+}
+
+static void service_usb_test_progress_cb(const disk_bench_progress *p, void *user) {
+    disk_service *s = (disk_service *)user;
+    if (!s || !p) return;
+    lock_svc(s);
+    if (p->phase) snprintf(s->usb_test_phase, sizeof s->usb_test_phase, "%s", p->phase);
+    s->usb_test_progress = p->progress;
+    s->usb_test_bytes_done = p->bytes_done;
+    s->usb_test_bytes_total = p->bytes_total;
+    s->usb_test_speed_bps = p->speed_bps;
+    s->usb_test_eta_seconds = p->eta_seconds;
+    unlock_svc(s);
+}
+
+static DWORD WINAPI bench_thread_proc(LPVOID param) {
+    disk_service *s = (disk_service *)param;
+    bool running = true;
+    while (running) {
+        WaitForSingleObject(s->ev_bench, INFINITE);
+
+        for (;;) {
+            lock_svc(s);
+            if (s->shutdown) {
+                running = false;
+                unlock_svc(s);
+                break;
+            }
+
+            if (s->bench_requested) {
+                disk_bench_request req = s->bench_req;
+                s->bench_requested = false;
+                s->bench_active = true;
+                s->bench_cancelling = false;
+                s->bench_cancel_flag = false;
+                snprintf(s->bench_target, sizeof s->bench_target, "%s", req.volume_root);
+                snprintf(s->bench_phase, sizeof s->bench_phase, "Preparing unbuffered benchmark…");
+                s->bench_progress = 0.0f;
+                s->bench_live_mbps = 0.0;
+                unlock_svc(s);
+
+                app_log_info("Starting disk speed benchmark on %s (%llu bytes)",
+                             req.volume_root, (unsigned long long)req.test_size_bytes);
+                disk_bench_result res;
+                bool ok = disk_bench_run_volume(req.volume_root, req.test_size_bytes,
+                                                &s->bench_cancel_flag,
+                                                service_bench_progress_cb, s, &res);
+
+                if (!res.cancelled) {
+                    const char *detail = res.completed ? res.summary
+                        : (res.error[0] ? res.error : "Benchmark failed");
+                    winkit_history_record("Disk Tools", "disk-tools",
+                                          "Disk Speed Benchmark", detail, "", res.completed);
+                }
+
+                disk_service_event ev;
+                memset(&ev, 0, sizeof ev);
+                ev.is_bench = true;
+                ev.succeeded = ok && res.completed;
+                ev.cancelled = res.cancelled;
+                ev.elapsed_seconds = res.elapsed_seconds;
+                snprintf(ev.target_label, sizeof ev.target_label, "%s", req.volume_root);
+                snprintf(ev.summary, sizeof ev.summary, "%s", res.summary);
+                snprintf(ev.error, sizeof ev.error, "%s", res.error);
+
+                lock_svc(s);
+                s->bench_result = res;
+                s->has_bench_result = true;
+                s->bench_active = false;
+                s->bench_cancelling = false;
+                s->bench_generation++;
+                event_push_locked(s, &ev);
+                unlock_svc(s);
+                continue;
+            }
+
+            if (s->usb_test_requested) {
+                disk_usb_test_request req = s->usb_test_req;
+                s->usb_test_requested = false;
+                s->usb_test_active = true;
+                s->usb_test_cancelling = false;
+                s->usb_test_cancel_flag = false;
+                s->usb_test_mode = req.mode;
+                snprintf(s->usb_test_target, sizeof s->usb_test_target, "%s", req.volume_root);
+                snprintf(s->usb_test_phase, sizeof s->usb_test_phase, "Preparing capacity test…");
+                s->usb_test_progress = 0.0f;
+                s->usb_test_bytes_done = 0;
+                s->usb_test_bytes_total = 0;
+                s->usb_test_speed_bps = 0.0;
+                s->usb_test_eta_seconds = -1.0;
+                unlock_svc(s);
+
+                app_log_info("Starting Fake USB Capacity Test on %s (mode=%d)",
+                             req.volume_root, (int)req.mode);
+                disk_usb_test_result res;
+                disk_usb_capacity_test_volume(req.volume_root, req.mode,
+                                              &s->usb_test_cancel_flag,
+                                              service_usb_test_progress_cb, s, &res);
+
+                if (res.verdict != DISK_USB_VERDICT_CANCELLED) {
+                    const char *detail = res.summary[0] ? res.summary
+                        : (res.error[0] ? res.error : "USB capacity test finished");
+                    winkit_history_record("Disk Tools", "disk-tools",
+                                          "Fake USB Capacity Test", detail, "",
+                                          res.verdict == DISK_USB_VERDICT_GENUINE);
+                }
+
+                disk_service_event ev;
+                memset(&ev, 0, sizeof ev);
+                ev.is_usb_test = true;
+                ev.usb_genuine = (res.verdict == DISK_USB_VERDICT_GENUINE);
+                ev.succeeded = (res.verdict == DISK_USB_VERDICT_GENUINE ||
+                                res.verdict == DISK_USB_VERDICT_FAKE_OR_FAULTY);
+                ev.cancelled = (res.verdict == DISK_USB_VERDICT_CANCELLED);
+                ev.elapsed_seconds = res.elapsed_seconds;
+                snprintf(ev.target_label, sizeof ev.target_label, "%s", req.volume_root);
+                snprintf(ev.summary, sizeof ev.summary, "%s", res.summary);
+                snprintf(ev.error, sizeof ev.error, "%s", res.error);
+
+                lock_svc(s);
+                s->usb_test_result = res;
+                s->has_usb_test_result = true;
+                s->usb_test_active = false;
+                s->usb_test_cancelling = false;
+                s->usb_test_generation++;
+                event_push_locked(s, &ev);
+                unlock_svc(s);
+                continue;
+            }
+
+            unlock_svc(s);
+            break;
+        }
+    }
+    return 0;
+}
+
 /* ---------------- Public Service API ---------------- */
 
 disk_service *disk_service_create(void) {
@@ -2221,7 +2460,8 @@ disk_service *disk_service_create(void) {
     s->ev_scan = CreateEventW(NULL, FALSE, FALSE, NULL);
     s->ev_wipe = CreateEventW(NULL, FALSE, FALSE, NULL);
     s->ev_virus = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!s->ev_scan || !s->ev_wipe || !s->ev_virus) {
+    s->ev_bench = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!s->ev_scan || !s->ev_wipe || !s->ev_virus || !s->ev_bench) {
         disk_service_destroy(s);
         return NULL;
     }
@@ -2229,7 +2469,8 @@ disk_service *disk_service_create(void) {
     s->th_scan = CreateThread(NULL, 0, scan_thread_proc, s, 0, NULL);
     s->th_wipe = CreateThread(NULL, 0, wipe_thread_proc, s, 0, NULL);
     s->th_virus = CreateThread(NULL, 0, virus_thread_proc, s, 0, NULL);
-    if (!s->th_scan || !s->th_wipe || !s->th_virus) {
+    s->th_bench = CreateThread(NULL, 0, bench_thread_proc, s, 0, NULL);
+    if (!s->th_scan || !s->th_wipe || !s->th_virus || !s->th_bench) {
         disk_service_destroy(s);
         return NULL;
     }
@@ -2242,11 +2483,14 @@ void disk_service_destroy(disk_service *s) {
     s->shutdown = true;
     s->wipe_cancel_flag = true;
     s->defender_cancel_flag = true;
+    s->bench_cancel_flag = true;
+    s->usb_test_cancel_flag = true;
     unlock_svc(s);
 
     if (s->ev_scan) SetEvent(s->ev_scan);
     if (s->ev_wipe) SetEvent(s->ev_wipe);
     if (s->ev_virus) SetEvent(s->ev_virus);
+    if (s->ev_bench) SetEvent(s->ev_bench);
 
     if (s->th_scan) {
         WaitForSingleObject(s->th_scan, 3000);
@@ -2260,10 +2504,16 @@ void disk_service_destroy(disk_service *s) {
         WaitForSingleObject(s->th_virus, 4000);
         CloseHandle(s->th_virus);
     }
+    if (s->th_bench) {
+        WaitForSingleObject(s->th_bench, 5000);
+        CloseHandle(s->th_bench);
+    }
     if (s->ev_scan) CloseHandle(s->ev_scan);
     if (s->ev_wipe) CloseHandle(s->ev_wipe);
     if (s->ev_virus) CloseHandle(s->ev_virus);
+    if (s->ev_bench) CloseHandle(s->ev_bench);
 
+    free(s->smart_items);
     free(s->virus_clean_req_sel);
     disk_virus_report_free(&s->virus_clean_req_report);
     disk_virus_report_free(&s->virus_report);
@@ -2315,6 +2565,27 @@ void disk_service_get_status(disk_service *s, disk_service_status *out) {
     out->defender_available = s->defender_available;
     out->virus_generation = s->virus_generation;
     out->defender_generation = s->defender_generation;
+    out->smart_busy = s->smart_busy || s->smart_requested;
+    out->smart_loaded = s->smart_loaded;
+    out->smart_generation = s->smart_generation;
+    out->bench_active = s->bench_active || s->bench_requested;
+    out->bench_cancelling = s->bench_cancelling;
+    snprintf(out->bench_target, sizeof out->bench_target, "%s", s->bench_target);
+    snprintf(out->bench_phase, sizeof out->bench_phase, "%s", s->bench_phase);
+    out->bench_progress = s->bench_progress;
+    out->bench_live_mbps = s->bench_live_mbps;
+    out->bench_generation = s->bench_generation;
+    out->usb_test_active = s->usb_test_active || s->usb_test_requested;
+    out->usb_test_cancelling = s->usb_test_cancelling;
+    out->usb_test_mode = s->usb_test_mode;
+    snprintf(out->usb_test_target, sizeof out->usb_test_target, "%s", s->usb_test_target);
+    snprintf(out->usb_test_phase, sizeof out->usb_test_phase, "%s", s->usb_test_phase);
+    out->usb_test_progress = s->usb_test_progress;
+    out->usb_test_bytes_done = s->usb_test_bytes_done;
+    out->usb_test_bytes_total = s->usb_test_bytes_total;
+    out->usb_test_speed_bps = s->usb_test_speed_bps;
+    out->usb_test_eta_seconds = s->usb_test_eta_seconds;
+    out->usb_test_generation = s->usb_test_generation;
     out->wipe_scope = s->wipe_scope;
     out->wipe_method = s->wipe_method;
     out->wipe_disk_index = s->wipe_disk_index;
@@ -2344,8 +2615,11 @@ bool disk_service_copy_inventory(disk_service *s, disk_inventory *out) {
 bool disk_service_is_busy(disk_service *s) {
     if (!s) return false;
     lock_svc(s);
-    bool busy = s->scan_busy || s->wipe_active || s->wipe_requested ||
+    bool busy = s->scan_busy || s->smart_busy || s->smart_requested ||
+                s->wipe_active || s->wipe_requested ||
                 s->fix_active || s->fix_requested ||
+                s->bench_active || s->bench_requested ||
+                s->usb_test_active || s->usb_test_requested ||
                 s->virus_scan_busy || s->virus_scan_requested ||
                 s->virus_clean_busy || s->virus_clean_requested ||
                 s->defender_busy || s->defender_requested;
@@ -2366,9 +2640,10 @@ bool disk_service_start_wipe(disk_service *s, const disk_wipe_request *req,
     }
 
     lock_svc(s);
-    if (s->wipe_active || s->wipe_requested || s->fix_active || s->fix_requested) {
+    if (s->wipe_active || s->wipe_requested || s->fix_active || s->fix_requested ||
+        s->bench_active || s->bench_requested || s->usb_test_active || s->usb_test_requested) {
         unlock_svc(s);
-        if (err && err_cap > 0) snprintf(err, err_cap, "Another disk operation is already in progress.");
+        if (err && err_cap > 0) snprintf(err, err_cap, "Another disk operation or test is already in progress.");
         return false;
     }
 
@@ -2446,9 +2721,10 @@ bool disk_service_start_fix_capacity(disk_service *s, const disk_fix_request *re
     }
 
     lock_svc(s);
-    if (s->wipe_active || s->wipe_requested || s->fix_active || s->fix_requested) {
+    if (s->wipe_active || s->wipe_requested || s->fix_active || s->fix_requested ||
+        s->bench_active || s->bench_requested || s->usb_test_active || s->usb_test_requested) {
         unlock_svc(s);
-        if (err && err_cap > 0) snprintf(err, err_cap, "Another disk operation is already in progress.");
+        if (err && err_cap > 0) snprintf(err, err_cap, "Another disk operation or test is already in progress.");
         return false;
     }
     if (!s->is_admin) {
@@ -2698,6 +2974,134 @@ bool disk_service_eject_disk(disk_service *s, int disk_index, const char *pnp_in
         snprintf(err, err_cap, "Could not eject Disk %d. Close any open folders or use Windows Safely Remove.", disk_index);
     }
     return ejected;
+}
+
+/* ---------------- S.M.A.R.T., Speed Benchmark & Fake USB Tester API ---------------- */
+
+void disk_service_request_smart_scan(disk_service *s) {
+    if (!s) return;
+    lock_svc(s);
+    if (!s->scan_loaded) s->scan_requested = true;
+    s->smart_requested = true;
+    unlock_svc(s);
+    SetEvent(s->ev_scan);
+}
+
+size_t disk_service_copy_smart_all(disk_service *s, disk_smart_info *out, size_t cap) {
+    if (!s || !out || cap == 0) return 0;
+    lock_svc(s);
+    size_t n = s->smart_count < cap ? s->smart_count : cap;
+    if (n > 0 && s->smart_items) {
+        memcpy(out, s->smart_items, n * sizeof *out);
+    } else {
+        n = 0;
+    }
+    unlock_svc(s);
+    return n;
+}
+
+bool disk_service_copy_smart_for_disk(disk_service *s, int disk_index, disk_smart_info *out) {
+    if (!s || !out || disk_index < 0) return false;
+    lock_svc(s);
+    bool found = false;
+    for (size_t i = 0; i < s->smart_count; ++i) {
+        if (s->smart_items && s->smart_items[i].disk_index == disk_index) {
+            *out = s->smart_items[i];
+            found = true;
+            break;
+        }
+    }
+    unlock_svc(s);
+    return found;
+}
+
+bool disk_service_start_benchmark(disk_service *s, const disk_bench_request *req,
+                                  char *err, size_t err_cap) {
+    if (err && err_cap > 0) err[0] = '\0';
+    if (!s || !req || !req->volume_root[0]) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "No target volume selected for speed benchmark.");
+        return false;
+    }
+    lock_svc(s);
+    if (s->wipe_active || s->wipe_requested || s->fix_active || s->fix_requested ||
+        s->bench_active || s->bench_requested || s->usb_test_active || s->usb_test_requested) {
+        unlock_svc(s);
+        if (err && err_cap > 0) snprintf(err, err_cap, "Another disk operation or test is already in progress.");
+        return false;
+    }
+    s->bench_req = *req;
+    if (s->bench_req.test_size_bytes == 0) {
+        s->bench_req.test_size_bytes = disk_bench_preset_bytes(DISK_BENCH_SIZE_128MB);
+    }
+    s->bench_requested = true;
+    s->bench_cancel_flag = false;
+    s->bench_cancelling = false;
+    unlock_svc(s);
+    SetEvent(s->ev_bench);
+    return true;
+}
+
+void disk_service_cancel_benchmark(disk_service *s) {
+    if (!s) return;
+    lock_svc(s);
+    if (s->bench_active || s->bench_requested) {
+        s->bench_cancel_flag = true;
+        s->bench_cancelling = true;
+        snprintf(s->bench_phase, sizeof s->bench_phase, "Cancelling & deleting temp file…");
+    }
+    unlock_svc(s);
+}
+
+bool disk_service_copy_bench_result(disk_service *s, disk_bench_result *out) {
+    if (!s || !out) return false;
+    lock_svc(s);
+    bool has = s->has_bench_result;
+    if (has) *out = s->bench_result;
+    unlock_svc(s);
+    return has;
+}
+
+bool disk_service_start_usb_test(disk_service *s, const disk_usb_test_request *req,
+                                 char *err, size_t err_cap) {
+    if (err && err_cap > 0) err[0] = '\0';
+    if (!s || !req || !req->volume_root[0]) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "No target volume selected for USB capacity test.");
+        return false;
+    }
+    lock_svc(s);
+    if (s->wipe_active || s->wipe_requested || s->fix_active || s->fix_requested ||
+        s->bench_active || s->bench_requested || s->usb_test_active || s->usb_test_requested) {
+        unlock_svc(s);
+        if (err && err_cap > 0) snprintf(err, err_cap, "Another disk operation or test is already in progress.");
+        return false;
+    }
+    s->usb_test_req = *req;
+    s->usb_test_requested = true;
+    s->usb_test_cancel_flag = false;
+    s->usb_test_cancelling = false;
+    unlock_svc(s);
+    SetEvent(s->ev_bench);
+    return true;
+}
+
+void disk_service_cancel_usb_test(disk_service *s) {
+    if (!s) return;
+    lock_svc(s);
+    if (s->usb_test_active || s->usb_test_requested) {
+        s->usb_test_cancel_flag = true;
+        s->usb_test_cancelling = true;
+        snprintf(s->usb_test_phase, sizeof s->usb_test_phase, "Cancelling & cleaning up temp folder…");
+    }
+    unlock_svc(s);
+}
+
+bool disk_service_copy_usb_test_result(disk_service *s, disk_usb_test_result *out) {
+    if (!s || !out) return false;
+    lock_svc(s);
+    bool has = s->has_usb_test_result;
+    if (has) *out = s->usb_test_result;
+    unlock_svc(s);
+    return has;
 }
 
 /* ---------------- Utility Launchers ---------------- */

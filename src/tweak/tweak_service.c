@@ -23,6 +23,7 @@
 #include "app_log.h"
 #include "platform.h"
 #include "winkit_common.h"
+#include "winkit_history.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1193,6 +1194,12 @@ static void run_apply_batch(tweak_service *s, const bool *mask, const bool *desi
 
     output_printf(s, "\x1b[32m==> %s\x1b[0m\n\n", ev.summary);
     app_log_info("Tweak: %s", ev.summary);
+    winkit_history_record("Tweak", "tweak",
+                          is_restore_backup ? "Restored tweak backup"
+                                            : (is_reinforce ? "Reinforced active tweaks" : "Applied Windows tweaks"),
+                          ev.summary,
+                          is_restore_backup ? "" : "Backup saved to tweak-backup.json",
+                          failed == 0);
 
     lock_svc(s);
     if (explorer_needed) s->explorer_restart_recommended = true;

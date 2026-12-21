@@ -132,4 +132,12 @@ bool fresh_service_copy_updates(fresh_service *svc, winget_package_list *dst);
 size_t fresh_service_drain_output(fresh_service *svc, char *out, size_t cap);
 bool fresh_service_pop_event(fresh_service *svc, fresh_run_event *out);
 
+/* Blocking/headless plan runner for CLI automation (e.g. --apply-plan <path.json>).
+ * Streams plain log lines to on_log (if non-NULL) and returns true on clean completion. */
+typedef void (*fresh_log_fn)(const char *line, void *user);
+bool fresh_service_run_plan_sync(const fresh_plan *plan,
+                                 const char *settings_dir,
+                                 fresh_log_fn on_log, void *user,
+                                 char *err, size_t err_cap);
+
 #endif

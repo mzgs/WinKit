@@ -337,7 +337,7 @@ static void dynamic_provider(app_palette_builder *builder, void *user) {
 
 static void flooding_provider(app_palette_builder *builder, void *user) {
     (void)user;
-    for (int i = 0; i < 200; ++i) {
+    for (int i = 0; i < APP_MAX_PALETTE_COMMANDS + 64; ++i) {
         char label[32];
         snprintf(label, sizeof label, "Item %d", i);
         (void)app_palette_add(builder, &(app_palette_command){

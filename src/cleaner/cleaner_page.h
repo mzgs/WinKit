@@ -7,11 +7,15 @@
 #include <stdint.h>
 #include "app_chrome.h"
 #include "cleaner_analyzer.h"
+#include "cleaner_dupes.h"
+#include "cleaner_leftovers.h"
 #include "cleaner_service.h"
 
 typedef enum {
     CLEANER_TAB_TARGETS = 0,
     CLEANER_TAB_ANALYZER,
+    CLEANER_TAB_DUPES,
+    CLEANER_TAB_LEFTOVERS,
     CLEANER_TAB_COUNT,
 } cleaner_tab;
 
@@ -89,6 +93,36 @@ typedef struct {
     int pending_recycle_node;
     uint64_t pending_recycle_size;
     bool pending_recycle_is_dir;
+
+    /* Duplicate File Finder state */
+    cleaner_dupes_service *dupes;
+    cleaner_dupes_status dupes_status;
+    uint64_t synced_dupes_gen;
+    cleaner_dupes_result dupes_result;
+    char dupes_root_path[CLEANER_DUPES_PATH_MAX];
+    int dupes_min_size_idx; /* 0=Any, 1=64 KB, 2=1 MB, 3=10 MB, 4=100 MB */
+    char dupes_extensions[CLEANER_DUPES_EXT_MAX];
+    char dupes_filter[128];
+    int dupes_page;
+    bool dupes_recycle_confirm_open;
+
+    /* Leftover AppData & Empty Folders state */
+    cleaner_leftovers_service *leftovers;
+    cleaner_leftovers_status leftovers_status;
+    uint64_t synced_leftovers_gen;
+    int leftover_mode; /* 0 = Orphaned AppData, 1 = Empty Folders */
+    cleaner_leftovers_result leftovers_appdata_res;
+    bool leftovers_appdata_loaded;
+    cleaner_leftovers_result leftovers_empty_res;
+    bool leftovers_empty_loaded;
+    char leftover_empty_root[CLEANER_LEFTOVERS_PATH_MAX];
+    char leftovers_filter[128];
+    cui_table_sort leftovers_appdata_sort;
+    cui_table_sort leftovers_empty_sort;
+    int *leftovers_view_indices;
+    bool *leftovers_view_sel;
+    size_t leftovers_view_cap;
+    bool leftovers_recycle_confirm_open;
 
     /* Sidebar badge text cache */
     char badge_buf[24];

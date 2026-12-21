@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include "app_chrome.h"
 #include "app_icons.h"
+#include "apps_leftovers.h"
 #include "winget_service.h"
 
 typedef enum {
@@ -30,6 +31,7 @@ typedef struct {
     cui_table_sort installed_sort;
 
     char updates_filter[128];
+    bool updates_hide_pinned;
     cui_table_sort updates_sort;
 
     char discover_query[WINGET_SEARCH_QUERY_MAX];
@@ -81,6 +83,7 @@ typedef struct {
     uint64_t upd_view_gen;
     size_t upd_view_src_count;
     char upd_view_filter[128];
+    bool upd_view_hide_pinned;
     cui_table_sort upd_view_sort;
     bool upd_view_valid;
 
@@ -104,6 +107,27 @@ typedef struct {
 
     /* Sidebar badge text cache */
     char badge_buf[16];
+
+    /* Export / Import JSON list workflow */
+    bool pending_export_dialog;
+    bool pending_import_dialog;
+    bool import_dialog_open;
+    winget_package_list import_candidates;
+    bool *import_sel;
+    size_t import_sel_cap;
+    size_t import_already_installed;
+    char import_source_path[520];
+
+    /* Deep Uninstall Leftover Scanner */
+    apps_leftover_scanner *leftovers;
+    apps_leftover_scanner_status leftover_status;
+    uint64_t synced_leftover_gen;
+    apps_leftover_list leftover_items;
+    bool leftover_sheet_open;
+    bool show_leftover_banner;
+    char last_uninstalled_name[WINGET_NAME_MAX];
+    char last_uninstalled_id[WINGET_ID_MAX];
+    int leftover_toast_handle;
 } apps_page_state;
 
 void apps_page_init(apps_page_state *page, bool screenshot_mode);
@@ -120,6 +144,10 @@ void apps_page_tick_background(apps_page_state *page, cui_ctx *ui, app_chrome *c
 
 /* Focus the active tab's search input on the next frame (e.g. Ctrl+F). */
 void apps_page_focus_search(apps_page_state *page);
+
+/* Export installed WinGet packages to JSON (Ctrl+S on Apps page) or import a JSON list. */
+void apps_page_trigger_export(apps_page_state *page, cui_ctx *ui, app_chrome *chrome);
+void apps_page_trigger_import(apps_page_state *page, cui_ctx *ui, app_chrome *chrome);
 
 /* Optional badge string for the Apps sidebar nav item (e.g. available update count), or NULL. */
 const char *apps_page_sidebar_badge(apps_page_state *page);

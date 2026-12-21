@@ -7,6 +7,7 @@
 #include "apps_page.h"
 #include "apps_popular.h"
 #include "winkit_common.h"
+#include "winkit_history.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +68,94 @@ static void bind_window_wakeup_if_ready(apps_page_state *page) {
     if (page->icons) {
         app_icons_set_wakeup(page->icons, win32_hwnd_wakeup, native);
     }
+    if (page->leftovers) {
+        apps_leftover_scanner_set_wakeup(page->leftovers, win32_hwnd_wakeup, native);
+    }
+}
+
+static bool apps_write_utf8_file(const char *path, const char *content) {
+    if (!path || !path[0] || !content) return false;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen <= 0) return false;
+    wchar_t *wpath = malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wpath) return false;
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
+
+    size_t tmp_cap = (size_t)wlen + 32;
+    wchar_t *wtmp = malloc(tmp_cap * sizeof(wchar_t));
+    if (!wtmp) {
+        free(wpath);
+        return false;
+    }
+    _snwprintf(wtmp, tmp_cap, L"%ls.%lu.tmp", wpath, (unsigned long)GetCurrentThreadId());
+
+    FILE *f = _wfopen(wtmp, L"wb");
+    if (!f) {
+        free(wtmp);
+        free(wpath);
+        return false;
+    }
+    size_t len = strlen(content);
+    size_t wrote = fwrite(content, 1, len, f);
+    fclose(f);
+
+    bool ok = false;
+    if (wrote == len) {
+        ok = MoveFileExW(wtmp, wpath, MOVEFILE_REPLACE_EXISTING) != 0;
+    }
+    if (!ok) DeleteFileW(wtmp);
+    free(wtmp);
+    free(wpath);
+    return ok;
+}
+
+static char *apps_read_utf8_file(const char *path) {
+    if (!path || !path[0]) return NULL;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t *wpath = malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wpath) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
+
+    FILE *f = _wfopen(wpath, L"rb");
+    free(wpath);
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long sz = ftell(f);
+    if (sz <= 0 || sz > 4 * 1024 * 1024) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[n] = '\0';
+    return buf;
+}
+
+static bool pkg_can_be_pinned(const winget_package *p) {
+    if (!p || !p->id[0]) return false;
+    if (winkit_str_starts_with_ci(p->id, "ARP\\") ||
+        winkit_str_starts_with_ci(p->id, "MSIX\\")) {
+        return false;
+    }
+    return p->source[0] != '\0' || p->is_pinned;
+}
+
+static void open_leftover_scan(apps_page_state *page, const char *name, const char *pkg_id) {
+    if (!page || !page->leftovers) return;
+    page->leftover_sheet_open = true;
+    page->show_leftover_banner = false;
+    apps_leftover_list_clear(&page->leftover_items);
+    apps_leftover_scanner_start_scan(page->leftovers, name, pkg_id);
 }
 
 static const winget_package *find_pkg_by_id(const winget_package_list *list, const char *id) {
@@ -103,6 +192,8 @@ static const char *active_job_badge_label(const winget_job *job) {
     case WINGET_JOB_INSTALL: return "Installing…";
     case WINGET_JOB_UPGRADE: return "Updating…";
     case WINGET_JOB_UNINSTALL: return "Removing…";
+    case WINGET_JOB_PIN: return "Pinning…";
+    case WINGET_JOB_UNPIN: return "Unpinning…";
     default: return "Working…";
     }
 }
@@ -112,6 +203,8 @@ static const char *job_kind_verb(winget_job_kind kind) {
     case WINGET_JOB_INSTALL: return "Install";
     case WINGET_JOB_UPGRADE: return "Update";
     case WINGET_JOB_UNINSTALL: return "Uninstall";
+    case WINGET_JOB_PIN: return "Pin";
+    case WINGET_JOB_UNPIN: return "Unpin";
     default: return "Task";
     }
 }
@@ -163,6 +256,17 @@ static bool enqueue_job(apps_page_state *page, winget_job_kind kind,
     }
     return winget_service_enqueue(page->service, kind, pkg_id, name, source,
                                   page->silent_mode, NULL);
+}
+
+static bool enqueue_pin_job(apps_page_state *page, const char *pkg_id,
+                            const char *name, const char *source, bool pin) {
+    if (!page->service) return false;
+    winget_service_status st;
+    winget_service_get_status(page->service, &st);
+    if (!st.queue_running && st.queued_count == 0) {
+        winget_service_clear_finished(page->service);
+    }
+    return winget_service_pin_package(page->service, pkg_id, name, source, pin, NULL);
 }
 
 static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *chrome) {
@@ -229,28 +333,47 @@ static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *c
     winget_job ev;
     while (winget_service_pop_event(page->service, &ev)) {
         if (ev.status == WINGET_JOB_SUCCEEDED) {
-            need_icon_refresh = true;
+            if (ev.kind != WINGET_JOB_PIN && ev.kind != WINGET_JOB_UNPIN) {
+                need_icon_refresh = true;
+            }
+            if (ev.kind == WINGET_JOB_UNINSTALL) {
+                snprintf(page->last_uninstalled_name, sizeof page->last_uninstalled_name, "%s", ev.name);
+                snprintf(page->last_uninstalled_id, sizeof page->last_uninstalled_id, "%s", ev.pkg_id);
+                page->show_leftover_banner = true;
+            }
         }
         if (!chrome || !ui) continue;
         char msg[256];
         if (ev.status == WINGET_JOB_SUCCEEDED) {
             const char *past = ev.kind == WINGET_JOB_INSTALL ? "Installed"
                              : ev.kind == WINGET_JOB_UPGRADE ? "Updated"
+                             : ev.kind == WINGET_JOB_PIN ? "Pinned"
+                             : ev.kind == WINGET_JOB_UNPIN ? "Unpinned"
                              : "Uninstalled";
             if (ev.error[0]) {
                 snprintf(msg, sizeof msg, "%s %s (%s)", past, ev.name, ev.error);
             } else {
                 snprintf(msg, sizeof msg, "%s %s.", past, ev.name);
             }
-            app_chrome_notify(chrome, ui, msg, CUI_TONE_SUCCESS);
+            if (ev.kind == WINGET_JOB_UNINSTALL) {
+                page->leftover_toast_handle = cui_toast(ui, msg,
+                                                        .tone = CUI_TONE_SUCCESS,
+                                                        .action = "Scan Leftovers",
+                                                        .duration = 8.0f);
+            } else {
+                app_chrome_notify(chrome, ui, msg, CUI_TONE_SUCCESS);
+            }
         } else if (ev.status == WINGET_JOB_CANCELLED) {
             snprintf(msg, sizeof msg, "Cancelled %s (%s).", ev.name, job_kind_verb(ev.kind));
             app_chrome_notify(chrome, ui, msg, CUI_TONE_WARNING);
         } else if (ev.status == WINGET_JOB_FAILED) {
+            const char *verb = ev.kind == WINGET_JOB_INSTALL ? "install"
+                             : ev.kind == WINGET_JOB_UPGRADE ? "update"
+                             : ev.kind == WINGET_JOB_PIN ? "pin"
+                             : ev.kind == WINGET_JOB_UNPIN ? "unpin"
+                             : "uninstall";
             snprintf(msg, sizeof msg, "Failed to %s %s: %s",
-                     ev.kind == WINGET_JOB_INSTALL ? "install"
-                     : ev.kind == WINGET_JOB_UPGRADE ? "update" : "uninstall",
-                     ev.name,
+                     verb, ev.name,
                      ev.error[0] ? ev.error : "Operation failed.");
             app_chrome_notify(chrome, ui, msg, CUI_TONE_DANGER);
         }
@@ -259,11 +382,69 @@ static void sync_service_state(apps_page_state *page, cui_ctx *ui, app_chrome *c
         app_icons_refresh_index(page->icons);
     }
 
+    if (ui && page->leftover_toast_handle > 0 &&
+        cui_toast_action_clicked(ui, page->leftover_toast_handle)) {
+        page->leftover_toast_handle = 0;
+        if (page->last_uninstalled_name[0] || page->last_uninstalled_id[0]) {
+            open_leftover_scan(page, page->last_uninstalled_name, page->last_uninstalled_id);
+        }
+    }
+
+    /* Sync async leftover scanner results & removal completion toasts. */
+    if (page->leftovers) {
+        apps_leftover_scanner_get_status(page->leftovers, &page->leftover_status);
+        if (page->leftover_status.generation != page->synced_leftover_gen) {
+            page->synced_leftover_gen = page->leftover_status.generation;
+            apps_leftover_list next_items;
+            apps_leftover_list_init(&next_items);
+            if (apps_leftover_scanner_copy_results(page->leftovers, &next_items)) {
+                /* Preserve user checkbox choices for items still present. */
+                for (size_t i = 0; i < next_items.count; ++i) {
+                    if (next_items.items[i].removed) continue;
+                    for (size_t j = 0; j < page->leftover_items.count; ++j) {
+                        if (page->leftover_items.items[j].kind == next_items.items[i].kind &&
+                            winkit_str_eq_ci(page->leftover_items.items[j].path, next_items.items[i].path)) {
+                            next_items.items[i].selected = page->leftover_items.items[j].selected;
+                            break;
+                        }
+                    }
+                }
+                apps_leftover_list_free(&page->leftover_items);
+                page->leftover_items = next_items;
+            } else {
+                apps_leftover_list_free(&next_items);
+            }
+        }
+
+        size_t rem_ok = 0, rem_fail = 0;
+        uint64_t rem_bytes = 0;
+        char rem_err[160] = "";
+        if (apps_leftover_scanner_pop_remove_event(page->leftovers, &rem_ok, &rem_fail,
+                                                   &rem_bytes, rem_err, sizeof rem_err)) {
+            if (chrome && ui) {
+                char msg[240];
+                char sz[32];
+                winkit_format_bytes(rem_bytes, WINKIT_BYTES_DEFAULT, sz, sizeof sz);
+                if (rem_fail == 0) {
+                    snprintf(msg, sizeof msg, "Removed %zu leftover %s (%s freed).",
+                             rem_ok, rem_ok == 1 ? "item" : "items", sz);
+                    app_chrome_notify(chrome, ui, msg, CUI_TONE_SUCCESS);
+                } else {
+                    snprintf(msg, sizeof msg, "Removed %zu leftover %s, %zu failed%s%s",
+                             rem_ok, rem_ok == 1 ? "item" : "items", rem_fail,
+                             rem_err[0] ? ": " : ".", rem_err);
+                    app_chrome_notify(chrome, ui, msg, CUI_TONE_WARNING);
+                }
+            }
+        }
+    }
+
     if (page->icons && ui) {
         app_icons_poll(page->icons, ui);
     }
 
-    if (ui && winget_service_is_busy(page->service)) {
+    if (ui && (winget_service_is_busy(page->service) ||
+               (page->leftovers && apps_leftover_scanner_is_busy(page->leftovers)))) {
         cui_request_wakeup(ui, page->wakeup_bound ? 0.25f : 0.08f);
     }
 }
@@ -279,9 +460,12 @@ void apps_page_init(apps_page_state *page, bool screenshot_mode) {
     winget_package_list_init(&page->installed);
     winget_package_list_init(&page->updates);
     winget_package_list_init(&page->search_results);
+    winget_package_list_init(&page->import_candidates);
+    apps_leftover_list_init(&page->leftover_items);
 
     page->service = winget_service_create();
     page->icons = app_icons_create(screenshot_mode);
+    page->leftovers = apps_leftover_scanner_create();
 }
 
 static void sort_view_indices(const winget_package_list *list, int *indices, size_t count,
@@ -348,6 +532,10 @@ void apps_page_configure_cache(apps_page_state *page, const char *cache_dir_utf8
 
 void apps_page_shutdown(apps_page_state *page) {
     if (!page) return;
+    if (page->leftovers) {
+        apps_leftover_scanner_destroy(page->leftovers);
+        page->leftovers = NULL;
+    }
     if (page->icons) {
         app_icons_destroy(page->icons);
         page->icons = NULL;
@@ -359,6 +547,9 @@ void apps_page_shutdown(apps_page_state *page) {
     winget_package_list_free(&page->installed);
     winget_package_list_free(&page->updates);
     winget_package_list_free(&page->search_results);
+    winget_package_list_free(&page->import_candidates);
+    apps_leftover_list_free(&page->leftover_items);
+    free(page->import_sel);
     free(page->installed_sel);
     free(page->updates_sel);
     free(page->inst_view_indices);
@@ -378,12 +569,145 @@ void apps_page_focus_search(apps_page_state *page) {
 
 const char *apps_page_sidebar_badge(apps_page_state *page) {
     if (!page || page->updates.count == 0) return NULL;
-    if (page->updates.count > 99) {
+    size_t active_updates = 0;
+    for (size_t i = 0; i < page->updates.count; ++i) {
+        if (!page->updates.items[i].is_pinned) active_updates++;
+    }
+    if (active_updates == 0) return NULL;
+    if (active_updates > 99) {
         snprintf(page->badge_buf, sizeof page->badge_buf, "99+");
     } else {
-        snprintf(page->badge_buf, sizeof page->badge_buf, "%zu", page->updates.count);
+        snprintf(page->badge_buf, sizeof page->badge_buf, "%zu", active_updates);
     }
     return page->badge_buf;
+}
+
+void apps_page_trigger_export(apps_page_state *page, cui_ctx *ui, app_chrome *chrome) {
+    if (!page || !ui) return;
+
+    size_t exportable = 0;
+    for (size_t i = 0; i < page->installed.count; ++i) {
+        const winget_package *p = &page->installed.items[i];
+        if (!winkit_str_starts_with_ci(p->id, "ARP\\") &&
+            !winkit_str_starts_with_ci(p->id, "MSIX\\") &&
+            winget_is_valid_package_id(p->id)) {
+            exportable++;
+        }
+    }
+    if (exportable == 0) {
+        if (chrome) {
+            app_chrome_notify(chrome, ui,
+                              "No exportable WinGet packages are loaded yet. Wait for scan to finish.",
+                              CUI_TONE_WARNING);
+        }
+        return;
+    }
+
+    char path[1024] = { 0 };
+    if (!cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+            .kind = CUI_FILE_SAVE,
+            .title = "Export Installed Apps List",
+            .filter_name = "JSON File (*.json)",
+            .filter = "json",
+            .default_name = "winkit-apps.json",
+        }, path, sizeof path)) {
+        return;
+    }
+
+    char *json = winget_export_packages_json(&page->installed);
+    if (!json) {
+        if (chrome) app_chrome_notify(chrome, ui, "Could not serialize apps list.", CUI_TONE_DANGER);
+        return;
+    }
+    bool ok = apps_write_utf8_file(path, json);
+    free(json);
+
+    char detail[256];
+    snprintf(detail, sizeof detail, "%zu packages -> %s", exportable, path);
+    winkit_history_record("Apps", "apps", "Export apps list", detail, "", ok);
+
+    if (chrome) {
+        char msg[160];
+        if (ok) {
+            snprintf(msg, sizeof msg, "Exported %zu WinGet %s to JSON.",
+                     exportable, exportable == 1 ? "package" : "packages");
+        } else {
+            snprintf(msg, sizeof msg, "Could not write apps export file.");
+        }
+        app_chrome_notify(chrome, ui, msg, ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
+    }
+}
+
+void apps_page_trigger_import(apps_page_state *page, cui_ctx *ui, app_chrome *chrome) {
+    if (!page || !ui) return;
+
+    char path[1024] = { 0 };
+    if (!cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+            .kind = CUI_FILE_OPEN,
+            .title = "Import Apps List",
+            .filter_name = "JSON File (*.json)",
+            .filter = "json",
+        }, path, sizeof path)) {
+        return;
+    }
+
+    char *json = apps_read_utf8_file(path);
+    if (!json) {
+        if (chrome) app_chrome_notify(chrome, ui, "Could not read selected JSON file.", CUI_TONE_DANGER);
+        return;
+    }
+
+    winget_package_list imported;
+    winget_package_list_init(&imported);
+    bool ok = winget_import_packages_json(json, &imported);
+    free(json);
+
+    if (!ok) {
+        winget_package_list_free(&imported);
+        if (chrome) {
+            app_chrome_notify(chrome, ui,
+                              "Unrecognized or invalid JSON format. Expected a WinGet export or package ID list.",
+                              CUI_TONE_DANGER);
+        }
+        return;
+    }
+
+    if (imported.count == 0) {
+        winget_package_list_free(&imported);
+        if (chrome) app_chrome_notify(chrome, ui, "The selected JSON file contains 0 packages.", CUI_TONE_INFO);
+        return;
+    }
+
+    winget_package_list_clear(&page->import_candidates);
+    size_t already = 0;
+    for (size_t i = 0; i < imported.count; ++i) {
+        if (find_pkg_by_id(&page->installed, imported.items[i].id) != NULL) {
+            already++;
+        } else {
+            winget_package_list_push(&page->import_candidates, &imported.items[i]);
+        }
+    }
+    winget_package_list_free(&imported);
+
+    page->import_already_installed = already;
+    snprintf(page->import_source_path, sizeof page->import_source_path, "%s", path);
+
+    if (page->import_candidates.count == 0) {
+        if (chrome) {
+            char msg[160];
+            snprintf(msg, sizeof msg, "All %zu %s in this list are already installed.",
+                     already, already == 1 ? "app" : "apps");
+            app_chrome_notify(chrome, ui, msg, CUI_TONE_SUCCESS);
+        }
+        return;
+    }
+
+    if (ensure_bool_array(&page->import_sel, &page->import_sel_cap, page->import_candidates.count)) {
+        for (size_t i = 0; i < page->import_candidates.count; ++i) {
+            page->import_sel[i] = true;
+        }
+    }
+    page->import_dialog_open = true;
 }
 
 /* ---------------- Sorting helpers for data grids ---------------- */
@@ -576,6 +900,21 @@ static void draw_installed_tab(apps_page_state *page, cui_ctx *ui, app_chrome *c
             }
         }
 
+        if (sel_count == 1) {
+            if (cui_button(ui, "Scan Leftovers###inst-leftovers",
+                           .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                           .icon = CUI_ICON_SEARCH,
+                           .tooltip = "Scan AppData, ProgramData, Program Files, and Registry for this app's folders and keys")) {
+                for (size_t i = 0; i < page->installed.count; ++i) {
+                    if (page->installed_sel[i]) {
+                        const winget_package *p = &page->installed.items[i];
+                        open_leftover_scan(page, p->name, p->id);
+                        break;
+                    }
+                }
+            }
+        }
+
         if (sel_count > 0) {
             char label[64];
             snprintf(label, sizeof label, "Uninstall (%zu)###inst-rm", sel_count);
@@ -636,11 +975,11 @@ static void draw_installed_tab(apps_page_state *page, cui_ctx *ui, app_chrome *c
     }
 
     static const cui_grid_column cols[] = {
-        { "Name",       235, CUI_TEXT_LEFT, true,  false, 0 },
-        { "Package ID", 178, CUI_TEXT_LEFT, true,  false, 2 },
-        { "Version",    100, CUI_TEXT_LEFT, true,  false, 1 },
-        { "Source",      92, CUI_TEXT_LEFT, true,  false, 3 },
-        { "Actions",    194, CUI_TEXT_END,  false, true,  0 },
+        { "Name",       225, CUI_TEXT_LEFT, true,  false, 0 },
+        { "Package ID", 174, CUI_TEXT_LEFT, true,  false, 2 },
+        { "Version",     98, CUI_TEXT_LEFT, true,  false, 1 },
+        { "Source",      88, CUI_TEXT_LEFT, true,  false, 3 },
+        { "Actions",    232, CUI_TEXT_END,  false, true,  0 },
     };
 
     int first = 0, last = 0;
@@ -650,6 +989,7 @@ static void draw_installed_tab(apps_page_state *page, cui_ctx *ui, app_chrome *c
         for (int r = first; r < last; ++r) {
             const winget_package *p = &page->installed.items[page->inst_view_indices[r]];
             const winget_job *active_job = find_active_job_for_id(page, p->id);
+            bool can_pin = pkg_can_be_pinned(p);
 
             cui_data_grid_row(ui, r);
 
@@ -657,6 +997,10 @@ static void draw_installed_tab(apps_page_state *page, cui_ctx *ui, app_chrome *c
             cui_data_grid_cell(ui);
             draw_discover_icon(page, ui, p, 22.0f);
             cui_text(ui, p->name, .nowrap = true, .width = CUI_FILL);
+            if (p->is_pinned) {
+                cui_badge(ui, "Pinned", .icon = CUI_ICON_LOCK,
+                          .tone = CUI_TONE_VIOLET, .size = CUI_SIZE_SM);
+            }
             if (p->available[0]) {
                 cui_badge(ui, "Update", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
             }
@@ -691,6 +1035,16 @@ static void draw_installed_tab(apps_page_state *page, cui_ctx *ui, app_chrome *c
                                    .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
                                    .disabled = !actions_enabled)) {
                         enqueue_job(page, WINGET_JOB_UPGRADE, p->id, p->name, p->source);
+                    }
+                }
+                if (can_pin) {
+                    if (cui_icon_button(ui, p->is_pinned ? CUI_ICON_UNLOCK : CUI_ICON_LOCK,
+                                        .size = CUI_SIZE_SM,
+                                        .tooltip = p->is_pinned
+                                            ? "Unpin package (allow updates)"
+                                            : "Pin package (ignore updates)",
+                                        .disabled = !actions_enabled)) {
+                        enqueue_pin_job(page, p->id, p->name, p->source, !p->is_pinned);
                     }
                 }
                 if (cui_icon_button(ui, CUI_ICON_TRASH_2, .size = CUI_SIZE_SM,
@@ -731,6 +1085,7 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
     bool need_rebuild = !page->upd_view_valid ||
                         page->upd_view_gen != page->synced_inv_gen ||
                         page->upd_view_src_count != page->updates.count ||
+                        page->upd_view_hide_pinned != page->updates_hide_pinned ||
                         page->upd_view_sort.column != page->updates_sort.column ||
                         page->upd_view_sort.descending != page->updates_sort.descending ||
                         strcmp(page->upd_view_filter, page->updates_filter) != 0;
@@ -740,6 +1095,7 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
         bool has_filter = page->updates_filter[0] != '\0';
         for (size_t i = 0; i < page->updates.count; ++i) {
             const winget_package *p = &page->updates.items[i];
+            if (page->updates_hide_pinned && p->is_pinned) continue;
             if (has_filter &&
                 !str_contains_ci(p->name, page->updates_filter) &&
                 !str_contains_ci(p->id, page->updates_filter) &&
@@ -757,6 +1113,7 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
         page->upd_view_gen = page->synced_inv_gen;
         page->upd_view_src_count = page->updates.count;
         snprintf(page->upd_view_filter, sizeof page->upd_view_filter, "%s", page->updates_filter);
+        page->upd_view_hide_pinned = page->updates_hide_pinned;
         page->upd_view_sort = page->updates_sort;
         page->upd_view_valid = true;
     }
@@ -766,9 +1123,12 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
         return;
 
     size_t sel_count = 0;
+    size_t pinned_updates = 0;
     for (size_t i = 0; i < page->updates.count; ++i) {
         if (page->updates_sel[i]) sel_count++;
+        if (page->updates.items[i].is_pinned) pinned_updates++;
     }
+    size_t unpinned_updates = page->updates.count - pinned_updates;
 
     for (size_t r = 0; r < view_count; ++r) {
         page->view_sel[r] = page->updates_sel[page->upd_view_indices[r]];
@@ -780,6 +1140,14 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
                               page->updates_filter, sizeof page->updates_filter,
                               "Filter available updates…", NULL);
         }
+
+        char pin_filter_lbl[48];
+        if (pinned_updates > 0) {
+            snprintf(pin_filter_lbl, sizeof pin_filter_lbl, "Hide pinned (%zu)###upd-hide-pin", pinned_updates);
+        } else {
+            snprintf(pin_filter_lbl, sizeof pin_filter_lbl, "Hide pinned###upd-hide-pin");
+        }
+        cui_chip(ui, pin_filter_lbl, &page->updates_hide_pinned, .icon = CUI_ICON_LOCK);
 
         if (sel_count > 0) {
             char label[64];
@@ -801,14 +1169,15 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
             }
         }
 
-        if (page->updates.count > 0) {
+        if (unpinned_updates > 0) {
             char label[64];
-            snprintf(label, sizeof label, "Upgrade All (%zu)###upd-all", page->updates.count);
+            snprintf(label, sizeof label, "Upgrade All (%zu)###upd-all", unpinned_updates);
             if (cui_button(ui, label, .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
                            .icon = CUI_ICON_DOWNLOAD, .disabled = !actions_enabled)) {
                 size_t queued = 0;
                 for (size_t i = 0; i < page->updates.count; ++i) {
                     const winget_package *p = &page->updates.items[i];
+                    if (p->is_pinned) continue;
                     if (enqueue_job(page, WINGET_JOB_UPGRADE, p->id, p->name, p->source)) queued++;
                 }
                 if (queued > 0) {
@@ -849,12 +1218,12 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
     }
 
     static const cui_grid_column cols[] = {
-        { "Name",       210, CUI_TEXT_LEFT, true,  false, 0 },
-        { "Package ID", 180, CUI_TEXT_LEFT, true,  false, 2 },
-        { "Current",    108, CUI_TEXT_LEFT, false, false, 1 },
-        { "Available",  126, CUI_TEXT_LEFT, false, false, 0 },
-        { "Source",      80, CUI_TEXT_LEFT, true,  false, 3 },
-        { "Action",     110, CUI_TEXT_END,  false, true,  0 },
+        { "Name",       204, CUI_TEXT_LEFT, true,  false, 0 },
+        { "Package ID", 172, CUI_TEXT_LEFT, true,  false, 2 },
+        { "Current",    102, CUI_TEXT_LEFT, false, false, 1 },
+        { "Available",  118, CUI_TEXT_LEFT, false, false, 0 },
+        { "Source",      78, CUI_TEXT_LEFT, true,  false, 3 },
+        { "Action",     154, CUI_TEXT_END,  false, true,  0 },
     };
 
     int first = 0, last = 0;
@@ -864,6 +1233,7 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
         for (int r = first; r < last; ++r) {
             const winget_package *p = &page->updates.items[page->upd_view_indices[r]];
             const winget_job *active_job = find_active_job_for_id(page, p->id);
+            bool can_pin = pkg_can_be_pinned(p);
 
             cui_data_grid_row(ui, r);
 
@@ -871,6 +1241,10 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
             cui_data_grid_cell(ui);
             draw_discover_icon(page, ui, p, 22.0f);
             cui_text(ui, p->name, .nowrap = true, .width = CUI_FILL);
+            if (p->is_pinned) {
+                cui_badge(ui, "Pinned", .icon = CUI_ICON_LOCK,
+                          .tone = CUI_TONE_VIOLET, .size = CUI_SIZE_SM);
+            }
             if (p->explicit_target) {
                 cui_badge(ui, "Explicit", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
             }
@@ -905,6 +1279,16 @@ static void draw_updates_tab(apps_page_state *page, cui_ctx *ui, app_chrome *chr
                 cui_badge(ui, active_job_badge_label(active_job),
                           .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
             } else {
+                if (can_pin) {
+                    if (cui_icon_button(ui, p->is_pinned ? CUI_ICON_UNLOCK : CUI_ICON_LOCK,
+                                        .size = CUI_SIZE_SM,
+                                        .tooltip = p->is_pinned
+                                            ? "Unpin package (allow updates)"
+                                            : "Pin package (ignore updates)",
+                                        .disabled = !actions_enabled)) {
+                        enqueue_pin_job(page, p->id, p->name, p->source, !p->is_pinned);
+                    }
+                }
                 if (cui_button(ui, "Update", .icon = CUI_ICON_ARROW_UP,
                                .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
                                .disabled = !actions_enabled)) {
@@ -1318,6 +1702,8 @@ static void draw_activity_bar(apps_page_state *page, cui_ctx *ui, float pad_x) {
         if (running) {
             const char *verb = running->kind == WINGET_JOB_INSTALL ? "Installing"
                              : running->kind == WINGET_JOB_UPGRADE ? "Updating"
+                             : running->kind == WINGET_JOB_PIN ? "Pinning"
+                             : running->kind == WINGET_JOB_UNPIN ? "Unpinning"
                              : "Uninstalling";
             if (page->job_count > 1) {
                 size_t done_now = finished_count + 1;
@@ -1365,16 +1751,327 @@ static void draw_activity_bar(apps_page_state *page, cui_ctx *ui, float pad_x) {
     }
 }
 
+/* ---------------- Deep Uninstall Banner & Leftover Scanner Sheet ---------------- */
+
+static void draw_leftover_banner(apps_page_state *page, cui_ctx *ui, bool narrow) {
+    if (!page->show_leftover_banner ||
+        (!page->last_uninstalled_name[0] && !page->last_uninstalled_id[0])) {
+        return;
+    }
+
+    cui_card(ui, .pad = 10, .gap = 8, .bg = CUI_COLOR_SURFACE_MUTED) {
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = narrow) {
+            cui_icon(ui, CUI_ICON_SEARCH, 15, CUI_COLOR_ACCENT);
+            char msg[240];
+            snprintf(msg, sizeof msg,
+                     "Uninstalled %s. Scan AppData, ProgramData, Program Files, and Registry for leftover files?",
+                     page->last_uninstalled_name[0] ? page->last_uninstalled_name : page->last_uninstalled_id);
+            cui_text(ui, msg, .size = 12, .width = CUI_FILL);
+            cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                if (cui_button(ui, "Scan Leftovers###banner-scan-leftovers",
+                               .icon = CUI_ICON_SEARCH,
+                               .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
+                    open_leftover_scan(page, page->last_uninstalled_name, page->last_uninstalled_id);
+                }
+                if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Dismiss")) {
+                    page->show_leftover_banner = false;
+                }
+            }
+        }
+    }
+}
+
+static void draw_leftover_sheet(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
+    if (!page->leftover_sheet_open) return;
+
+    float sheet_w = narrow ? 340.0f : 560.0f;
+    const char *tname = page->leftover_status.target_name[0]
+        ? page->leftover_status.target_name
+        : (page->leftover_status.target_id[0] ? page->leftover_status.target_id : "Application");
+
+    char desc[220];
+    if (page->leftover_status.target_id[0] &&
+        !winkit_str_eq_ci(tname, page->leftover_status.target_id)) {
+        snprintf(desc, sizeof desc, "Remnant folders and registry keys matched for %s (%s).",
+                 tname, page->leftover_status.target_id);
+    } else {
+        snprintf(desc, sizeof desc, "Remnant folders and registry keys matched for %s.", tname);
+    }
+
+    cui_sheet(ui, "Leftover Scanner", &page->leftover_sheet_open,
+              .side = CUI_SIDE_RIGHT, .size = sheet_w, .description = desc) {
+        cui_id_scope(ui, "apps-leftover-sheet") {
+            bool busy = page->leftover_status.busy;
+            bool removing = page->leftover_status.removing;
+
+            size_t folder_count = 0, reg_count = 0, sel_count = 0, active_count = 0;
+            uint64_t sel_bytes = 0;
+            for (size_t i = 0; i < page->leftover_items.count; ++i) {
+                const apps_leftover_item *it = &page->leftover_items.items[i];
+                if (it->kind == APPS_LEFTOVER_FOLDER) folder_count++;
+                else reg_count++;
+                if (!it->removed) {
+                    active_count++;
+                    if (it->selected) {
+                        sel_count++;
+                        sel_bytes += it->size_bytes;
+                    }
+                }
+            }
+
+            /* Top controls */
+            cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER, .wrap = true) {
+                if (cui_button(ui, "Rescan", .icon = CUI_ICON_REFRESH_CW,
+                               .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                               .loading = busy && !removing, .disabled = busy)) {
+                    open_leftover_scan(page, page->leftover_status.target_name,
+                                       page->leftover_status.target_id);
+                }
+                if (!busy && active_count > 0) {
+                    if (cui_button(ui, "Select All", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                        for (size_t i = 0; i < page->leftover_items.count; ++i) {
+                            if (!page->leftover_items.items[i].removed) {
+                                page->leftover_items.items[i].selected = true;
+                            }
+                        }
+                    }
+                    if (cui_button(ui, "None", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                        for (size_t i = 0; i < page->leftover_items.count; ++i) {
+                            page->leftover_items.items[i].selected = false;
+                        }
+                    }
+                }
+                cui_spacer(ui);
+                if (!busy && page->leftover_items.count > 0) {
+                    char sz[32];
+                    winkit_format_bytes(page->leftover_items.total_bytes, WINKIT_BYTES_DEFAULT, sz, sizeof sz);
+                    char sum[96];
+                    snprintf(sum, sizeof sum, "%zu folder%s · %zu reg key%s · %s",
+                             folder_count, folder_count == 1 ? "" : "s",
+                             reg_count, reg_count == 1 ? "" : "s", sz);
+                    cui_muted(ui, sum);
+                }
+            }
+
+            cui_separator(ui);
+
+            if (busy && !removing) {
+                cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 10,
+                           .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                    cui_spinner(ui, 24);
+                    cui_secondary(ui, "Scanning AppData, ProgramData, Program Files, and Registry…");
+                }
+            } else if (page->leftover_items.count == 0) {
+                cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                           .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                    cui_empty_state(ui, "No leftovers found",
+                                    .icon = CUI_ICON_CIRCLE_CHECK,
+                                    .description = "No remnant folders or registry keys matched this application.");
+                }
+            } else {
+                cui_scroll(ui, .id = "apps-leftover-scroll",
+                           .width = CUI_FILL, .height = CUI_FILL, .gap = 8) {
+                    for (size_t i = 0; i < page->leftover_items.count; ++i) {
+                        apps_leftover_item *it = &page->leftover_items.items[i];
+                        cui_push_id_int(ui, (int)i);
+                        cui_card(ui, .pad = 10, .gap = 6,
+                                 .selected = it->selected && !it->removed) {
+                            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                                bool checked = it->selected;
+                                if (cui_checkbox(ui, "##lo-chk", &checked,
+                                                 .disabled = it->removed || busy)) {
+                                    it->selected = checked;
+                                }
+                                cui_icon(ui,
+                                         it->kind == APPS_LEFTOVER_FOLDER ? CUI_ICON_FOLDER : CUI_ICON_DATABASE,
+                                         15,
+                                         it->removed ? CUI_COLOR_TEXT_MUTED : CUI_COLOR_ACCENT);
+                                cui_badge(ui, it->kind == APPS_LEFTOVER_FOLDER ? "Folder" : "Registry",
+                                          .tone = it->kind == APPS_LEFTOVER_FOLDER ? CUI_TONE_INFO : CUI_TONE_VIOLET,
+                                          .size = CUI_SIZE_SM);
+                                cui_badge(ui, it->location, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+
+                                if (it->removed) {
+                                    cui_badge(ui, "Removed", .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+                                } else if (it->kind == APPS_LEFTOVER_FOLDER) {
+                                    char sz[32];
+                                    winkit_format_bytes(it->size_bytes, WINKIT_BYTES_DEFAULT, sz, sizeof sz);
+                                    cui_badge(ui, sz, .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                                }
+
+                                cui_spacer(ui);
+
+                                if (it->kind == APPS_LEFTOVER_FOLDER && !it->removed) {
+                                    if (cui_icon_button(ui, CUI_ICON_FOLDER_OPEN, .size = CUI_SIZE_SM,
+                                                        .tooltip = "Reveal in Explorer")) {
+                                        if (!apps_leftover_reveal_in_explorer(it->path) && chrome) {
+                                            app_chrome_notify(chrome, ui,
+                                                              "Could not open folder in Explorer.",
+                                                              CUI_TONE_WARNING);
+                                        }
+                                    }
+                                }
+                            }
+                            cui_text(ui, it->path, .font = CUI_FONT_MONO, .size = 11.5f,
+                                     .color = it->removed ? CUI_COLOR_TEXT_MUTED : CUI_COLOR_TEXT_SECONDARY);
+                        }
+                        cui_pop_id(ui);
+                    }
+                }
+
+                cui_separator(ui);
+                cui_column(ui, .width = CUI_FILL, .gap = 6) {
+                    cui_muted(ui, "Folders are moved to the Recycle Bin. Selected registry keys are deleted permanently.");
+                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+                        if (sel_count > 0 && sel_bytes > 0) {
+                            char sz[32];
+                            winkit_format_bytes(sel_bytes, WINKIT_BYTES_DEFAULT, sz, sizeof sz);
+                            char hint[64];
+                            snprintf(hint, sizeof hint, "Selected: %s", sz);
+                            cui_secondary(ui, hint);
+                        }
+                        cui_spacer(ui);
+                        char rm_lbl[64];
+                        snprintf(rm_lbl, sizeof rm_lbl, "Remove Selected (%zu)###lo-remove-btn", sel_count);
+                        if (cui_button(ui, rm_lbl, .icon = CUI_ICON_TRASH_2,
+                                       .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM,
+                                       .loading = removing,
+                                       .disabled = busy || sel_count == 0)) {
+                            cui_popover_open(ui, "lo-remove-confirm");
+                        }
+                        char ctitle[96];
+                        snprintf(ctitle, sizeof ctitle, "Remove %zu selected leftover %s?",
+                                 sel_count, sel_count == 1 ? "item" : "items");
+                        if (cui_confirm_popover(ui, "lo-remove-confirm",
+                                                .title = ctitle,
+                                                .description = "Folders go to the Recycle Bin; selected registry keys will be deleted.",
+                                                .confirm_label = "Remove",
+                                                .danger = true)) {
+                            if (page->leftovers) {
+                                apps_leftover_scanner_start_remove(page->leftovers,
+                                                                   page->leftover_items.items,
+                                                                   page->leftover_items.count);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ---------------- Import Apps List Confirmation Dialog ---------------- */
+
+static void draw_import_dialog(apps_page_state *page, cui_ctx *ui, app_chrome *chrome) {
+    if (!page->import_dialog_open) return;
+
+    size_t total = page->import_candidates.count;
+    if (!ensure_bool_array(&page->import_sel, &page->import_sel_cap, total)) return;
+
+    size_t checked_count = 0;
+    for (size_t i = 0; i < total; ++i) {
+        if (page->import_sel[i]) checked_count++;
+    }
+
+    char desc[200];
+    snprintf(desc, sizeof desc,
+             "%zu missing %s found to install (%zu already installed on this PC).",
+             total, total == 1 ? "app" : "apps", page->import_already_installed);
+
+    cui_dialog(ui, "Import Apps List", &page->import_dialog_open,
+               .width = 540, .description = desc) {
+        cui_id_scope(ui, "apps-import-dialog") {
+            cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                if (cui_button(ui, "Select All", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                    for (size_t i = 0; i < total; ++i) page->import_sel[i] = true;
+                }
+                if (cui_button(ui, "None", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                    for (size_t i = 0; i < total; ++i) page->import_sel[i] = false;
+                }
+                cui_spacer(ui);
+                char cnt[48];
+                snprintf(cnt, sizeof cnt, "%zu of %zu selected", checked_count, total);
+                cui_muted(ui, cnt);
+            }
+
+            cui_scroll(ui, .id = "apps-import-scroll",
+                       .width = CUI_FILL, .height = CUI_PX(260), .gap = 6) {
+                for (size_t i = 0; i < total; ++i) {
+                    const winget_package *p = &page->import_candidates.items[i];
+                    cui_push_id_int(ui, (int)i);
+                    cui_row(ui, .width = CUI_FILL, .pad_x = 8, .pad_y = 6, .gap = 8,
+                            .radius = 6, .bg = CUI_COLOR_SURFACE_MUTED,
+                            .align = CUI_ALIGN_CENTER) {
+                        cui_checkbox(ui, "##imp-chk", &page->import_sel[i]);
+                        cui_column(ui, .width = CUI_FILL, .gap = 1) {
+                            cui_text(ui, p->name[0] ? p->name : p->id,
+                                     .font = CUI_FONT_MEDIUM, .size = 12.5f,
+                                     .nowrap = true, .width = CUI_FILL);
+                            cui_text(ui, p->id, .font = CUI_FONT_MONO, .size = 11,
+                                     .color = CUI_COLOR_TEXT_SECONDARY,
+                                     .nowrap = true, .width = CUI_FILL);
+                        }
+                        if (p->source[0]) {
+                            cui_badge(ui, p->source, .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                        }
+                    }
+                    cui_pop_id(ui);
+                }
+            }
+
+            cui_dialog_footer(ui) {
+                if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                    page->import_dialog_open = false;
+                }
+                char qlabel[64];
+                snprintf(qlabel, sizeof qlabel, "Queue Installs (%zu)###imp-queue-btn", checked_count);
+                if (cui_button(ui, qlabel, .icon = CUI_ICON_DOWNLOAD,
+                               .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
+                               .disabled = checked_count == 0 || !winget_ready_for_actions(page))) {
+                    size_t queued = 0;
+                    for (size_t i = 0; i < total; ++i) {
+                        if (!page->import_sel[i]) continue;
+                        const winget_package *p = &page->import_candidates.items[i];
+                        if (enqueue_job(page, WINGET_JOB_INSTALL, p->id, p->name, p->source)) {
+                            queued++;
+                        }
+                    }
+                    char detail[256];
+                    snprintf(detail, sizeof detail, "Queued %zu missing apps from %s",
+                             queued, page->import_source_path);
+                    winkit_history_record("Apps", "apps", "Import apps list", detail, "", queued > 0);
+                    if (chrome && queued > 0) {
+                        char msg[128];
+                        snprintf(msg, sizeof msg, "Queued %zu imported %s for installation.",
+                                 queued, queued == 1 ? "app" : "apps");
+                        app_chrome_notify(chrome, ui, msg, CUI_TONE_INFO);
+                    }
+                    page->import_dialog_open = false;
+                }
+            }
+        }
+    }
+}
+
 /* ---------------- Main Apps Page Draw Entry Point ---------------- */
 
 void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
     if (!page || !ui) return;
     sync_service_state(page, ui, chrome);
 
+    if (page->pending_export_dialog) {
+        page->pending_export_dialog = false;
+        apps_page_trigger_export(page, ui, chrome);
+    }
+    if (page->pending_import_dialog) {
+        page->pending_import_dialog = false;
+        apps_page_trigger_import(page, ui, chrome);
+    }
+
     float pad_x = narrow ? 14.0f : 22.0f;
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL) {
-        /* Top tab bar + Refresh + Options */
+        /* Top tab bar + Import/Export + Refresh + Options */
         cui_row(ui, .width = CUI_FILL, .pad_x = pad_x, .pad_y = 8,
                 .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
             char inst_tab[32];
@@ -1400,6 +2097,14 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
 
             cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER) {
                 if (narrow) {
+                    if (cui_icon_button(ui, CUI_ICON_UPLOAD, .size = CUI_SIZE_SM,
+                                        .tooltip = "Import Apps List… (JSON)")) {
+                        apps_page_trigger_import(page, ui, chrome);
+                    }
+                    if (cui_icon_button(ui, CUI_ICON_DOWNLOAD, .size = CUI_SIZE_SM,
+                                        .tooltip = "Export installed apps list (Ctrl+S)")) {
+                        apps_page_trigger_export(page, ui, chrome);
+                    }
                     if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
                                         .loading = page->status.inventory_busy,
                                         .tooltip = "Refresh installed apps and updates")) {
@@ -1407,6 +2112,16 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
                         if (page->icons) app_icons_refresh_index(page->icons);
                     }
                 } else {
+                    if (cui_button(ui, "Import List…", .icon = CUI_ICON_UPLOAD,
+                                   .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                                   .tooltip = "Import a WinGet export or WinKit JSON package list")) {
+                        apps_page_trigger_import(page, ui, chrome);
+                    }
+                    if (cui_button(ui, "Export", .icon = CUI_ICON_DOWNLOAD,
+                                   .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                                   .tooltip = "Export installed WinGet apps to JSON (Ctrl+S)")) {
+                        apps_page_trigger_export(page, ui, chrome);
+                    }
                     if (cui_button(ui, "Refresh", .icon = CUI_ICON_REFRESH_CW,
                                    .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
                                    .loading = page->status.inventory_busy,
@@ -1462,6 +2177,8 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
                 }
             }
 
+            draw_leftover_banner(page, ui, narrow);
+
             switch (page->active_tab) {
             case APPS_TAB_INSTALLED:
                 draw_installed_tab(page, ui, chrome, narrow);
@@ -1483,6 +2200,9 @@ void apps_page_draw(apps_page_state *page, cui_ctx *ui, app_chrome *chrome, bool
         draw_activity_bar(page, ui, pad_x);
     }
 
+    draw_leftover_sheet(page, ui, chrome, narrow);
+    draw_import_dialog(page, ui, chrome);
+
     if (page->icons && app_icons_is_busy(page->icons)) {
         cui_request_wakeup(ui, page->wakeup_bound ? 0.25f : 0.08f);
     }
@@ -1502,8 +2222,21 @@ static void cmd_upgrade_all(cui_ctx *ui, void *user) {
     if (!page || !winget_ready_for_actions(page)) return;
     for (size_t i = 0; i < page->updates.count; ++i) {
         const winget_package *p = &page->updates.items[i];
+        if (p->is_pinned) continue;
         enqueue_job(page, WINGET_JOB_UPGRADE, p->id, p->name, p->source);
     }
+}
+
+static void cmd_export_apps(cui_ctx *ui, void *user) {
+    (void)ui;
+    apps_page_state *page = user;
+    if (page) page->pending_export_dialog = true;
+}
+
+static void cmd_import_apps(cui_ctx *ui, void *user) {
+    (void)ui;
+    apps_page_state *page = user;
+    if (page) page->pending_import_dialog = true;
 }
 
 void apps_page_provide_palette_commands(apps_page_state *page, app_palette_builder *builder) {
@@ -1524,4 +2257,19 @@ void apps_page_provide_palette_commands(apps_page_state *page, app_palette_build
             .user = page,
         });
     }
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Apps: Export Installed Apps List",
+        .icon = CUI_ICON_DOWNLOAD,
+        .group = "Apps",
+        .shortcut = "Ctrl+S",
+        .on_trigger = cmd_export_apps,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Apps: Import Apps List",
+        .icon = CUI_ICON_UPLOAD,
+        .group = "Apps",
+        .on_trigger = cmd_import_apps,
+        .user = page,
+    });
 }

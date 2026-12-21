@@ -113,6 +113,29 @@ static void test_product_key_validation(void) {
     CHECK(!activation_validate_product_key("ABCDE-FGHIJ-12345-67890-PQRST-EXTRA", norm, sizeof norm));
     CHECK(!activation_validate_product_key("ABCDE-FGHIJ-1234$-67890-PQRST", norm, sizeof norm));
     CHECK(!activation_validate_product_key("", norm, sizeof norm));
+
+    /* OEM key masking helper */
+    char masked[36];
+    CHECK(activation_mask_product_key("abcde-fghij-12345-67890-pqrst", masked, sizeof masked));
+    CHECK(strcmp(masked, "XXXXX-XXXXX-XXXXX-XXXXX-PQRST") == 0);
+
+    CHECK(activation_mask_product_key("  ABCDE FGHIJ 12345 67890 3V66T ", masked, sizeof masked));
+    CHECK(strcmp(masked, "XXXXX-XXXXX-XXXXX-XXXXX-3V66T") == 0);
+
+    CHECK(!activation_mask_product_key("SHORT-KEY", masked, sizeof masked));
+    CHECK(masked[0] == '\0');
+    CHECK(!activation_mask_product_key(NULL, masked, sizeof masked));
+    CHECK(!activation_mask_product_key("ABCDE-FGHIJ-12345-67890-PQRST", masked, 16));
+    CHECK(masked[0] == '\0');
+
+    /* Ensure slmgr /dli parsing preserves already-populated ACPI OEM key */
+    activation_status_info info;
+    memset(&info, 0, sizeof info);
+    info.has_oem_key = true;
+    snprintf(info.oem_product_key, sizeof info.oem_product_key, "ABCDE-FGHIJ-12345-67890-PQRST");
+    CHECK(activation_parse_slmgr_dli("Name: Windows(R), Pro\nLicense Status: Licensed\n", &info));
+    CHECK(info.has_oem_key);
+    CHECK(strcmp(info.oem_product_key, "ABCDE-FGHIJ-12345-67890-PQRST") == 0);
 }
 
 static void test_script_and_slmgr_commands(void) {
@@ -360,6 +383,9 @@ static void test_activation_page_headless_render(void) {
     snprintf(page.status.license.partial_key, sizeof page.status.license.partial_key, "3V66T");
     snprintf(page.status.license.expiration_text, sizeof page.status.license.expiration_text,
              "The machine is permanently activated.");
+    page.status.license.has_oem_key = true;
+    snprintf(page.status.license.oem_product_key, sizeof page.status.license.oem_product_key,
+             "ABCDE-FGHIJ-12345-67890-3V66T");
     page.key_panel_open = true;
     page.details_open = true;
     CHECK(activation_parse_slmgr_dlv(
@@ -398,6 +424,14 @@ static void test_activation_page_headless_render(void) {
     page.status.last_exit_code = 0;
     snprintf(page.status.last_label, sizeof page.status.last_label, "Activate Windows (slmgr /ato)");
     snprintf(page.status.last_message, sizeof page.status.last_message, "Product activated successfully.");
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    activation_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
+    /* Render unlicensed state with Install This OEM Key helper button & revealed OEM key */
+    page.status.license.status = ACTIVATION_LICENSE_UNLICENSED;
+    snprintf(page.status.license.status_text, sizeof page.status.license.status_text, "Unlicensed");
+    page.oem_key_revealed = true;
     cui_begin_frame(ui, 1.0f / 60.0f);
     activation_page_draw(&page, ui, NULL, false);
     cui_end_frame(ui);

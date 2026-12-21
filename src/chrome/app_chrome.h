@@ -18,7 +18,7 @@ enum {
 
 enum {
     APP_MAX_ACTIONS = 60,
-    APP_MAX_PALETTE_COMMANDS = 128,
+    APP_MAX_PALETTE_COMMANDS = 384,
     APP_ACTION_GROUP_MAX = 64,
     APP_ACTION_ICON_MAX = 16,
 };
@@ -34,6 +34,10 @@ typedef struct {
     const char *settings_path;
     const char *initial_page;
     bool software_renderer;
+    const char *apply_plan_path;
+    bool clean_safe;
+    bool clean_dry_run;
+    const char *export_sysinfo_path;
 } app_cli_opts;
 
 typedef void (*app_action_fn)(cui_ctx *ui, void *user);

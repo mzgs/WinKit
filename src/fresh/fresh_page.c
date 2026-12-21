@@ -104,7 +104,7 @@ void fresh_page_trigger_export(fresh_page_state *page, cui_ctx *ui, app_chrome *
             .title = "Export Fresh Install Plan",
             .filter_name = "JSON Plan (*.json)",
             .filter = "json",
-            .default_name = "winkit-fresh-install.json",
+            .default_name = page->last_captured_pc ? "my-pc-setup.json" : "winkit-fresh-install.json",
         }, path, sizeof path)) {
         return;
     }
@@ -148,6 +148,7 @@ static void trigger_import_plan(fresh_page_state *page, cui_ctx *ui, app_chrome 
 
     if (ok) {
         page->plan = imported;
+        page->last_captured_pc = false;
         if (chrome) {
             char msg[144];
             snprintf(msg, sizeof msg,
@@ -157,6 +158,70 @@ static void trigger_import_plan(fresh_page_state *page, cui_ctx *ui, app_chrome 
         }
     } else if (chrome) {
         app_chrome_notify(chrome, ui, "Invalid Fresh Install plan JSON.", CUI_TONE_DANGER);
+    }
+}
+
+static void apply_capture_this_pc(fresh_page_state *page, cui_ctx *ui, app_chrome *chrome) {
+    if (!page) return;
+    size_t total_pkgs = fresh_plan_capture_from_system(&page->plan,
+                                                       &page->installed_apps,
+                                                       page->tweak_states,
+                                                       page->tweak_state_count);
+    page->last_captured_pc = true;
+
+    size_t rts = fresh_plan_count_selected_runtimes(&page->plan);
+    size_t extra = page->plan.extra_app_count;
+    size_t pop_apps = fresh_plan_count_selected_apps(&page->plan) - extra;
+    size_t preset_count = 0;
+    if (page->plan.tweak_presets & TWEAK_PRESET_RECOMMENDED) preset_count++;
+    if (page->plan.tweak_presets & TWEAK_PRESET_PRIVACY) preset_count++;
+    if (page->plan.tweak_presets & TWEAK_PRESET_GAMING) preset_count++;
+    if (page->plan.tweak_presets & TWEAK_PRESET_MINIMAL) preset_count++;
+
+    if (chrome && ui) {
+        char msg[240];
+        if (total_pkgs > 0 || preset_count > 0) {
+            snprintf(msg, sizeof msg,
+                     "Captured this PC: %zu runtime%s, %zu popular app%s, %zu custom WinGet app%s, %zu tweak preset%s. Press Ctrl+S to export my-pc-setup.json.",
+                     rts, rts == 1 ? "" : "s",
+                     pop_apps, pop_apps == 1 ? "" : "s",
+                     extra, extra == 1 ? "" : "s",
+                     preset_count, preset_count == 1 ? "" : "s");
+            app_chrome_notify(chrome, ui, msg, CUI_TONE_SUCCESS);
+        } else {
+            app_chrome_notify(chrome, ui,
+                              "Captured this PC: no WinGet packages or tweak presets matched yet.",
+                              CUI_TONE_INFO);
+        }
+    }
+}
+
+void fresh_page_trigger_capture(fresh_page_state *page, cui_ctx *ui, app_chrome *chrome) {
+    if (!page) return;
+    if (page->status.run_active) {
+        if (chrome && ui) {
+            app_chrome_notify(chrome, ui,
+                              "Wait for the active setup run to finish before capturing.",
+                              CUI_TONE_WARNING);
+        }
+        return;
+    }
+
+    if (page->status.winget_scan_loaded && page->status.tweak_scan_loaded &&
+        !page->status.winget_scan_busy && !page->status.tweak_scan_busy) {
+        page->pending_capture_pc = false;
+        apply_capture_this_pc(page, ui, chrome);
+        return;
+    }
+
+    page->pending_capture_pc = true;
+    if (!page->status.scan_busy && page->service) {
+        fresh_service_request_scan(page->service);
+    }
+    if (chrome && ui) {
+        app_chrome_notify(chrome, ui,
+                          "Scanning installed apps and tweaks to capture this PC…",
+                          CUI_TONE_INFO);
     }
 }
 
@@ -180,6 +245,16 @@ static void sync_service_state(fresh_page_state *page, cui_ctx *ui, app_chrome *
         fresh_service_copy_bloat_apps(page->service, &page->bloat_apps);
         fresh_service_copy_installed_apps(page->service, &page->installed_apps);
         fresh_service_copy_updates(page->service, &page->updates);
+    }
+
+    if (page->pending_capture_pc && !page->status.run_active) {
+        if (page->status.winget_scan_loaded && page->status.tweak_scan_loaded &&
+            !page->status.winget_scan_busy && !page->status.tweak_scan_busy) {
+            page->pending_capture_pc = false;
+            apply_capture_this_pc(page, ui, chrome);
+        } else if (!page->status.scan_busy && !page->screenshot_mode) {
+            fresh_service_request_scan(page->service);
+        }
     }
 
     if (page->status.run_generation != page->synced_run_gen) {
@@ -573,6 +648,7 @@ static void draw_profile_section(fresh_page_state *page, cui_ctx *ui, bool narro
                             &selected_idx, .columns = narrow ? 1 : 2)) {
             if (selected_idx >= 0 && selected_idx < FRESH_PROFILE_COUNT) {
                 fresh_plan_apply_profile(&page->plan, (fresh_profile_id)selected_idx);
+                page->last_captured_pc = false;
             }
         }
     }
@@ -884,7 +960,7 @@ static void draw_step4_runtimes(fresh_page_state *page, cui_ctx *ui) {
     }
 }
 
-static void draw_step5_apps(fresh_page_state *page, cui_ctx *ui, bool narrow) {
+static void draw_step5_apps(fresh_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
     bool enabled = page->plan.install_apps;
     size_t app_need = 0, app_inst = 0;
     fresh_plan_count_pending_packages(&page->plan, &page->installed_apps,
@@ -943,6 +1019,7 @@ static void draw_step5_apps(fresh_page_state *page, cui_ctx *ui, bool narrow) {
                     if (cui_button(ui, "Clear Apps", .icon = CUI_ICON_X,
                                    .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
                         memset(page->plan.selected_apps, 0, sizeof page->plan.selected_apps);
+                        fresh_plan_clear_extra_apps(&page->plan);
                         refresh_detected_profile(page);
                     }
                 }
@@ -1040,6 +1117,91 @@ static void draw_step5_apps(fresh_page_state *page, cui_ctx *ui, bool narrow) {
 
             if (visible == 0) {
                 cui_secondary(ui, "No apps match the current filter.");
+            }
+
+            /* Custom WinGet package IDs beyond the curated popular catalog */
+            cui_separator(ui);
+            cui_column(ui, .width = CUI_FILL, .gap = 8) {
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+                    cui_text(ui, "Custom WinGet Package IDs", .font = CUI_FONT_MEDIUM, .size = 12.5f);
+                    if (page->plan.extra_app_count > 0) {
+                        char ecnt[32];
+                        snprintf(ecnt, sizeof ecnt, "%zu / %d",
+                                 page->plan.extra_app_count, FRESH_MAX_EXTRA_APPS);
+                        cui_badge(ui, ecnt, .tone = CUI_TONE_VIOLET, .size = CUI_SIZE_SM);
+                    }
+                    cui_spacer(ui);
+                    if (page->plan.extra_app_count > 0) {
+                        if (cui_button(ui, "Clear Custom", .icon = CUI_ICON_X,
+                                       .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                            fresh_plan_clear_extra_apps(&page->plan);
+                            refresh_detected_profile(page);
+                        }
+                    }
+                }
+
+                cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    int add_flags = cui_input(ui, "fresh-custom-app-id",
+                                              page->custom_app_id, sizeof page->custom_app_id,
+                                              .placeholder = "Add custom WinGet ID (e.g. junegunn.fzf)…",
+                                              .size = CUI_SIZE_SM, .width = CUI_FILL);
+                    bool add_now = (add_flags & CUI_SUBMITTED) != 0;
+                    if (cui_button(ui, "Add", .icon = CUI_ICON_PLUS,
+                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                   .disabled = !page->custom_app_id[0] ||
+                                               page->plan.extra_app_count >= FRESH_MAX_EXTRA_APPS)) {
+                        add_now = true;
+                    }
+                    if (add_now && page->custom_app_id[0]) {
+                        const char *p = page->custom_app_id;
+                        while (*p == ' ' || *p == '\t') ++p;
+                        char trimmed[WINGET_ID_MAX];
+                        snprintf(trimmed, sizeof trimmed, "%s", p);
+                        size_t tlen = strlen(trimmed);
+                        while (tlen > 0 && (trimmed[tlen - 1] == ' ' || trimmed[tlen - 1] == '\t')) {
+                            trimmed[--tlen] = '\0';
+                        }
+                        if (fresh_plan_add_extra_app(&page->plan, trimmed)) {
+                            page->custom_app_id[0] = '\0';
+                            refresh_detected_profile(page);
+                        } else if (chrome) {
+                            app_chrome_notify(chrome, ui,
+                                              "Enter a valid WinGet package ID (limit 64 custom apps).",
+                                              CUI_TONE_WARNING);
+                        }
+                    }
+                }
+
+                if (page->plan.extra_app_count > 0) {
+                    int remove_idx = -1;
+                    cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true) {
+                        size_t extra_n = page->plan.extra_app_count;
+                        if (extra_n > FRESH_MAX_EXTRA_APPS) extra_n = FRESH_MAX_EXTRA_APPS;
+                        for (size_t i = 0; i < extra_n; ++i) {
+                            const char *eid = page->plan.extra_app_ids[i];
+                            if (!eid[0]) continue;
+                            bool is_inst = find_installed_pkg(&page->installed_apps, eid) != NULL;
+                            cui_push_id_int(ui, (int)i);
+                            cui_row(ui, .pad_x = 8, .pad_y = 4, .gap = 6, .radius = 8,
+                                    .bg = CUI_COLOR_SURFACE_MUTED, .align = CUI_ALIGN_CENTER) {
+                                cui_text(ui, eid, .font = CUI_FONT_MONO, .size = 11.5f);
+                                if (is_inst) {
+                                    cui_badge(ui, "Installed", .tone = CUI_TONE_SUCCESS,
+                                              .dot = true, .size = CUI_SIZE_SM);
+                                }
+                                if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM,
+                                                    .tooltip = "Remove custom package")) {
+                                    remove_idx = (int)i;
+                                }
+                            }
+                            cui_pop_id(ui);
+                        }
+                    }
+                    if (remove_idx >= 0) {
+                        fresh_plan_remove_extra_app(&page->plan, (size_t)remove_idx);
+                        refresh_detected_profile(page);
+                    }
+                }
             }
         }
     }
@@ -1247,6 +1409,12 @@ void fresh_page_draw(fresh_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
 
             cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER) {
                 if (narrow) {
+                    if (cui_icon_button(ui, CUI_ICON_CAMERA, .size = CUI_SIZE_SM,
+                                        .loading = page->pending_capture_pc,
+                                        .disabled = running,
+                                        .tooltip = "Capture This PC into Setup Plan")) {
+                        fresh_page_trigger_capture(page, ui, chrome);
+                    }
                     if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
                                         .disabled = running || page->status.scan_busy,
                                         .tooltip = "Rescan system readiness")) {
@@ -1262,6 +1430,13 @@ void fresh_page_draw(fresh_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                         fresh_page_trigger_export(page, ui, chrome);
                     }
                 } else {
+                    if (cui_button(ui, "Capture This PC", .icon = CUI_ICON_CAMERA,
+                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                   .loading = page->pending_capture_pc,
+                                   .disabled = running,
+                                   .tooltip = "Snapshot this PC's installed WinGet apps, runtimes, and tweaks into a portable setup plan")) {
+                        fresh_page_trigger_capture(page, ui, chrome);
+                    }
                     if (cui_button(ui, "Rescan", .icon = CUI_ICON_REFRESH_CW,
                                    .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
                                    .loading = page->status.scan_busy,
@@ -1306,7 +1481,7 @@ void fresh_page_draw(fresh_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
                 draw_step2_bloat(page, ui);
                 draw_step3_tweaks(page, ui);
                 draw_step4_runtimes(page, ui);
-                draw_step5_apps(page, ui, narrow);
+                draw_step5_apps(page, ui, chrome, narrow);
                 draw_step6_finish_up(page, ui, chrome);
                 cui_pop_disabled(ui);
             }
@@ -1395,6 +1570,14 @@ static void cmd_fresh_toggle_log(cui_ctx *ui, void *user) {
     if (page) page->drawer_open = !page->drawer_open;
 }
 
+static void cmd_fresh_capture_pc(cui_ctx *ui, void *user) {
+    (void)ui;
+    fresh_page_state *page = user;
+    if (page && !page->status.run_active) {
+        page->pending_capture_pc = true;
+    }
+}
+
 static void cmd_fresh_win_update(cui_ctx *ui, void *user) {
     (void)ui;
     (void)user;
@@ -1403,6 +1586,13 @@ static void cmd_fresh_win_update(cui_ctx *ui, void *user) {
 
 void fresh_page_provide_palette_commands(fresh_page_state *page, app_palette_builder *builder) {
     if (!page || !builder) return;
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Fresh Install: Capture This PC into Setup Plan",
+        .icon = CUI_ICON_CAMERA,
+        .group = "Fresh Install",
+        .on_trigger = cmd_fresh_capture_pc,
+        .user = page,
+    });
     app_palette_add(builder, &(app_palette_command){
         .title = "Fresh Install: Rescan System Readiness",
         .icon = CUI_ICON_REFRESH_CW,

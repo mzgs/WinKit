@@ -30,6 +30,8 @@ typedef struct {
     char tpm_version[32];
     int hvci_enabled;        /* -1 = Unknown, 0 = Off, 1 = Enabled */
     uint64_t uptime_seconds;
+    bool has_oem_key;
+    char oem_product_key[36];
 } sysinfo_os;
 
 typedef struct {
@@ -171,6 +173,14 @@ typedef struct {
     bool is_charging;
     int battery_percent;      /* 0..100, or -1 if unavailable */
     char status_text[64];
+    bool has_battery_health;
+    uint32_t design_capacity_mwh;
+    uint32_t full_charge_capacity_mwh;
+    uint32_t cycle_count;
+    float health_percent;
+    float wear_percent;
+    char battery_chemistry[24];
+    char battery_name[96];
 } sysinfo_power;
 
 typedef struct {
@@ -248,6 +258,11 @@ void sysinfo_normalize_windows_product_name(char *product_name, size_t cap, uint
 
 /* Formatting & temperature resolution helpers */
 const char *sysinfo_secure_boot_text(int state);
+void sysinfo_mask_product_key(const char *key, char *out, size_t cap);
+void sysinfo_format_battery_chemistry(const char *raw_chem, char *out, size_t cap);
+void sysinfo_compute_battery_health(sysinfo_power *pwr);
+void sysinfo_format_battery_capacity_mwh(uint32_t mwh, char *out, size_t cap);
+void sysinfo_format_battery_health_text(const sysinfo_power *pwr, char *out, size_t cap);
 void sysinfo_format_bytes(uint64_t bytes, char *out, size_t cap);
 void sysinfo_format_bytes_decimal(uint64_t bytes, char *out, size_t cap);
 void sysinfo_format_freq_mhz(uint32_t mhz, char *out, size_t cap);
@@ -276,8 +291,10 @@ void sysinfo_telemetry_push_sample(sysinfo_telemetry *t, float cpu_pct);
 
 /* Report formatters (caller frees returned heap string) */
 char *sysinfo_format_summary_text(const sysinfo_snapshot *snap, const sysinfo_telemetry *tel);
+char *sysinfo_format_specs_markdown(const sysinfo_snapshot *snap, const sysinfo_telemetry *tel);
 char *sysinfo_format_full_report_text(const sysinfo_snapshot *snap, const sysinfo_telemetry *tel);
 char *sysinfo_format_full_report_markdown(const sysinfo_snapshot *snap, const sysinfo_telemetry *tel);
 char *sysinfo_format_full_report_json(const sysinfo_snapshot *snap, const sysinfo_telemetry *tel);
+char *sysinfo_format_full_report_html(const sysinfo_snapshot *snap, const sysinfo_telemetry *tel);
 
 #endif

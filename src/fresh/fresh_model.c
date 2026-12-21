@@ -268,6 +268,10 @@ static bool plans_match_core(const fresh_plan *a, const fresh_plan *b) {
         for (size_t i = 0; i < app_count; ++i) {
             if (a->selected_apps[i] != b->selected_apps[i]) return false;
         }
+        if (a->extra_app_count != b->extra_app_count) return false;
+        for (size_t i = 0; i < a->extra_app_count && i < FRESH_MAX_EXTRA_APPS; ++i) {
+            if (!winkit_str_eq_ci(a->extra_app_ids[i], b->extra_app_ids[i])) return false;
+        }
     }
     if (a->upgrade_existing_apps != b->upgrade_existing_apps) return false;
     return true;
@@ -306,7 +310,182 @@ size_t fresh_plan_count_selected_apps(const fresh_plan *plan) {
     for (size_t i = 0; i < n; ++i) {
         if (plan->selected_apps[i]) count++;
     }
+    size_t extra_n = plan->extra_app_count;
+    if (extra_n > FRESH_MAX_EXTRA_APPS) extra_n = FRESH_MAX_EXTRA_APPS;
+    for (size_t i = 0; i < extra_n; ++i) {
+        if (plan->extra_app_ids[i][0]) count++;
+    }
     return count;
+}
+
+static bool is_local_system_pkg_id(const char *id) {
+    return !id || !id[0] ||
+           winkit_str_starts_with_ci(id, "ARP\\") ||
+           winkit_str_starts_with_ci(id, "MSIX\\");
+}
+
+bool fresh_plan_add_extra_app(fresh_plan *plan, const char *pkg_id) {
+    if (!plan || is_local_system_pkg_id(pkg_id) || !winget_is_valid_package_id(pkg_id)) {
+        return false;
+    }
+
+    /* If this ID is already in the curated popular catalog, select it there instead of duplicating. */
+    size_t app_count = apps_popular_count();
+    if (app_count > FRESH_MAX_APPS) app_count = FRESH_MAX_APPS;
+    for (size_t i = 0; i < app_count; ++i) {
+        const apps_popular_entry *e = apps_popular_get(i);
+        if (e && winkit_str_eq_ci(e->id, pkg_id)) {
+            plan->selected_apps[i] = true;
+            plan->install_apps = true;
+            return true;
+        }
+    }
+
+    size_t extra_n = plan->extra_app_count;
+    if (extra_n > FRESH_MAX_EXTRA_APPS) extra_n = FRESH_MAX_EXTRA_APPS;
+    for (size_t i = 0; i < extra_n; ++i) {
+        if (winkit_str_eq_ci(plan->extra_app_ids[i], pkg_id)) {
+            plan->install_apps = true;
+            return true;
+        }
+    }
+    if (extra_n >= FRESH_MAX_EXTRA_APPS) return false;
+
+    snprintf(plan->extra_app_ids[extra_n], sizeof plan->extra_app_ids[extra_n], "%s", pkg_id);
+    plan->extra_app_count = extra_n + 1;
+    plan->install_apps = true;
+    plan->profile = FRESH_PROFILE_CUSTOM;
+    return true;
+}
+
+bool fresh_plan_remove_extra_app(fresh_plan *plan, size_t index) {
+    if (!plan || index >= plan->extra_app_count || index >= FRESH_MAX_EXTRA_APPS) return false;
+    size_t extra_n = plan->extra_app_count;
+    if (extra_n > FRESH_MAX_EXTRA_APPS) extra_n = FRESH_MAX_EXTRA_APPS;
+    for (size_t i = index; i + 1 < extra_n; ++i) {
+        memcpy(plan->extra_app_ids[i], plan->extra_app_ids[i + 1], sizeof plan->extra_app_ids[i]);
+    }
+    plan->extra_app_ids[extra_n - 1][0] = '\0';
+    plan->extra_app_count = extra_n - 1;
+    return true;
+}
+
+void fresh_plan_clear_extra_apps(fresh_plan *plan) {
+    if (!plan) return;
+    memset(plan->extra_app_ids, 0, sizeof plan->extra_app_ids);
+    plan->extra_app_count = 0;
+}
+
+static bool is_non_microsoft_winget_pkg(const winget_package *p) {
+    if (!p || is_local_system_pkg_id(p->id) || !winget_is_valid_package_id(p->id)) return false;
+    if (winkit_str_starts_with_ci(p->id, "Microsoft.") ||
+        winkit_str_starts_with_ci(p->id, "Windows.") ||
+        winkit_str_eq_ci(p->id, "mzgs.WinKit")) {
+        return false;
+    }
+    if (p->source[0]) {
+        return winkit_str_eq_ci(p->source, "winget");
+    }
+    /* When source is omitted (e.g. unit tests), accept standard Publisher.Product IDs. */
+    return strchr(p->id, '.') != NULL;
+}
+
+size_t fresh_plan_capture_from_system(fresh_plan *plan,
+                                      const winget_package_list *installed,
+                                      const tweak_state *live_tweaks,
+                                      size_t tweak_count) {
+    if (!plan) return 0;
+
+    fresh_plan_clear(plan);
+    plan->create_restore_point = true;
+    plan->deprovision_bloat = true;
+    plan->profile = FRESH_PROFILE_CUSTOM;
+
+    size_t captured = 0;
+    size_t app_count = apps_popular_count();
+    if (app_count > FRESH_MAX_APPS) app_count = FRESH_MAX_APPS;
+
+    if (installed && installed->items) {
+        for (size_t i = 0; i < installed->count; ++i) {
+            const winget_package *p = &installed->items[i];
+            if (is_local_system_pkg_id(p->id) || !winget_is_valid_package_id(p->id)) continue;
+
+            int rt_idx = fresh_runtime_find_by_id(p->id);
+            if (rt_idx >= 0 && rt_idx < FRESH_MAX_RUNTIMES) {
+                if (!plan->selected_runtimes[rt_idx]) {
+                    plan->selected_runtimes[rt_idx] = true;
+                    plan->install_runtimes = true;
+                    captured++;
+                }
+                continue;
+            }
+
+            bool matched_popular = false;
+            for (size_t a = 0; a < app_count; ++a) {
+                const apps_popular_entry *entry = apps_popular_get(a);
+                if (entry && winkit_str_eq_ci(entry->id, p->id)) {
+                    if (!plan->selected_apps[a]) {
+                        plan->selected_apps[a] = true;
+                        plan->install_apps = true;
+                        captured++;
+                    }
+                    matched_popular = true;
+                    break;
+                }
+            }
+            if (matched_popular) continue;
+
+            if (is_non_microsoft_winget_pkg(p) && plan->extra_app_count < FRESH_MAX_EXTRA_APPS) {
+                bool dup = false;
+                for (size_t k = 0; k < plan->extra_app_count; ++k) {
+                    if (winkit_str_eq_ci(plan->extra_app_ids[k], p->id)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    snprintf(plan->extra_app_ids[plan->extra_app_count],
+                             sizeof plan->extra_app_ids[plan->extra_app_count], "%s", p->id);
+                    plan->extra_app_count++;
+                    plan->install_apps = true;
+                    captured++;
+                }
+            }
+        }
+    }
+
+    if (live_tweaks && tweak_count > 0) {
+        static const uint32_t k_preset_bits[] = {
+            TWEAK_PRESET_RECOMMENDED,
+            TWEAK_PRESET_PRIVACY,
+            TWEAK_PRESET_GAMING,
+            TWEAK_PRESET_MINIMAL,
+        };
+        size_t cat_count = tweak_catalog_count();
+        size_t limit = tweak_count < cat_count ? tweak_count : cat_count;
+
+        for (size_t b = 0; b < sizeof k_preset_bits / sizeof k_preset_bits[0]; ++b) {
+            uint32_t bit = k_preset_bits[b];
+            size_t total = 0;
+            size_t applied = 0;
+            for (size_t i = 0; i < limit; ++i) {
+                const tweak_def *def = tweak_catalog_get(i);
+                if (!def || (def->presets & bit) == 0) continue;
+                total++;
+                if (live_tweaks[i] == TWEAK_STATE_APPLIED) applied++;
+            }
+            /* Infer preset when at least 60% of its tweaks are currently applied. */
+            if (total > 0 && applied * 5 >= total * 3) {
+                plan->tweak_presets |= bit;
+            }
+        }
+        if (plan->tweak_presets != 0) {
+            plan->apply_tweaks = true;
+        }
+    }
+
+    plan->profile = FRESH_PROFILE_CUSTOM;
+    return captured;
 }
 
 size_t fresh_plan_total_enabled_steps(const fresh_plan *plan) {
@@ -407,6 +586,14 @@ void fresh_plan_count_pending_packages(const fresh_plan *plan,
             if (fresh_package_is_installed(entry->id, installed)) app_inst++;
             else app_need++;
         }
+
+        size_t extra_n = plan->extra_app_count;
+        if (extra_n > FRESH_MAX_EXTRA_APPS) extra_n = FRESH_MAX_EXTRA_APPS;
+        for (size_t i = 0; i < extra_n; ++i) {
+            if (!plan->extra_app_ids[i][0]) continue;
+            if (fresh_package_is_installed(plan->extra_app_ids[i], installed)) app_inst++;
+            else app_need++;
+        }
     }
 
     if (runtimes_needed_out) *runtimes_needed_out = rt_need;
@@ -469,6 +656,16 @@ char *fresh_plan_to_json(const fresh_plan *plan) {
         }
     }
     yyjson_mut_obj_add_val(doc, root, "apps", apps_arr);
+
+    yyjson_mut_val *extra_arr = yyjson_mut_arr(doc);
+    size_t extra_n = plan->extra_app_count;
+    if (extra_n > FRESH_MAX_EXTRA_APPS) extra_n = FRESH_MAX_EXTRA_APPS;
+    for (size_t i = 0; i < extra_n; ++i) {
+        if (plan->extra_app_ids[i][0]) {
+            yyjson_mut_arr_add_strcpy(doc, extra_arr, plan->extra_app_ids[i]);
+        }
+    }
+    yyjson_mut_obj_add_val(doc, root, "extra_apps", extra_arr);
 
     yyjson_mut_obj_add_bool(doc, root, "silent_winget", plan->silent_winget);
     yyjson_mut_obj_add_bool(doc, root, "upgrade_existing_apps", plan->upgrade_existing_apps);
@@ -576,6 +773,7 @@ bool fresh_plan_from_json(const char *json, fresh_plan *plan_out, size_t *matche
         yyjson_arr_foreach(v, idx, max, item) {
             const char *id = yyjson_get_str(item);
             if (!id || !id[0]) continue;
+            bool matched = false;
             for (size_t a = 0; a < app_count; ++a) {
                 const apps_popular_entry *entry = apps_popular_get(a);
                 if (entry && winkit_str_eq_ci(entry->id, id)) {
@@ -583,8 +781,64 @@ bool fresh_plan_from_json(const char *json, fresh_plan *plan_out, size_t *matche
                         parsed.selected_apps[a] = true;
                         matched_pkgs++;
                     }
+                    matched = true;
                     break;
                 }
+            }
+            if (!matched && !is_local_system_pkg_id(id) && winget_is_valid_package_id(id) &&
+                parsed.extra_app_count < FRESH_MAX_EXTRA_APPS) {
+                bool dup = false;
+                for (size_t k = 0; k < parsed.extra_app_count; ++k) {
+                    if (winkit_str_eq_ci(parsed.extra_app_ids[k], id)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    snprintf(parsed.extra_app_ids[parsed.extra_app_count++],
+                             WINGET_ID_MAX, "%s", id);
+                    matched_pkgs++;
+                }
+            }
+        }
+    }
+
+    if ((v = yyjson_obj_get(root, "extra_apps")) && yyjson_is_arr(v)) {
+        recognized_any = true;
+        size_t app_count = apps_popular_count();
+        if (app_count > FRESH_MAX_APPS) app_count = FRESH_MAX_APPS;
+        size_t idx = 0, max = 0;
+        yyjson_val *item = NULL;
+        yyjson_arr_foreach(v, idx, max, item) {
+            const char *id = yyjson_get_str(item);
+            if (is_local_system_pkg_id(id) || !winget_is_valid_package_id(id)) continue;
+
+            /* If ID moved into popular catalog, map cleanly there; otherwise append to extra_app_ids. */
+            bool in_popular = false;
+            for (size_t a = 0; a < app_count; ++a) {
+                const apps_popular_entry *entry = apps_popular_get(a);
+                if (entry && winkit_str_eq_ci(entry->id, id)) {
+                    if (!parsed.selected_apps[a]) {
+                        parsed.selected_apps[a] = true;
+                        matched_pkgs++;
+                    }
+                    in_popular = true;
+                    break;
+                }
+            }
+            if (in_popular || parsed.extra_app_count >= FRESH_MAX_EXTRA_APPS) continue;
+
+            bool dup = false;
+            for (size_t k = 0; k < parsed.extra_app_count; ++k) {
+                if (winkit_str_eq_ci(parsed.extra_app_ids[k], id)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                snprintf(parsed.extra_app_ids[parsed.extra_app_count++],
+                         WINGET_ID_MAX, "%s", id);
+                matched_pkgs++;
             }
         }
     }

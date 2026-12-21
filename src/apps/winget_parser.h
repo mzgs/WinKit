@@ -21,6 +21,7 @@ typedef struct {
     char source[WINGET_SOURCE_MAX];
     char match[WINGET_MATCH_MAX];
     bool explicit_target;
+    bool is_pinned;
 } winget_package;
 
 typedef struct {
@@ -45,6 +46,12 @@ bool winget_package_list_push(winget_package_list *list, const winget_package *p
 bool winget_parse_table_output(const char *raw_output, winget_parse_mode mode,
                                winget_package_list *out);
 
+/* Parse fixed-column UTF-8 output from `winget pin list` into pinned package entries. */
+bool winget_parse_pin_list_output(const char *raw_output, winget_package_list *out);
+
+/* Mark matching package IDs in `list` as pinned (and others as unpinned). Returns pinned count. */
+size_t winget_apply_pins(winget_package_list *list, const winget_package_list *pins);
+
 /* Extract version string from `winget --version` output (e.g. "v1.30.320"). */
 bool winget_parse_version_output(const char *raw_output, char *version_out, size_t cap);
 
@@ -64,6 +71,16 @@ bool winget_build_upgrade_cmdline(const char *id, const char *source, bool silen
                                   char *out, size_t cap);
 bool winget_build_uninstall_cmdline(const char *id, const char *source, bool silent,
                                     char *out, size_t cap);
+bool winget_build_pin_list_cmdline(char *out, size_t cap);
+bool winget_build_pin_add_cmdline(const char *id, const char *source, bool blocking,
+                                  char *out, size_t cap);
+bool winget_build_pin_remove_cmdline(const char *id, const char *source,
+                                     char *out, size_t cap);
+
+/* Export / import installed package lists (WinGet-compatible JSON + WinKit metadata).
+ * Caller must free() string returned by winget_export_packages_json. */
+char *winget_export_packages_json(const winget_package_list *list);
+bool winget_import_packages_json(const char *json, winget_package_list *out);
 
 /* Serialize / deserialize cached inventory snapshots (caller frees returned JSON string). */
 char *winget_inventory_cache_to_json(const winget_package_list *installed,

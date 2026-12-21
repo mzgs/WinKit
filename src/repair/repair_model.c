@@ -132,6 +132,71 @@ static const repair_task_def k_repair_tasks[REPAIR_TASK_COUNT] = {
         .needs_confirm = true,
         .recommends_reboot = true,
     },
+    {
+        .id = REPAIR_TASK_ICON_THUMB_CACHE,
+        .slug = "icon_thumb_cache",
+        .name = "Rebuild Icon & Thumbnail Cache",
+        .description = "Restarts Windows Explorer and clears corrupted IconCache.db, iconcache_*.db, and thumbcache_*.db files to fix blank or broken icons.",
+        .command_preview = "stop explorer.exe -> delete iconcache_*.db & thumbcache_*.db -> start explorer.exe",
+        .duration_hint = "~5 sec",
+        .category = REPAIR_CAT_SHELL,
+        .risk = REPAIR_RISK_MODERATE,
+        .needs_admin = false,
+        .needs_confirm = true,
+        .recommends_reboot = false,
+    },
+    {
+        .id = REPAIR_TASK_PRINT_SPOOLER,
+        .slug = "print_spooler_reset",
+        .name = "Clear Stuck Print Spooler Queue",
+        .description = "Stops the Print Spooler service, removes stuck print job files from System32\\spool\\PRINTERS, and restarts the service.",
+        .command_preview = "stop Spooler -> delete %SystemRoot%\\System32\\spool\\PRINTERS\\* -> start Spooler",
+        .duration_hint = "~5 sec",
+        .category = REPAIR_CAT_SHELL,
+        .risk = REPAIR_RISK_MODERATE,
+        .needs_admin = true,
+        .needs_confirm = true,
+        .recommends_reboot = false,
+    },
+    {
+        .id = REPAIR_TASK_STORE_CACHE,
+        .slug = "store_cache_reset",
+        .name = "Reset Microsoft Store & WinGet Cache",
+        .description = "Clears the Microsoft Store local cache (wsreset.exe with timeout guard) and refreshes WinGet package sources.",
+        .command_preview = "clear Store LocalCache -> wsreset.exe -> winget source update",
+        .duration_hint = "~15 sec",
+        .category = REPAIR_CAT_UPDATE,
+        .risk = REPAIR_RISK_SAFE,
+        .needs_admin = false,
+        .needs_confirm = false,
+        .recommends_reboot = false,
+    },
+    {
+        .id = REPAIR_TASK_TIME_SYNC,
+        .slug = "time_sync",
+        .name = "Force Windows Time (NTP) Sync",
+        .description = "Starts the Windows Time service (w32time) if stopped and forces an NTP clock resync to resolve clock skew and TLS/certificate errors.",
+        .command_preview = "start w32time -> w32tm.exe /resync /force",
+        .duration_hint = "~5 sec",
+        .category = REPAIR_CAT_SHELL,
+        .risk = REPAIR_RISK_SAFE,
+        .needs_admin = true,
+        .needs_confirm = false,
+        .recommends_reboot = false,
+    },
+    {
+        .id = REPAIR_TASK_CHKDSK_CHECK,
+        .slug = "chkdsk_check",
+        .name = "Check System Drive Integrity & Dirty Bit",
+        .description = "Queries the NTFS dirty bit and runs a safe read-only CHKDSK verification on the Windows system drive without forcing a reboot.",
+        .command_preview = "fsutil.exe dirty query C: && chkdsk.exe C:",
+        .duration_hint = "1–3 min",
+        .category = REPAIR_CAT_INTEGRITY,
+        .risk = REPAIR_RISK_SAFE,
+        .needs_admin = true,
+        .needs_confirm = false,
+        .recommends_reboot = false,
+    },
 };
 
 size_t repair_task_count(void) {
@@ -156,6 +221,7 @@ const char *repair_category_label(repair_category cat) {
     case REPAIR_CAT_INTEGRITY: return "System Integrity";
     case REPAIR_CAT_UPDATE:    return "Windows Update";
     case REPAIR_CAT_NETWORK:   return "Network Stack";
+    case REPAIR_CAT_SHELL:     return "Shell & System";
     default:                   return "Repair";
     }
 }
@@ -165,6 +231,7 @@ const char *repair_category_icon(repair_category cat) {
     case REPAIR_CAT_INTEGRITY: return CUI_ICON_SHIELD;
     case REPAIR_CAT_UPDATE:    return CUI_ICON_REFRESH_CW;
     case REPAIR_CAT_NETWORK:   return CUI_ICON_WIFI;
+    case REPAIR_CAT_SHELL:     return CUI_ICON_SETTINGS;
     default:                   return CUI_ICON_SHIELD;
     }
 }

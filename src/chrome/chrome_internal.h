@@ -37,7 +37,7 @@ bool chrome_handle_window_closing(app_chrome *chrome);
 typedef struct {
     cui_command commands[APP_MAX_PALETTE_COMMANDS];
     int count;
-    char text_pool[8192];
+    char text_pool[32768];
     size_t text_used;
 } chrome_palette_snapshot;
 void chrome_collect_palette_snapshot(app_chrome *chrome, cui_ctx *ui, chrome_palette_snapshot *out);

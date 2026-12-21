@@ -13,6 +13,15 @@
 #include <initguid.h>
 #include <setupapi.h>
 #include <devpkey.h>
+#include <devguid.h>
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4201)
+#endif
+#include <poclass.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 #include <dxgi.h>
 #include <powrprof.h>
 #include <lm.h>
@@ -30,6 +39,7 @@
 #include "sysinfo_service.h"
 #include "sysinfo_thermal.h"
 #include "platform.h"
+#include "winkit_common.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -333,6 +343,7 @@ static void collect_os_info(sysinfo_os *os) {
         FreeLibrary(tbs);
     }
 
+    os->has_oem_key = winkit_read_oem_product_key(os->oem_product_key, sizeof os->oem_product_key);
     os->uptime_seconds = GetTickCount64() / 1000ULL;
 }
 
@@ -1322,6 +1333,144 @@ static void collect_network_adapters(sysinfo_snapshot *snap) {
 
 /* ---------------- Power & Battery Collector ---------------- */
 
+static void query_battery_string_ioctl(HANDLE hbat, ULONG tag,
+                                       BATTERY_QUERY_INFORMATION_LEVEL level,
+                                       char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+
+    BATTERY_QUERY_INFORMATION bqi;
+    memset(&bqi, 0, sizeof bqi);
+    bqi.BatteryTag = tag;
+    bqi.InformationLevel = level;
+
+    wchar_t wbuf[256];
+    memset(wbuf, 0, sizeof wbuf);
+    DWORD ret = 0;
+    if (DeviceIoControl(hbat, IOCTL_BATTERY_QUERY_INFORMATION,
+                        &bqi, sizeof bqi,
+                        wbuf, sizeof wbuf - sizeof(wchar_t),
+                        &ret, NULL) && ret >= sizeof(wchar_t)) {
+        wbuf[(sizeof wbuf / sizeof wbuf[0]) - 1] = L'\0';
+        wide_to_utf8(wbuf, out, cap);
+        sysinfo_trim_spaces(out);
+    }
+}
+
+static void collect_battery_health_ioctl(sysinfo_power *pwr) {
+    HDEVINFO hdev = SetupDiGetClassDevsW(&GUID_DEVCLASS_BATTERY, NULL, NULL,
+                                         DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (hdev == INVALID_HANDLE_VALUE) return;
+
+    uint64_t sum_design = 0;
+    uint64_t sum_full = 0;
+    bool any_relative = false;
+    bool found_system_bat = false;
+
+    for (DWORD idx = 0; idx < 16; ++idx) {
+        SP_DEVICE_INTERFACE_DATA did;
+        memset(&did, 0, sizeof did);
+        did.cbSize = sizeof did;
+        if (!SetupDiEnumDeviceInterfaces(hdev, NULL, &GUID_DEVCLASS_BATTERY, idx, &did)) {
+            break;
+        }
+
+        DWORD cb_req = 0;
+        SetupDiGetDeviceInterfaceDetailW(hdev, &did, NULL, 0, &cb_req, NULL);
+        if (cb_req == 0 || cb_req > 65536) continue;
+
+        PSP_DEVICE_INTERFACE_DETAIL_DATA_W detail = calloc(1, cb_req);
+        if (!detail) continue;
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+
+        if (!SetupDiGetDeviceInterfaceDetailW(hdev, &did, detail, cb_req, &cb_req, NULL)) {
+            free(detail);
+            continue;
+        }
+
+        HANDLE hbat = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hbat == INVALID_HANDLE_VALUE) {
+            hbat = CreateFileW(detail->DevicePath, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        }
+        free(detail);
+        if (hbat == INVALID_HANDLE_VALUE) continue;
+
+        ULONG wait_ms = 0;
+        ULONG tag = BATTERY_TAG_INVALID;
+        DWORD ret = 0;
+        if (!DeviceIoControl(hbat, IOCTL_BATTERY_QUERY_TAG,
+                             &wait_ms, sizeof wait_ms,
+                             &tag, sizeof tag,
+                             &ret, NULL) || tag == BATTERY_TAG_INVALID) {
+            CloseHandle(hbat);
+            continue;
+        }
+
+        BATTERY_QUERY_INFORMATION bqi;
+        memset(&bqi, 0, sizeof bqi);
+        bqi.BatteryTag = tag;
+        bqi.InformationLevel = BatteryInformation;
+
+        BATTERY_INFORMATION bi;
+        memset(&bi, 0, sizeof bi);
+        if (!DeviceIoControl(hbat, IOCTL_BATTERY_QUERY_INFORMATION,
+                             &bqi, sizeof bqi,
+                             &bi, sizeof bi,
+                             &ret, NULL)) {
+            CloseHandle(hbat);
+            continue;
+        }
+
+        /* Skip non-system or short-term UPS batteries */
+        if ((bi.Capabilities & BATTERY_SYSTEM_BATTERY) == 0 ||
+            (bi.Capabilities & BATTERY_IS_SHORT_TERM) != 0) {
+            CloseHandle(hbat);
+            continue;
+        }
+
+        found_system_bat = true;
+        if ((bi.Capabilities & BATTERY_CAPACITY_RELATIVE) != 0) {
+            any_relative = true;
+        }
+        if (bi.DesignedCapacity != BATTERY_UNKNOWN_CAPACITY) {
+            sum_design += (uint64_t)bi.DesignedCapacity;
+        }
+        if (bi.FullChargedCapacity != BATTERY_UNKNOWN_CAPACITY) {
+            sum_full += (uint64_t)bi.FullChargedCapacity;
+        }
+        if (bi.CycleCount > pwr->cycle_count) {
+            pwr->cycle_count = (uint32_t)bi.CycleCount;
+        }
+        if (!pwr->battery_chemistry[0]) {
+            char chem[5] = { 0 };
+            memcpy(chem, bi.Chemistry, 4);
+            chem[4] = '\0';
+            sysinfo_format_battery_chemistry(chem, pwr->battery_chemistry, sizeof pwr->battery_chemistry);
+        }
+        if (!pwr->battery_name[0]) {
+            query_battery_string_ioctl(hbat, tag, BatteryDeviceName,
+                                       pwr->battery_name, sizeof pwr->battery_name);
+        }
+
+        CloseHandle(hbat);
+    }
+
+    SetupDiDestroyDeviceInfoList(hdev);
+
+    if (found_system_bat) {
+        pwr->has_battery = true;
+    }
+    if (!any_relative && sum_design > 0 && sum_full > 0) {
+        pwr->design_capacity_mwh = sum_design > UINT32_MAX ? UINT32_MAX : (uint32_t)sum_design;
+        pwr->full_charge_capacity_mwh = sum_full > UINT32_MAX ? UINT32_MAX : (uint32_t)sum_full;
+        sysinfo_compute_battery_health(pwr);
+    }
+}
+
 static void collect_power_info(sysinfo_power *pwr) {
     snprintf(pwr->power_plan, sizeof pwr->power_plan, "Unknown");
     GUID *active_scheme = NULL;
@@ -1356,6 +1505,8 @@ static void collect_power_info(sysinfo_power *pwr) {
             snprintf(pwr->status_text, sizeof pwr->status_text, "On battery");
         }
     }
+
+    collect_battery_health_ioctl(pwr);
 }
 
 /* ---------------- Full Scan Worker ---------------- */

@@ -146,6 +146,8 @@ static void test_json_snapshot_export(void) {
         .enabled = true,
         .can_toggle = true,
         .can_delete = true,
+        .sig_status = WINKIT_SIG_SIGNED_VALID,
+        .sig_signer = "Sample Co LLC",
     };
     CHECK(startup_item_list_push(&startups, &si));
 
@@ -157,6 +159,7 @@ static void test_json_snapshot_export(void) {
         .command = "C:\\Apps\\backup.exe",
         .state = SCHED_STATE_READY,
         .enabled = true,
+        .sig_status = WINKIT_SIG_UNSIGNED,
     };
     CHECK(sched_task_list_push(&tasks, &ti));
 
@@ -167,6 +170,8 @@ static void test_json_snapshot_export(void) {
         .start_type = SVC_START_AUTO_DELAYED,
         .pid = 1234,
         .can_stop = true,
+        .sig_status = WINKIT_SIG_INVALID,
+        .sig_signer = "Untrusted Cert",
     };
     CHECK(win_service_list_push(&services, &sv));
 
@@ -177,6 +182,11 @@ static void test_json_snapshot_export(void) {
         .working_set_bytes = 42 * 1024 * 1024,
         .name = "sample.exe",
         .image_path = "C:\\Apps\\sample.exe",
+        .priority_class = ABOVE_NORMAL_PRIORITY_CLASS,
+        .affinity_mask = 0x0Full,
+        .system_affinity_mask = 0xFFull,
+        .sig_status = WINKIT_SIG_SIGNED_VALID,
+        .sig_signer = "Sample Co LLC",
     };
     CHECK(win_process_list_push(&procs, &pr));
 
@@ -188,10 +198,33 @@ static void test_json_snapshot_export(void) {
         if (doc) {
             yyjson_val *root = yyjson_doc_get_root(doc);
             CHECK(yyjson_is_obj(root));
-            CHECK(yyjson_arr_size(yyjson_obj_get(root, "startup_entries")) == 1);
-            CHECK(yyjson_arr_size(yyjson_obj_get(root, "scheduled_tasks")) == 1);
-            CHECK(yyjson_arr_size(yyjson_obj_get(root, "services")) == 1);
-            CHECK(yyjson_arr_size(yyjson_obj_get(root, "processes")) == 1);
+            yyjson_val *arr_s = yyjson_obj_get(root, "startup_entries");
+            yyjson_val *arr_t = yyjson_obj_get(root, "scheduled_tasks");
+            yyjson_val *arr_v = yyjson_obj_get(root, "services");
+            yyjson_val *arr_p = yyjson_obj_get(root, "processes");
+            CHECK(yyjson_arr_size(arr_s) == 1);
+            CHECK(yyjson_arr_size(arr_t) == 1);
+            CHECK(yyjson_arr_size(arr_v) == 1);
+            CHECK(yyjson_arr_size(arr_p) == 1);
+
+            yyjson_val *s0 = yyjson_arr_get_first(arr_s);
+            CHECK(strcmp(yyjson_get_str(yyjson_obj_get(s0, "sig_status")), "Signed") == 0);
+            CHECK(strcmp(yyjson_get_str(yyjson_obj_get(s0, "sig_signer")), "Sample Co LLC") == 0);
+            CHECK(yyjson_get_bool(yyjson_obj_get(s0, "is_nonstandard")) == false);
+
+            yyjson_val *t0 = yyjson_arr_get_first(arr_t);
+            CHECK(strcmp(yyjson_get_str(yyjson_obj_get(t0, "sig_status")), "Unsigned") == 0);
+
+            yyjson_val *v0 = yyjson_arr_get_first(arr_v);
+            CHECK(strcmp(yyjson_get_str(yyjson_obj_get(v0, "sig_status")), "Invalid") == 0);
+            CHECK(strcmp(yyjson_get_str(yyjson_obj_get(v0, "sig_signer")), "Untrusted Cert") == 0);
+
+            yyjson_val *p0 = yyjson_arr_get_first(arr_p);
+            CHECK(strcmp(yyjson_get_str(yyjson_obj_get(p0, "sig_status")), "Signed") == 0);
+            CHECK(strcmp(yyjson_get_str(yyjson_obj_get(p0, "sig_signer")), "Sample Co LLC") == 0);
+            CHECK(strcmp(yyjson_get_str(yyjson_obj_get(p0, "priority")), "Above Normal") == 0);
+            CHECK(yyjson_get_uint(yyjson_obj_get(p0, "affinity_mask")) == 0x0Full);
+
             yyjson_doc_free(doc);
         }
         free(json);
@@ -201,6 +234,136 @@ static void test_json_snapshot_export(void) {
     sched_task_list_free(&tasks);
     win_service_list_free(&services);
     win_process_list_free(&procs);
+}
+
+static void test_autorun_sources_and_winlogon_checks(void) {
+    CHECK(strcmp(startup_source_short_label(STARTUP_SRC_WINLOGON), "Winlogon") == 0);
+    CHECK(strcmp(startup_source_short_label(STARTUP_SRC_IFEO), "IFEO") == 0);
+    CHECK(strcmp(startup_source_short_label(STARTUP_SRC_BHO), "BHO") == 0);
+
+    CHECK(strstr(startup_source_label(STARTUP_SRC_WINLOGON), "Winlogon") != NULL);
+    CHECK(strstr(startup_source_label(STARTUP_SRC_IFEO), "IFEO") != NULL);
+    CHECK(strstr(startup_source_label(STARTUP_SRC_BHO), "Browser Helper Object") != NULL);
+
+    CHECK(startup_source_is_machine(STARTUP_SRC_WINLOGON));
+    CHECK(startup_source_is_machine(STARTUP_SRC_IFEO));
+    CHECK(startup_source_is_machine(STARTUP_SRC_BHO));
+    CHECK(startup_source_is_registry(STARTUP_SRC_WINLOGON));
+    CHECK(startup_source_is_registry(STARTUP_SRC_IFEO));
+    CHECK(startup_source_is_registry(STARTUP_SRC_BHO));
+    CHECK(!startup_source_is_folder(STARTUP_SRC_WINLOGON));
+    CHECK(!startup_source_is_folder(STARTUP_SRC_IFEO));
+    CHECK(!startup_source_is_folder(STARTUP_SRC_BHO));
+    CHECK(startup_source_is_advanced_autorun(STARTUP_SRC_WINLOGON));
+    CHECK(startup_source_is_advanced_autorun(STARTUP_SRC_IFEO));
+    CHECK(startup_source_is_advanced_autorun(STARTUP_SRC_BHO));
+    CHECK(!startup_source_is_advanced_autorun(STARTUP_SRC_HKCU_RUN));
+
+    /* Winlogon standard vs non-standard detection */
+    CHECK(!startup_winlogon_is_nonstandard("Userinit", "C:\\Windows\\system32\\userinit.exe,"));
+    CHECK(!startup_winlogon_is_nonstandard("Userinit", "C:\\Windows\\System32\\userinit.exe"));
+    CHECK(!startup_winlogon_is_nonstandard("Userinit", "%SystemRoot%\\System32\\userinit.exe,"));
+    CHECK(!startup_winlogon_is_nonstandard("Userinit", "userinit.exe,"));
+    CHECK(startup_winlogon_is_nonstandard("Userinit", "C:\\Windows\\system32\\userinit.exe, C:\\evil.exe"));
+    CHECK(startup_winlogon_is_nonstandard("Userinit", "C:\\Temp\\fake.exe"));
+    CHECK(startup_winlogon_is_nonstandard("Userinit", "   "));
+
+    CHECK(!startup_winlogon_is_nonstandard("Shell", "explorer.exe"));
+    CHECK(!startup_winlogon_is_nonstandard("Shell", "C:\\Windows\\explorer.exe"));
+    CHECK(!startup_winlogon_is_nonstandard("Shell", "%SystemRoot%\\explorer.exe"));
+    CHECK(startup_winlogon_is_nonstandard("Shell", "explorer.exe, evil.exe"));
+    CHECK(startup_winlogon_is_nonstandard("Shell", "cmd.exe"));
+    CHECK(startup_winlogon_is_nonstandard("Shell", ""));
+
+    CHECK(!startup_sig_is_unsigned(WINKIT_SIG_SIGNED_VALID));
+    CHECK(!startup_sig_is_unsigned(WINKIT_SIG_UNKNOWN));
+    CHECK(!startup_sig_is_unsigned(WINKIT_SIG_NOT_FOUND));
+    CHECK(startup_sig_is_unsigned(WINKIT_SIG_UNSIGNED));
+    CHECK(startup_sig_is_unsigned(WINKIT_SIG_INVALID));
+}
+
+static void test_priority_affinity_and_pid_tree(void) {
+    /* Priority labels & mappings */
+    CHECK(strcmp(startup_priority_class_label(IDLE_PRIORITY_CLASS), "Idle") == 0);
+    CHECK(strcmp(startup_priority_class_label(BELOW_NORMAL_PRIORITY_CLASS), "Below Normal") == 0);
+    CHECK(strcmp(startup_priority_class_label(NORMAL_PRIORITY_CLASS), "Normal") == 0);
+    CHECK(strcmp(startup_priority_class_label(ABOVE_NORMAL_PRIORITY_CLASS), "Above Normal") == 0);
+    CHECK(strcmp(startup_priority_class_label(HIGH_PRIORITY_CLASS), "High") == 0);
+    CHECK(strcmp(startup_priority_class_label(REALTIME_PRIORITY_CLASS), "Realtime") == 0);
+    CHECK(strcmp(startup_priority_class_label(0), "Unknown") == 0);
+
+    CHECK(startup_priority_class_is_allowed(IDLE_PRIORITY_CLASS));
+    CHECK(startup_priority_class_is_allowed(BELOW_NORMAL_PRIORITY_CLASS));
+    CHECK(startup_priority_class_is_allowed(NORMAL_PRIORITY_CLASS));
+    CHECK(startup_priority_class_is_allowed(ABOVE_NORMAL_PRIORITY_CLASS));
+    CHECK(startup_priority_class_is_allowed(HIGH_PRIORITY_CLASS));
+    CHECK(!startup_priority_class_is_allowed(REALTIME_PRIORITY_CLASS));
+    CHECK(!startup_priority_class_is_allowed(0));
+
+    for (int i = 0; i < 5; ++i) {
+        uint32_t cls = startup_index_to_priority_class(i);
+        CHECK(startup_priority_class_is_allowed(cls));
+        CHECK(startup_priority_class_to_index(cls) == i);
+    }
+
+    /* Affinity validation & formatting */
+    CHECK(startup_affinity_mask_is_valid(0x01ull, 0x0Full));
+    CHECK(startup_affinity_mask_is_valid(0x0Full, 0x0Full));
+    CHECK(startup_affinity_mask_is_valid(0x05ull, 0x0Full));
+    CHECK(!startup_affinity_mask_is_valid(0x00ull, 0x0Full));
+    CHECK(!startup_affinity_mask_is_valid(0x10ull, 0x0Full));
+    CHECK(!startup_affinity_mask_is_valid(0x01ull, 0x00ull));
+    CHECK(startup_affinity_mask_count_cores(0x00ull) == 0u);
+    CHECK(startup_affinity_mask_count_cores(0x0Full) == 4u);
+    CHECK(startup_affinity_mask_count_cores(0xA5ull) == 4u);
+
+    char abuf[64];
+    startup_format_affinity_mask(0x0Full, 0x0Full, abuf, sizeof abuf);
+    CHECK(strcmp(abuf, "All 4 cores") == 0);
+    startup_format_affinity_mask(0x03ull, 0x0Full, abuf, sizeof abuf);
+    CHECK(strstr(abuf, "2 / 4 cores") != NULL);
+    startup_format_affinity_mask(0x00ull, 0x0Full, abuf, sizeof abuf);
+    CHECK(strcmp(abuf, "—") == 0);
+
+    /* Pure descendant PID tree collector */
+    static const startup_pid_node snap[] = {
+        { .pid = 4,    .parent_pid = 0,   .name = "System" },
+        { .pid = 100,  .parent_pid = 4,   .name = "launcher.exe" },
+        { .pid = 200,  .parent_pid = 100, .name = "worker_a.exe" },
+        { .pid = 201,  .parent_pid = 100, .name = "worker_b.exe" },
+        { .pid = 300,  .parent_pid = 200, .name = "subtask.exe" },
+        { .pid = 301,  .parent_pid = 100, .name = "lsass.exe" },     /* critical child -> skip */
+        { .pid = 302,  .parent_pid = 301, .name = "under_crit.exe" },/* child of skipped -> skip */
+        { .pid = 999,  .parent_pid = 100, .name = "winkit.exe" },    /* self_pid -> skip */
+        { .pid = 500,  .parent_pid = 501, .name = "cycle_a.exe" },   /* cycle pair */
+        { .pid = 501,  .parent_pid = 500, .name = "cycle_b.exe" },
+    };
+    size_t n_snap = sizeof snap / sizeof snap[0];
+    uint32_t out[16];
+
+    size_t got = startup_collect_descendant_pids(snap, n_snap, 100, 999, out, 16);
+    CHECK(got == 4);
+    if (got == 4) {
+        /* Deepest descendant first, root last */
+        CHECK(out[0] == 300);
+        CHECK(out[3] == 100);
+        bool has_200 = (out[1] == 200 || out[2] == 200);
+        bool has_201 = (out[1] == 201 || out[2] == 201);
+        CHECK(has_200 && has_201);
+    }
+
+    /* Cycle resistance */
+    got = startup_collect_descendant_pids(snap, n_snap, 500, 999, out, 16);
+    CHECK(got == 2);
+    if (got == 2) {
+        CHECK(out[0] == 501 && out[1] == 500);
+    }
+
+    /* Refuse critical root, self root, and missing PID */
+    CHECK(startup_collect_descendant_pids(snap, n_snap, 4, 999, out, 16) == 0);
+    CHECK(startup_collect_descendant_pids(snap, n_snap, 301, 999, out, 16) == 0);
+    CHECK(startup_collect_descendant_pids(snap, n_snap, 999, 999, out, 16) == 0);
+    CHECK(startup_collect_descendant_pids(snap, n_snap, 77777, 999, out, 16) == 0);
 }
 
 static void test_live_readonly_service_scan(void) {
@@ -235,31 +398,64 @@ static void test_live_readonly_service_scan(void) {
     }
     CHECK(st.has_cpu_sample);
     CHECK(st.total_cpu_percent >= 0.0f && st.total_cpu_percent <= 100.0f);
+    CHECK(st.system_affinity_mask != 0);
+    CHECK(st.logical_cpu_count >= 1);
 
+    startup_item_list startups;
     win_service_list svcs;
     win_process_list procs;
     sched_task_list tasks;
+    startup_item_list_init(&startups);
     win_service_list_init(&svcs);
     win_process_list_init(&procs);
     sched_task_list_init(&tasks);
 
+    CHECK(startup_service_copy_startups(svc, &startups));
     CHECK(startup_service_copy_services(svc, &svcs));
     CHECK(startup_service_copy_processes(svc, &procs));
     CHECK(startup_service_copy_tasks(svc, &tasks));
     CHECK(svcs.count > 10);
     CHECK(procs.count > 5);
 
-    /* Ensure our own process is found and flagged as is_self */
+    /* Verify Winlogon autoruns and signature verification populate on live Windows */
+    bool found_winlogon = false;
+    for (size_t i = 0; i < startups.count; ++i) {
+        if (startups.items[i].source == STARTUP_SRC_WINLOGON) {
+            found_winlogon = true;
+            break;
+        }
+    }
+    CHECK(found_winlogon);
+
+    bool found_signed_svc = false;
+    for (size_t i = 0; i < svcs.count; ++i) {
+        if (svcs.items[i].sig_status == WINKIT_SIG_SIGNED_VALID) {
+            found_signed_svc = true;
+            break;
+        }
+    }
+    CHECK(found_signed_svc);
+
+    /* Ensure our own process is found, flagged as is_self, and has priority, affinity & signature */
     bool found_self = false;
+    bool self_has_prio_aff_sig = false;
     DWORD my_pid = GetCurrentProcessId();
     for (size_t i = 0; i < procs.count; ++i) {
         if (procs.items[i].pid == my_pid) {
             found_self = procs.items[i].is_self;
+            self_has_prio_aff_sig =
+                procs.items[i].priority_class != 0 &&
+                procs.items[i].affinity_mask != 0 &&
+                startup_affinity_mask_is_valid(procs.items[i].affinity_mask,
+                                               procs.items[i].system_affinity_mask) &&
+                procs.items[i].sig_status != WINKIT_SIG_UNKNOWN;
             break;
         }
     }
     CHECK(found_self);
+    CHECK(self_has_prio_aff_sig);
 
+    startup_item_list_free(&startups);
     win_service_list_free(&svcs);
     win_process_list_free(&procs);
     sched_task_list_free(&tasks);
@@ -350,11 +546,66 @@ static void test_startup_page_headless_render(void) {
         .hosted_services = "Spooler",
         .hosted_service_count = 1,
         .is_microsoft = true,
+        .priority_class = NORMAL_PRIORITY_CLASS,
+        .affinity_mask = 0x0Full,
+        .system_affinity_mask = 0x0Full,
+        .sig_status = WINKIT_SIG_SIGNED_VALID,
+        .sig_signer = "Microsoft Windows",
     };
     win_process_list_push(&page.processes, &pr);
 
     CHECK(startup_page_sidebar_badge(&page) != NULL);
     CHECK(strcmp(startup_page_sidebar_badge(&page), "1") == 0);
+
+    /* Add deeper autoruns & unsigned items after badge check to exercise new UI widgets */
+    startup_item si_winlogon = {
+        .id = "winlogon:Shell",
+        .name = "Winlogon: Shell",
+        .value_name = "Shell",
+        .location = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+        .command = "explorer.exe, C:\\Temp\\hook.exe",
+        .target_path = "C:\\Temp\\hook.exe",
+        .source = STARTUP_SRC_WINLOGON,
+        .enabled = true,
+        .can_toggle = false,
+        .can_delete = false,
+        .needs_admin = true,
+        .is_nonstandard = true,
+        .sig_status = WINKIT_SIG_UNSIGNED,
+    };
+    startup_item si_ifeo = {
+        .id = "ifeo:notepad.exe",
+        .name = "IFEO: notepad.exe",
+        .value_name = "notepad.exe",
+        .location = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\notepad.exe",
+        .command = "C:\\Tools\\dbg.exe",
+        .target_path = "C:\\Tools\\dbg.exe",
+        .source = STARTUP_SRC_IFEO,
+        .enabled = true,
+        .can_toggle = false,
+        .can_delete = true,
+        .needs_admin = true,
+        .sig_status = WINKIT_SIG_INVALID,
+        .sig_signer = "Bad Cert",
+    };
+    startup_item si_bho = {
+        .id = "bho:{11111111-2222-3333-4444-555555555555}",
+        .name = "Sample BHO",
+        .value_name = "{11111111-2222-3333-4444-555555555555}",
+        .location = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects",
+        .command = "C:\\Program Files\\Sample\\bho.dll",
+        .target_path = "C:\\Program Files\\Sample\\bho.dll",
+        .source = STARTUP_SRC_BHO,
+        .enabled = true,
+        .can_toggle = false,
+        .can_delete = true,
+        .needs_admin = true,
+        .sig_status = WINKIT_SIG_SIGNED_VALID,
+        .sig_signer = "Sample Corp",
+    };
+    startup_item_list_push(&page.startups, &si_winlogon);
+    startup_item_list_push(&page.startups, &si_ifeo);
+    startup_item_list_push(&page.startups, &si_bho);
 
     cui_ctx *ui = cui_create(NULL);
     CHECK(ui != NULL);
@@ -402,6 +653,21 @@ static void test_startup_page_headless_render(void) {
     startup_page_draw(&page, ui, NULL, false);
     cui_end_frame(ui);
 
+    /* Also exercise Unsigned Only filter across all 4 tabs and Winlogon inspector */
+    page.inspector_open = true;
+    page.inspect_kind = STARTUP_INSPECT_STARTUP;
+    snprintf(page.inspect_key, sizeof page.inspect_key, "%s", si_winlogon.id);
+    page.startup_unsigned_only = true;
+    page.tasks_unsigned_only = true;
+    page.services_unsigned_only = true;
+    page.procs_unsigned_only = true;
+    for (int tab = 0; tab < STARTUP_TAB_COUNT; ++tab) {
+        page.active_tab = tab;
+        cui_begin_frame(ui, 1.0f / 60.0f);
+        startup_page_draw(&page, ui, NULL, false);
+        cui_end_frame(ui);
+    }
+
     page.inspector_open = false;
     page.add_dialog_open = true;
     snprintf(page.add_name, sizeof page.add_name, "TestApp");
@@ -418,6 +684,8 @@ int main(void) {
     test_exe_extraction_and_cmd_builder();
     test_startup_approved_and_uwp();
     test_safety_guards_and_formatting();
+    test_autorun_sources_and_winlogon_checks();
+    test_priority_affinity_and_pid_tree();
     test_json_snapshot_export();
     test_live_readonly_service_scan();
     test_startup_page_headless_render();

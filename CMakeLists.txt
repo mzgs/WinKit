@@ -98,9 +98,11 @@ add_library(app_platform STATIC src/platform/platform_win32.c)
 target_include_directories(app_platform PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/platform")
 target_link_libraries(app_platform PRIVATE app_common advapi32 user32 shell32 winhttp)
 
-add_library(winkit_common STATIC src/common/winkit_common.c)
+add_library(winkit_common STATIC
+    src/common/winkit_common.c
+    src/common/winkit_history.c)
 target_include_directories(winkit_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/common")
-target_link_libraries(winkit_common PUBLIC app_platform PRIVATE app_common)
+target_link_libraries(winkit_common PUBLIC app_platform PRIVATE app_common yyjson bcrypt wintrust crypt32 advapi32)
 
 add_library(app_log STATIC src/log/app_log.c)
 target_include_directories(app_log PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/log")
@@ -122,10 +124,11 @@ add_library(app_apps STATIC
     src/apps/winget_parser.c
     src/apps/apps_popular.c
     src/apps/app_icons.c
+    src/apps/apps_leftovers.c
     src/apps/winget_service.c
     src/apps/apps_page.c)
 target_include_directories(app_apps PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
-target_link_libraries(app_apps PUBLIC app_chrome PRIVATE app_common yyjson windowscodecs shell32 ole32 uuid winhttp)
+target_link_libraries(app_apps PUBLIC app_chrome PRIVATE app_common yyjson windowscodecs shell32 advapi32 ole32 uuid winhttp)
 
 add_library(app_drivers STATIC
     src/drivers/drivers_model.c
@@ -160,14 +163,18 @@ target_link_libraries(app_sysinfo PUBLIC app_chrome PRIVATE app_common yyjson se
 add_library(app_cleaner STATIC
     src/cleaner/cleaner_model.c
     src/cleaner/cleaner_analyzer.c
+    src/cleaner/cleaner_dupes.c
+    src/cleaner/cleaner_leftovers.c
     src/cleaner/cleaner_service.c
     src/cleaner/cleaner_page.c)
 target_include_directories(app_cleaner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/cleaner")
-target_link_libraries(app_cleaner PUBLIC app_chrome PRIVATE app_common shell32)
+target_link_libraries(app_cleaner PUBLIC app_chrome PRIVATE app_common shell32 advapi32)
 
 add_library(app_disk STATIC
     src/disk/disk_model.c
     src/disk/disk_virus.c
+    src/disk/disk_smart.c
+    src/disk/disk_bench.c
     src/disk/disk_service.c
     src/disk/disk_page.c)
 target_include_directories(app_disk PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/disk")
@@ -207,8 +214,43 @@ add_library(app_fresh STATIC
 target_include_directories(app_fresh PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/fresh")
 target_link_libraries(app_fresh PUBLIC app_apps app_tweak app_bloat app_chrome PRIVATE app_common yyjson shell32)
 
+add_library(app_network STATIC
+    src/network/network_model.c
+    src/network/network_service.c
+    src/network/network_page.c)
+target_include_directories(app_network PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/network")
+target_link_libraries(app_network PUBLIC app_chrome PRIVATE app_common yyjson iphlpapi ws2_32 ole32 oleaut32 uuid shell32 advapi32)
+
+add_library(app_env STATIC
+    src/env/env_model.c
+    src/env/env_service.c
+    src/env/env_page.c)
+target_include_directories(app_env PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/env")
+target_link_libraries(app_env PUBLIC app_chrome PRIVATE app_common yyjson advapi32 user32 shell32)
+
+add_library(app_filetools STATIC
+    src/filetools/filetools_model.c
+    src/filetools/filetools_service.c
+    src/filetools/filetools_page.c)
+target_include_directories(app_filetools PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/filetools")
+target_link_libraries(app_filetools PUBLIC app_chrome PRIVATE app_common rstrtmgr shell32 advapi32)
+
+add_library(app_power STATIC
+    src/power/power_model.c
+    src/power/power_service.c
+    src/power/power_page.c)
+target_include_directories(app_power PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/power")
+target_link_libraries(app_power PUBLIC app_chrome PRIVATE app_common yyjson powrprof setupapi advapi32)
+
+add_library(app_diag STATIC
+    src/diag/diag_model.c
+    src/diag/diag_service.c
+    src/diag/diag_page.c)
+target_include_directories(app_diag PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/diag")
+target_link_libraries(app_diag PUBLIC app_chrome PRIVATE app_common yyjson wevtapi shell32 advapi32)
+
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_disk app_drivers app_startup app_ctxmenu app_repair app_activation app_sysinfo app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_disk app_drivers app_startup app_ctxmenu app_repair app_activation app_sysinfo app_network app_env app_filetools app_power app_diag app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -313,6 +355,26 @@ if(BUILD_TESTING)
     add_executable(fresh_tests tests/fresh_tests.c)
     target_link_libraries(fresh_tests PRIVATE app_fresh app_common)
     add_test(NAME fresh_tests COMMAND fresh_tests)
+
+    add_executable(network_tests tests/network_tests.c)
+    target_link_libraries(network_tests PRIVATE app_network app_common yyjson)
+    add_test(NAME network_tests COMMAND network_tests)
+
+    add_executable(env_tests tests/env_tests.c)
+    target_link_libraries(env_tests PRIVATE app_env app_common)
+    add_test(NAME env_tests COMMAND env_tests)
+
+    add_executable(filetools_tests tests/filetools_tests.c)
+    target_link_libraries(filetools_tests PRIVATE app_filetools app_common)
+    add_test(NAME filetools_tests COMMAND filetools_tests)
+
+    add_executable(power_tests tests/power_tests.c)
+    target_link_libraries(power_tests PRIVATE app_power app_common yyjson)
+    add_test(NAME power_tests COMMAND power_tests)
+
+    add_executable(diag_tests tests/diag_tests.c)
+    target_link_libraries(diag_tests PRIVATE app_diag app_common yyjson)
+    add_test(NAME diag_tests COMMAND diag_tests)
 
     add_test(NAME window_smoke COMMAND ${CMAKE_COMMAND} -E env
         "CUI_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window-smoke.png"

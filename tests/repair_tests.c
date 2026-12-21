@@ -41,7 +41,22 @@ static void test_repair_catalog(void) {
     CHECK(repair_task_find("dism_restore") == REPAIR_TASK_DISM_RESTORE);
     CHECK(repair_task_find("wu_reset") == REPAIR_TASK_WU_RESET);
     CHECK(repair_task_find("net_stack_reset") == REPAIR_TASK_NET_STACK_RESET);
+    CHECK(repair_task_find("icon_thumb_cache") == REPAIR_TASK_ICON_THUMB_CACHE);
+    CHECK(repair_task_find("print_spooler_reset") == REPAIR_TASK_PRINT_SPOOLER);
+    CHECK(repair_task_find("store_cache_reset") == REPAIR_TASK_STORE_CACHE);
+    CHECK(repair_task_find("time_sync") == REPAIR_TASK_TIME_SYNC);
+    CHECK(repair_task_find("chkdsk_check") == REPAIR_TASK_CHKDSK_CHECK);
     CHECK(repair_task_find("nonexistent") == -1);
+    CHECK(n >= 14);
+
+    /* Category metadata */
+    for (int cat = 0; cat < REPAIR_CAT_COUNT; ++cat) {
+        const char *lbl = repair_category_label((repair_category)cat);
+        const char *ic = repair_category_icon((repair_category)cat);
+        CHECK(lbl != NULL && lbl[0] != '\0');
+        CHECK(ic != NULL && ic[0] != '\0');
+    }
+    CHECK(strcmp(repair_category_label(REPAIR_CAT_SHELL), "Shell & System") == 0);
 
     /* Safety flags */
     CHECK(repair_task_get(REPAIR_TASK_SFC_SCANNOW)->needs_admin);
@@ -52,6 +67,18 @@ static void test_repair_catalog(void) {
     CHECK(repair_task_get(REPAIR_TASK_NET_STACK_RESET)->needs_confirm);
     CHECK(repair_task_get(REPAIR_TASK_NET_STACK_RESET)->recommends_reboot);
     CHECK(!repair_task_get(REPAIR_TASK_NET_FLUSH_DNS)->needs_admin);
+
+    /* New task safety & metadata checks */
+    CHECK(!repair_task_get(REPAIR_TASK_ICON_THUMB_CACHE)->needs_admin);
+    CHECK(repair_task_get(REPAIR_TASK_ICON_THUMB_CACHE)->category == REPAIR_CAT_SHELL);
+    CHECK(repair_task_get(REPAIR_TASK_PRINT_SPOOLER)->needs_admin);
+    CHECK(repair_task_get(REPAIR_TASK_PRINT_SPOOLER)->needs_confirm);
+    CHECK(!repair_task_get(REPAIR_TASK_STORE_CACHE)->needs_admin);
+    CHECK(repair_task_get(REPAIR_TASK_TIME_SYNC)->needs_admin);
+    CHECK(repair_task_get(REPAIR_TASK_CHKDSK_CHECK)->needs_admin);
+    CHECK(repair_task_get(REPAIR_TASK_CHKDSK_CHECK)->category == REPAIR_CAT_INTEGRITY);
+    CHECK(!repair_task_get(REPAIR_TASK_CHKDSK_CHECK)->recommends_reboot);
+    CHECK(strstr(repair_task_get(REPAIR_TASK_CHKDSK_CHECK)->command_preview, "/f") == NULL);
 }
 
 static void test_timestamp_and_rp_json(void) {

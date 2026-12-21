@@ -43,6 +43,8 @@ typedef struct {
     char processes_error[256];
     float total_cpu_percent;
     bool has_cpu_sample;
+    uint64_t system_affinity_mask;
+    uint32_t logical_cpu_count;
 
     bool action_busy;
     size_t queued_actions;
@@ -98,6 +100,11 @@ bool startup_service_set_win_service_start_type(startup_service *svc, const char
 
 /* Running process mutations */
 bool startup_service_terminate_process(startup_service *svc, uint32_t pid, const char *name);
+bool startup_service_kill_process_tree(startup_service *svc, uint32_t pid, const char *name);
+bool startup_service_set_process_priority(startup_service *svc, uint32_t pid, const char *name,
+                                          uint32_t priority_class);
+bool startup_service_set_process_affinity(startup_service *svc, uint32_t pid, const char *name,
+                                          uint64_t affinity_mask);
 
 /* Shell / OS utilities (non-blocking UI helpers) */
 bool startup_service_reveal_in_explorer(const char *file_path);

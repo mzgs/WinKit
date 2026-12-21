@@ -469,7 +469,7 @@ static void draw_system_repair_tab(repair_page_state *page, cui_ctx *ui, app_chr
                     .bg = CUI_COLOR_SURFACE_MUTED, .border = 1,
                     .border_color = CUI_COLOR_BORDER_SUBTLE, .align = CUI_ALIGN_CENTER, .wrap = true) {
                 cui_icon(ui, CUI_ICON_SHIELD, 15, CUI_COLOR_WARNING);
-                cui_text(ui, "SFC, DISM, Windows Update reset, and Winsock/TCP-IP resets require Administrator privileges.",
+                cui_text(ui, "SFC, DISM, CHKDSK, Print Spooler, Windows Time, Windows Update, and Winsock resets require Administrator privileges.",
                          .size = 12, .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL);
                 if (cui_button(ui, "Restart as Administrator", .icon = CUI_ICON_SHIELD,
                                .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM)) {
@@ -481,17 +481,17 @@ static void draw_system_repair_tab(repair_page_state *page, cui_ctx *ui, app_chr
         /* Filter bar */
         cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
             static const char *const cat_labels[REPAIR_CAT_COUNT + 1] = {
-                "All Categories", "System Integrity", "Windows Update", "Network Stack"
+                "All Categories", "System Integrity", "Windows Update", "Network Stack", "Shell & System"
             };
             static const char *const cat_icons[REPAIR_CAT_COUNT + 1] = {
-                CUI_ICON_LIST_CHECKS, CUI_ICON_SHIELD, CUI_ICON_REFRESH_CW, CUI_ICON_WIFI
+                CUI_ICON_LIST_CHECKS, CUI_ICON_SHIELD, CUI_ICON_REFRESH_CW, CUI_ICON_WIFI, CUI_ICON_SETTINGS
             };
             cui_select(ui, "repair-cat-select", cat_labels, REPAIR_CAT_COUNT + 1,
-                       &page->active_category, .icons = cat_icons, .width = CUI_PX(170));
+                       &page->active_category, .icons = cat_icons, .width = CUI_PX(176));
 
             cui_box(ui, .width = CUI_FILL, .min_width = 160.0f) {
                 cui_search(ui, "repair-search", page->repair_filter, sizeof page->repair_filter,
-                           .placeholder = "Filter repair tools (sfc, dism, winsock, update, dns)…",
+                           .placeholder = "Filter repair tools (sfc, dism, chkdsk, icon, spooler, store, time, dns)…",
                            .width = CUI_FILL);
                 if (page->focus_search_pending) {
                     cui_set_focus(ui, cui_last_id(ui));
@@ -946,6 +946,38 @@ static void cmd_repair_flush_dns(cui_ctx *ui, void *user) {
     }
 }
 
+static void cmd_repair_icon_cache(cui_ctx *ui, void *user) {
+    repair_page_state *page = user;
+    if (page && page->service) {
+        page->active_tab = REPAIR_TAB_SYSTEM;
+        enqueue_task_ui(page, REPAIR_TASK_ICON_THUMB_CACHE, ui, NULL);
+    }
+}
+
+static void cmd_repair_store_cache(cui_ctx *ui, void *user) {
+    repair_page_state *page = user;
+    if (page && page->service) {
+        page->active_tab = REPAIR_TAB_SYSTEM;
+        enqueue_task_ui(page, REPAIR_TASK_STORE_CACHE, ui, NULL);
+    }
+}
+
+static void cmd_repair_time_sync(cui_ctx *ui, void *user) {
+    repair_page_state *page = user;
+    if (page && page->service && page->status.is_admin) {
+        page->active_tab = REPAIR_TAB_SYSTEM;
+        enqueue_task_ui(page, REPAIR_TASK_TIME_SYNC, ui, NULL);
+    }
+}
+
+static void cmd_repair_chkdsk(cui_ctx *ui, void *user) {
+    repair_page_state *page = user;
+    if (page && page->service && page->status.is_admin) {
+        page->active_tab = REPAIR_TAB_SYSTEM;
+        enqueue_task_ui(page, REPAIR_TASK_CHKDSK_CHECK, ui, NULL);
+    }
+}
+
 static void cmd_repair_restore_points(cui_ctx *ui, void *user) {
     (void)ui;
     repair_page_state *page = user;
@@ -984,6 +1016,34 @@ void repair_page_provide_palette_commands(repair_page_state *page, app_palette_b
         .icon = CUI_ICON_WIFI,
         .group = "Repair",
         .on_trigger = cmd_repair_flush_dns,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Repair: Rebuild Icon & Thumbnail Cache",
+        .icon = CUI_ICON_IMAGE,
+        .group = "Repair",
+        .on_trigger = cmd_repair_icon_cache,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Repair: Reset Microsoft Store & WinGet Cache",
+        .icon = CUI_ICON_REFRESH_CW,
+        .group = "Repair",
+        .on_trigger = cmd_repair_store_cache,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Repair: Force Windows Time (NTP) Sync",
+        .icon = CUI_ICON_CLOCK,
+        .group = "Repair",
+        .on_trigger = cmd_repair_time_sync,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Repair: Check System Drive Integrity (CHKDSK)",
+        .icon = CUI_ICON_DATABASE,
+        .group = "Repair",
+        .on_trigger = cmd_repair_chkdsk,
         .user = page,
     });
     app_palette_add(builder, &(app_palette_command){

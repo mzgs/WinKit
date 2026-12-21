@@ -1,5 +1,6 @@
 #include "winget_service.h"
 #include "app_log.h"
+#include "winkit_history.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -683,6 +684,50 @@ static bool list_contains_name(const winget_package_list *list, const char *name
     return false;
 }
 
+static void apply_pin_state_locked(winget_service *s, const char *pkg_id, bool pinned) {
+    if (!s || !pkg_id || !pkg_id[0]) return;
+    for (size_t i = 0; i < s->installed.count; ++i) {
+        if (winget_str_eq_ci(s->installed.items[i].id, pkg_id)) {
+            s->installed.items[i].is_pinned = pinned;
+        }
+    }
+    for (size_t i = 0; i < s->updates.count; ++i) {
+        if (winget_str_eq_ci(s->updates.items[i].id, pkg_id)) {
+            s->updates.items[i].is_pinned = pinned;
+        }
+    }
+}
+
+/* Query `winget pin list` silently; degrades gracefully on older winget versions without `pin`.
+ * Returns false only if cancelled due to service shutdown. */
+static bool fetch_and_apply_pins(winget_service *s) {
+    char pin_cmd[256];
+    if (!winget_build_pin_list_cmdline(pin_cmd, sizeof pin_cmd)) return true;
+
+    capture_buf pbuf = { 0 };
+    proc_run_result pres = run_winget_process(
+        s, pin_cmd, &s->active_inv_proc,
+        inv_should_cancel, capture_chunk, &pbuf);
+    if (pres.cancelled) {
+        free(pbuf.data);
+        return false;
+    }
+
+    if (pres.started && pres.exit_code == 0) {
+        winget_package_list pins;
+        winget_package_list_init(&pins);
+        if (winget_parse_pin_list_output(pbuf.data ? pbuf.data : "", &pins)) {
+            lock_svc(s);
+            winget_apply_pins(&s->installed, &pins);
+            winget_apply_pins(&s->updates, &pins);
+            unlock_svc(s);
+        }
+        winget_package_list_free(&pins);
+    }
+    free(pbuf.data);
+    return true;
+}
+
 static void run_inventory_refresh(winget_service *s) {
     lock_svc(s);
     if (s->availability == WINGET_AVAIL_UNKNOWN || s->availability == WINGET_AVAIL_UNAVAILABLE) {
@@ -818,13 +863,26 @@ static void run_inventory_refresh(winget_service *s) {
     size_t inst_count = installed.count;
     size_t prelim_upd_count = preliminary_updates.count;
 
-    /* Preserve explicit_target hints from previous updates snapshot to avoid badge flicker. */
+    /* Preserve explicit_target and is_pinned hints from previous snapshot to avoid badge flicker. */
     lock_svc(s);
+    for (size_t i = 0; i < installed.count; ++i) {
+        for (size_t j = 0; j < s->installed.count; ++j) {
+            if (s->installed.items[j].is_pinned &&
+                winget_str_eq_ci(installed.items[i].id, s->installed.items[j].id)) {
+                installed.items[i].is_pinned = true;
+                break;
+            }
+        }
+    }
     for (size_t i = 0; i < preliminary_updates.count; ++i) {
         for (size_t j = 0; j < s->updates.count; ++j) {
-            if (s->updates.items[j].explicit_target &&
-                winget_str_eq_ci(preliminary_updates.items[i].id, s->updates.items[j].id)) {
-                preliminary_updates.items[i].explicit_target = true;
+            if (winget_str_eq_ci(preliminary_updates.items[i].id, s->updates.items[j].id)) {
+                if (s->updates.items[j].explicit_target) {
+                    preliminary_updates.items[i].explicit_target = true;
+                }
+                if (s->updates.items[j].is_pinned) {
+                    preliminary_updates.items[i].is_pinned = true;
+                }
                 break;
             }
         }
@@ -845,9 +903,7 @@ static void run_inventory_refresh(winget_service *s) {
     /* Skip Step 2 (winget upgrade) when there are 0 updates or only msstore updates
      * (which `winget list` already queried live from StoreEdgeFD). */
     bool need_upgrade_pass = (prelim_upd_count > 0) && (has_winget_upd || has_other_src_upd);
-    if (!need_upgrade_pass && inst_count > 0) {
-        s->inventory_busy = false;
-    } else if (inst_count == 0) {
+    if (inst_count == 0) {
         need_upgrade_pass = true;
     }
     s->inventory_generation++;
@@ -857,7 +913,13 @@ static void run_inventory_refresh(winget_service *s) {
 
     if (!need_upgrade_pass) {
         winget_package_list_free(&msstore_updates);
+        if (!fetch_and_apply_pins(s)) return;
+        lock_svc(s);
+        s->inventory_busy = false;
+        s->inventory_generation++;
+        unlock_svc(s);
         save_cache_snapshot(s);
+        notify_wakeup(s);
         return;
     }
 
@@ -917,10 +979,16 @@ static void run_inventory_refresh(winget_service *s) {
     merge_upgrades_into_installed(&s->installed, &upgrades);
     winget_package_list_free(&s->updates);
     s->updates = upgrades;
-    s->inventory_busy = false;
     s->inventory_loaded = true;
     s->inventory_from_cache = false;
     s->inventory_preliminary = false;
+    unlock_svc(s);
+
+    /* Step 3: query `winget pin list` and cross-reference pinned state onto installed & updates. */
+    if (!fetch_and_apply_pins(s)) return;
+
+    lock_svc(s);
+    s->inventory_busy = false;
     s->inventory_generation++;
     unlock_svc(s);
 
@@ -1040,7 +1108,30 @@ static const char *job_verb_label(winget_job_kind kind) {
     case WINGET_JOB_INSTALL: return "Installing";
     case WINGET_JOB_UPGRADE: return "Upgrading";
     case WINGET_JOB_UNINSTALL: return "Uninstalling";
+    case WINGET_JOB_PIN: return "Pinning";
+    case WINGET_JOB_UNPIN: return "Unpinning";
     default: return "Processing";
+    }
+}
+
+static const char *job_history_action(winget_job_kind kind) {
+    switch (kind) {
+    case WINGET_JOB_INSTALL: return "Install app";
+    case WINGET_JOB_UPGRADE: return "Update app";
+    case WINGET_JOB_UNINSTALL: return "Uninstall app";
+    case WINGET_JOB_PIN: return "Pin package";
+    case WINGET_JOB_UNPIN: return "Unpin package";
+    default: return "WinGet task";
+    }
+}
+
+static const char *job_history_undo_hint(winget_job_kind kind) {
+    switch (kind) {
+    case WINGET_JOB_INSTALL: return "Uninstall from Apps page";
+    case WINGET_JOB_UNINSTALL: return "Reinstall from Apps -> Discover";
+    case WINGET_JOB_PIN: return "Unpin from Apps page";
+    case WINGET_JOB_UNPIN: return "Pin again from Apps page";
+    default: return "";
     }
 }
 
@@ -1086,8 +1177,12 @@ static DWORD WINAPI queue_thread_main(LPVOID param) {
                 cmd_ok = winget_build_install_cmdline(job.pkg_id, job.source, job.silent, cmd, sizeof cmd);
             } else if (job.kind == WINGET_JOB_UPGRADE) {
                 cmd_ok = winget_build_upgrade_cmdline(job.pkg_id, job.source, job.silent, cmd, sizeof cmd);
-            } else {
+            } else if (job.kind == WINGET_JOB_UNINSTALL) {
                 cmd_ok = winget_build_uninstall_cmdline(job.pkg_id, job.source, job.silent, cmd, sizeof cmd);
+            } else if (job.kind == WINGET_JOB_PIN) {
+                cmd_ok = winget_build_pin_add_cmdline(job.pkg_id, job.source, true, cmd, sizeof cmd);
+            } else if (job.kind == WINGET_JOB_UNPIN) {
+                cmd_ok = winget_build_pin_remove_cmdline(job.pkg_id, job.source, cmd, sizeof cmd);
             }
 
             if (!cmd_ok) {
@@ -1141,13 +1236,46 @@ static DWORD WINAPI queue_thread_main(LPVOID param) {
                 did_any_success = true;
                 snprintf(err_msg, sizeof err_msg, "Already up to date.");
                 output_printf(s, "\n\x1b[32m✓ Already up to date: %s\x1b[0m\n\n", job.name);
+            } else if (job.kind == WINGET_JOB_PIN && res.exit_code == 0x8A150061u) {
+                final_status = WINGET_JOB_SUCCEEDED;
+                did_any_success = true;
+                snprintf(err_msg, sizeof err_msg, "Already pinned.");
+                output_printf(s, "\n\x1b[32m✓ Already pinned: %s\x1b[0m\n\n", job.name);
+            } else if (job.kind == WINGET_JOB_UNPIN && res.exit_code == 0x8A150062u) {
+                final_status = WINGET_JOB_SUCCEEDED;
+                did_any_success = true;
+                snprintf(err_msg, sizeof err_msg, "Already unpinned.");
+                output_printf(s, "\n\x1b[32m✓ Already unpinned: %s\x1b[0m\n\n", job.name);
             } else {
                 final_status = WINGET_JOB_FAILED;
                 winget_format_exit_error((int)res.exit_code, err_msg, sizeof err_msg);
                 output_printf(s, "\n\x1b[31m✗ Failed: %s — %s\x1b[0m\n\n", job.name, err_msg);
             }
 
+            if (final_status == WINGET_JOB_SUCCEEDED || final_status == WINGET_JOB_FAILED) {
+                char hist_detail[256];
+                if (final_status == WINGET_JOB_SUCCEEDED) {
+                    snprintf(hist_detail, sizeof hist_detail, "%s (%s)", job.name, job.pkg_id);
+                } else {
+                    snprintf(hist_detail, sizeof hist_detail, "%s (%s) — %s",
+                             job.name, job.pkg_id, err_msg[0] ? err_msg : "Failed");
+                }
+                winkit_history_record("Apps", "apps",
+                                      job_history_action(job.kind),
+                                      hist_detail,
+                                      final_status == WINGET_JOB_SUCCEEDED
+                                          ? job_history_undo_hint(job.kind) : "",
+                                      final_status == WINGET_JOB_SUCCEEDED);
+            }
+
+            bool pin_changed = false;
             lock_svc(s);
+            if (final_status == WINGET_JOB_SUCCEEDED &&
+                (job.kind == WINGET_JOB_PIN || job.kind == WINGET_JOB_UNPIN)) {
+                apply_pin_state_locked(s, job.pkg_id, job.kind == WINGET_JOB_PIN);
+                s->inventory_generation++;
+                pin_changed = true;
+            }
             for (size_t i = 0; i < s->job_count; ++i) {
                 if (s->jobs[i].job_id == job.job_id) {
                     s->jobs[i].status = final_status;
@@ -1159,6 +1287,7 @@ static DWORD WINAPI queue_thread_main(LPVOID param) {
             }
             s->queue_generation++;
             unlock_svc(s);
+            if (pin_changed) save_cache_snapshot(s);
             notify_wakeup(s);
         }
 
@@ -1454,6 +1583,13 @@ bool winget_service_enqueue(winget_service *svc, winget_job_kind kind,
     return true;
 }
 
+bool winget_service_pin_package(winget_service *svc, const char *pkg_id,
+                                const char *name, const char *source,
+                                bool pin, uint64_t *job_id_out) {
+    return winget_service_enqueue(svc, pin ? WINGET_JOB_PIN : WINGET_JOB_UNPIN,
+                                  pkg_id, name, source, false, job_id_out);
+}
+
 bool winget_service_cancel_current(winget_service *svc) {
     if (!svc) return false;
     bool cancelled = false;
@@ -1685,6 +1821,15 @@ void winget_format_exit_error(int exit_code, char *out, size_t cap) {
     case 0x8A15004Cu:
     case 740u:
         snprintf(out, cap, "Administrator privileges required.");
+        break;
+    case 0x8A150061u:
+        snprintf(out, cap, "Package is already pinned.");
+        break;
+    case 0x8A150062u:
+        snprintf(out, cap, "No pin exists for this package.");
+        break;
+    case 0x8A150063u:
+        snprintf(out, cap, "Upgrade blocked by a package pin. Unpin to upgrade.");
         break;
     case 1223u:
     case 1602u:

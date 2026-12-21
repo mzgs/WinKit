@@ -1,5 +1,9 @@
 #include "winkit_common.h"
+#include "winkit_history.h"
+#include <direct.h>
+#include <process.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int failures = 0;
@@ -113,10 +117,113 @@ static void test_restore_point_cmd(void) {
     CHECK(!winkit_build_restore_point_cmd("WinKit System Tweaks", tiny, sizeof tiny));
 }
 
+static void test_hashing(void) {
+    char hex[130];
+    const char *abc = "abc";
+    CHECK(winkit_hash_buffer(abc, 3, WINKIT_HASH_MD5, hex, sizeof hex));
+    CHECK(strcmp(hex, "900150983cd24fb0d6963f7d28e17f72") == 0);
+
+    CHECK(winkit_hash_buffer(abc, 3, WINKIT_HASH_SHA1, hex, sizeof hex));
+    CHECK(strcmp(hex, "a9993e364706816aba3e25717850c26c9cd0d89d") == 0);
+
+    CHECK(winkit_hash_buffer(abc, 3, WINKIT_HASH_SHA256, hex, sizeof hex));
+    CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+    CHECK(winkit_hash_buffer(abc, 3, WINKIT_HASH_SHA512, hex, sizeof hex));
+    CHECK(strncmp(hex, "ddaf35a193617abacc417349ae204131", 32) == 0);
+
+    /* File hash test */
+    const char *tmp = getenv("TEMP");
+    if (!tmp || !tmp[0]) tmp = ".";
+    char path[512];
+    snprintf(path, sizeof path, "%s\\winkit_hash_test_%d.bin", tmp, (int)_getpid());
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        fwrite("abc", 1, 3, f);
+        fclose(f);
+        float prog = 0.0f;
+        char err[128] = "";
+        CHECK(winkit_hash_file(path, WINKIT_HASH_SHA256, hex, sizeof hex, NULL, NULL, &prog, err, sizeof err));
+        CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+        CHECK(prog >= 0.99f);
+        remove(path);
+    }
+}
+
+static void test_msdm_and_sig(void) {
+    uint8_t tbl[85];
+    memset(tbl, 0, sizeof tbl);
+    memcpy(tbl, "MSDM", 4);
+    tbl[52] = 29;
+    memcpy(tbl + 56, "ABCDE-12345-FGHIJ-67890-KLMNO", 29);
+
+    char key[64] = "";
+    CHECK(winkit_parse_msdm_table(tbl, sizeof tbl, key, sizeof key));
+    CHECK(strcmp(key, "ABCDE-12345-FGHIJ-67890-KLMNO") == 0);
+
+    tbl[0] = 'X';
+    CHECK(!winkit_parse_msdm_table(tbl, sizeof tbl, key, sizeof key));
+
+    /* Signature check on missing file */
+    char signer[128] = "";
+    CHECK(winkit_verify_file_signature("C:\\Windows\\NonExistent_WinKit_999.exe", signer, sizeof signer) == WINKIT_SIG_NOT_FOUND);
+
+    /* Reboot check should return cleanly without crashing */
+    char reason[128] = "";
+    (void)winkit_is_reboot_pending(reason, sizeof reason);
+}
+
+static void test_history(void) {
+    const char *tmp = getenv("TEMP");
+    if (!tmp || !tmp[0]) tmp = ".";
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s\\winkit_hist_test_%d", tmp, (int)_getpid());
+    (void)_mkdir(dir);
+
+    winkit_history_init(dir);
+    winkit_history_clear();
+    winkit_history_record("Tweak", "tweak", "Applied 3 tweaks", "Privacy preset", "tweak-backup.json", true);
+    winkit_history_record("Cleaner", "cleaner", "Cleaned 2 targets", "Freed 128 MB", "", true);
+
+    winkit_history_entry items[8];
+    size_t total = 0;
+    size_t got = winkit_history_snapshot(items, 8, &total);
+    CHECK(total == 2);
+    CHECK(got == 2);
+    CHECK(strcmp(items[0].module, "Cleaner") == 0);
+    CHECK(strcmp(items[1].module, "Tweak") == 0);
+
+    /* Reload from disk and verify persistence */
+    winkit_history_shutdown();
+    winkit_history_init(dir);
+    total = 0;
+    got = winkit_history_snapshot(items, 8, &total);
+    CHECK(total == 2);
+    CHECK(got == 2);
+    CHECK(strcmp(items[0].action, "Cleaned 2 targets") == 0);
+
+    char *exported = winkit_history_export_json();
+    CHECK(exported != NULL);
+    CHECK(strstr(exported, "Applied 3 tweaks") != NULL);
+    free(exported);
+
+    winkit_history_clear();
+    winkit_history_shutdown();
+
+    char fpath[544];
+    snprintf(fpath, sizeof fpath, "%s\\history.json", dir);
+    remove(fpath);
+    _rmdir(dir);
+}
+
 int main(void) {
     test_string_helpers();
     test_byte_formatters();
     test_restore_point_cmd();
+    test_hashing();
+    test_msdm_and_sig();
+    test_history();
     if (failures > 0) {
         fprintf(stderr, "common_tests: %d failure(s)\n", failures);
         return 1;

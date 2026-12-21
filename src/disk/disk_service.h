@@ -3,6 +3,8 @@
 
 #include "disk_model.h"
 #include "disk_virus.h"
+#include "disk_smart.h"
+#include "disk_bench.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -58,6 +60,33 @@ typedef struct {
     bool defender_available;
     uint64_t virus_generation;
     uint64_t defender_generation;
+
+    /* S.M.A.R.T. & NVMe health status */
+    bool smart_busy;
+    bool smart_loaded;
+    uint64_t smart_generation;
+
+    /* Quick Disk Speed Benchmark status */
+    bool bench_active;
+    bool bench_cancelling;
+    char bench_target[16];
+    char bench_phase[96];
+    float bench_progress;
+    double bench_live_mbps;
+    uint64_t bench_generation;
+
+    /* Fake USB Capacity Tester status */
+    bool usb_test_active;
+    bool usb_test_cancelling;
+    disk_usb_test_mode usb_test_mode;
+    char usb_test_target[16];
+    char usb_test_phase[96];
+    float usb_test_progress;
+    uint64_t usb_test_bytes_done;
+    uint64_t usb_test_bytes_total;
+    double usb_test_speed_bps;
+    double usb_test_eta_seconds;
+    uint64_t usb_test_generation;
     disk_wipe_scope wipe_scope;
     disk_wipe_method wipe_method;
     int wipe_disk_index;
@@ -79,6 +108,9 @@ typedef struct {
     bool is_wipe;                  /* true = wipe finished */
     bool is_fix;                   /* true = fix & restore capacity finished */
     bool is_virus_clean;           /* true = USB virus clean/unhide finished */
+    bool is_bench;                 /* true = speed benchmark finished */
+    bool is_usb_test;              /* true = USB capacity test finished */
+    bool usb_genuine;              /* For is_usb_test: true = genuine capacity verified */
     bool succeeded;
     bool cancelled;
     bool verified;
@@ -128,6 +160,23 @@ bool disk_service_copy_defender_result(disk_service *svc, disk_defender_result *
 /* Safe USB / External eject (runs synchronously or async — safe & quick) */
 bool disk_service_eject_disk(disk_service *svc, int disk_index, const char *pnp_instance_id,
                              char *err, size_t err_cap);
+
+/* S.M.A.R.T. & NVMe Health Inspector */
+void disk_service_request_smart_scan(disk_service *svc);
+size_t disk_service_copy_smart_all(disk_service *svc, disk_smart_info *out, size_t cap);
+bool disk_service_copy_smart_for_disk(disk_service *svc, int disk_index, disk_smart_info *out);
+
+/* Quick Disk Speed Benchmark */
+bool disk_service_start_benchmark(disk_service *svc, const disk_bench_request *req,
+                                  char *err, size_t err_cap);
+void disk_service_cancel_benchmark(disk_service *svc);
+bool disk_service_copy_bench_result(disk_service *svc, disk_bench_result *out);
+
+/* Fake USB Capacity Tester */
+bool disk_service_start_usb_test(disk_service *svc, const disk_usb_test_request *req,
+                                 char *err, size_t err_cap);
+void disk_service_cancel_usb_test(disk_service *svc);
+bool disk_service_copy_usb_test_result(disk_service *svc, disk_usb_test_result *out);
 
 /* Completion event queue */
 bool disk_service_pop_event(disk_service *svc, disk_service_event *out);

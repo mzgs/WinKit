@@ -9,6 +9,7 @@
 #include "app_log.h"
 #include "platform.h"
 #include "winkit_common.h"
+#include "winkit_history.h"
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -286,6 +287,8 @@ static DWORD WINAPI status_thread_proc(void *param) {
         memset(&info, 0, sizeof info);
         memset(&details, 0, sizeof details);
         info.queried = true;
+        info.has_oem_key = winkit_read_oem_product_key(info.oem_product_key,
+                                                       sizeof info.oem_product_key);
 
         char dlv_cmd[512];
         char dli_cmd[512];
@@ -428,6 +431,8 @@ static void run_streaming_request(activation_service *s, const activation_run_re
         snprintf(ev.error, sizeof ev.error, "Failed to encode command line.");
         event_push_locked(s, &ev);
         unlock_svc(s);
+        winkit_history_record("Activation", "activation", req->label,
+                              ev.error, "", false);
         return;
     }
 
@@ -456,6 +461,8 @@ static void run_streaming_request(activation_service *s, const activation_run_re
         snprintf(ev.error, sizeof ev.error, "Failed to create process I/O pipes.");
         event_push_locked(s, &ev);
         unlock_svc(s);
+        winkit_history_record("Activation", "activation", req->label,
+                              ev.error, "", false);
         return;
     }
     SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
@@ -502,6 +509,8 @@ static void run_streaming_request(activation_service *s, const activation_run_re
                  (unsigned long)launch_err);
         event_push_locked(s, &ev);
         unlock_svc(s);
+        winkit_history_record("Activation", "activation", req->label,
+                              ev.error, "", false);
         return;
     }
 
@@ -674,6 +683,19 @@ static void run_streaming_request(activation_service *s, const activation_run_re
     if (!s->shutdown) event_push_locked(s, &ev);
     bool should_refresh = req->refresh_after && !s->shutdown && !cancelled;
     unlock_svc(s);
+
+    if (!cancelled) {
+        char hist_detail[200];
+        if (tracker.last[0]) {
+            snprintf(hist_detail, sizeof hist_detail, "%s", tracker.last);
+        } else if (code == 0) {
+            snprintf(hist_detail, sizeof hist_detail, "Completed (exit 0)");
+        } else {
+            snprintf(hist_detail, sizeof hist_detail, "Exited with code %lu", (unsigned long)code);
+        }
+        winkit_history_record("Activation", "activation", req->label,
+                              hist_detail, "", code == 0);
+    }
 
     if (should_refresh) {
         activation_service_request_status_scan(s);

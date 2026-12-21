@@ -37,6 +37,12 @@ static cui_tone disk_temp_tone(float temp_c, bool valid) {
     return CUI_TONE_SUCCESS;
 }
 
+static cui_tone battery_health_tone(float health_pct) {
+    if (health_pct >= 80.0f) return CUI_TONE_SUCCESS;
+    if (health_pct >= 60.0f) return CUI_TONE_WARNING;
+    return CUI_TONE_DANGER;
+}
+
 static void format_gpu_meta(const sysinfo_gpu *g, char *out, size_t cap,
                             const char *empty_fallback, const char *vram_only_suffix) {
     snprintf(out, cap, "%s", empty_fallback);
@@ -93,6 +99,17 @@ static void trigger_copy_summary(sysinfo_page_state *page, cui_ctx *ui, app_chro
     }
 }
 
+static void trigger_copy_markdown(sysinfo_page_state *page, cui_ctx *ui, app_chrome *chrome) {
+    if (!page || !ui || !page->status.loaded) return;
+    char *md = sysinfo_format_specs_markdown(&page->snapshot, &page->telemetry);
+    if (md) {
+        copy_with_toast(ui, chrome, md, "Markdown specs");
+        free(md);
+    } else {
+        notify_ui(chrome, ui, "Could not format Markdown specs.", CUI_TONE_DANGER);
+    }
+}
+
 void sysinfo_page_trigger_export(sysinfo_page_state *page, cui_ctx *ui, app_chrome *chrome) {
     if (!page || !ui) return;
     if (!page->status.loaded) {
@@ -104,15 +121,17 @@ void sysinfo_page_trigger_export(sysinfo_page_state *page, cui_ctx *ui, app_chro
     if (!cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
             .kind = CUI_FILE_SAVE,
             .title = "Export System Information Report",
-            .filter_name = "System Report (*.txt;*.md;*.json)",
-            .filter = "txt;md;json",
-            .default_name = "winkit-system-info.txt",
+            .filter_name = "System Report (*.txt;*.md;*.json;*.html)",
+            .filter = "txt;md;json;html",
+            .default_name = "winkit-system-info.html",
         }, path, sizeof path)) {
         return;
     }
 
     char *content = NULL;
-    if (has_ext_ci(path, ".json")) {
+    if (has_ext_ci(path, ".html") || has_ext_ci(path, ".htm")) {
+        content = sysinfo_format_full_report_html(&page->snapshot, &page->telemetry);
+    } else if (has_ext_ci(path, ".json")) {
         content = sysinfo_format_full_report_json(&page->snapshot, &page->telemetry);
     } else if (has_ext_ci(path, ".md")) {
         content = sysinfo_format_full_report_markdown(&page->snapshot, &page->telemetry);
@@ -462,6 +481,11 @@ static void draw_search_results(sysinfo_page_state *page, cui_ctx *ui, app_chrom
     push_hit_if_match(hits, &n, cap, q, "Operating System", "Locale", s->os.locale, false);
     push_hit_if_match(hits, &n, cap, q, "Operating System", "Timezone", s->os.timezone, false);
     push_hit_if_match(hits, &n, cap, q, "Operating System", "Install Date", s->os.install_date, true);
+    if (s->os.has_oem_key && s->os.oem_product_key[0]) {
+        char masked[36];
+        sysinfo_mask_product_key(s->os.oem_product_key, masked, sizeof masked);
+        push_hit_if_match(hits, &n, cap, q, "Operating System", "OEM Product Key (ACPI)", masked, true);
+    }
 
     /* CPU */
     push_hit_if_match(hits, &n, cap, q, "Processor", "Model", s->cpu.name, false);
@@ -555,6 +579,24 @@ static void draw_search_results(sysinfo_page_state *page, cui_ctx *ui, app_chrom
 
     /* Power */
     push_hit_if_match(hits, &n, cap, q, "Power", "Power Plan", s->power.power_plan, false);
+    if (s->power.has_battery_health) {
+        if (s->power.battery_name[0]) {
+            push_hit_if_match(hits, &n, cap, q, "Power", "Battery Name", s->power.battery_name, false);
+        }
+        if (s->power.battery_chemistry[0]) {
+            push_hit_if_match(hits, &n, cap, q, "Power", "Battery Chemistry", s->power.battery_chemistry, false);
+        }
+        sysinfo_format_battery_capacity_mwh(s->power.design_capacity_mwh, b1, sizeof b1);
+        push_hit_if_match(hits, &n, cap, q, "Power", "Design Capacity", b1, true);
+        sysinfo_format_battery_capacity_mwh(s->power.full_charge_capacity_mwh, b1, sizeof b1);
+        push_hit_if_match(hits, &n, cap, q, "Power", "Full Charge Capacity", b1, true);
+        sysinfo_format_battery_health_text(&s->power, b1, sizeof b1);
+        push_hit_if_match(hits, &n, cap, q, "Power", "Battery Health", b1, false);
+        if (s->power.cycle_count > 0) {
+            snprintf(b1, sizeof b1, "%u cycles", (unsigned)s->power.cycle_count);
+            push_hit_if_match(hits, &n, cap, q, "Power", "Cycle Count", b1, true);
+        }
+    }
     if (t && t->valid) {
         sysinfo_format_uptime(t->uptime_seconds, b1, sizeof b1);
         push_hit_if_match(hits, &n, cap, q, "Operating System", "Uptime", b1, true);
@@ -849,8 +891,8 @@ static void draw_overview(sysinfo_page_state *page, cui_ctx *ui, app_chrome *chr
         }
         }
 
-        /* Right: Compact System & Network Summary (natural height, balanced with left column) */
-        cui_column(ui, .width = CUI_FILL) {
+        /* Right: System & Network + Power & Battery stacked (balanced with left column) */
+        cui_column(ui, .width = CUI_FILL, .gap = 10) {
         cui_card(ui, .pad = 14, .gap = 4) {
             draw_card_header(ui, CUI_ICON_SERVER, "System & Network",
                              s->os.is_admin ? "Admin" : "Standard",
@@ -871,6 +913,30 @@ static void draw_overview(sysinfo_page_state *page, cui_ctx *ui, app_chrome *chr
             draw_ov_row(ui, "Build", build_line, true);
             if (s->os.install_date[0]) {
                 draw_ov_row(ui, "Installed", s->os.install_date, true);
+            }
+            if (s->os.has_oem_key && s->os.oem_product_key[0]) {
+                char masked[36];
+                sysinfo_mask_product_key(s->os.oem_product_key, masked, sizeof masked);
+                const char *shown_key = page->oem_key_revealed ? s->os.oem_product_key : masked;
+                cui_push_id(ui, "sysinfo-oem-key");
+                cui_row(ui, .width = CUI_FILL, .min_height = 24.0f, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    cui_text(ui, "OEM Key", .size = 11.5f, .color = CUI_COLOR_TEXT_SECONDARY,
+                             .width = CUI_PX(76), .nowrap = true);
+                    cui_text(ui, shown_key, .font = CUI_FONT_MONO, .size = 11.0f,
+                             .color = CUI_COLOR_FOREGROUND, .nowrap = true, .width = CUI_FILL);
+                    if (cui_icon_button(ui, page->oem_key_revealed ? CUI_ICON_EYE_OFF : CUI_ICON_EYE,
+                                        .size = CUI_SIZE_SM,
+                                        .tooltip = page->oem_key_revealed
+                                            ? "Hide OEM product key"
+                                            : "Reveal OEM product key (ACPI MSDM)")) {
+                        page->oem_key_revealed = !page->oem_key_revealed;
+                    }
+                    if (cui_icon_button(ui, CUI_ICON_COPY, .size = CUI_SIZE_SM,
+                                        .tooltip = "Copy OEM product key")) {
+                        copy_with_toast(ui, chrome, s->os.oem_product_key, "OEM product key");
+                    }
+                }
+                cui_pop_id(ui);
             }
             {
                 bool has_fw = s->os.firmware_type[0] != '\0';
@@ -927,12 +993,6 @@ static void draw_overview(sysinfo_page_state *page, cui_ctx *ui, app_chrome *chr
                 sysinfo_format_uptime(uptime, up_s, sizeof up_s);
                 draw_ov_row(ui, "Uptime", up_s, false);
             }
-            if (s->power.has_battery && s->power.battery_percent >= 0) {
-                char bat[64];
-                int bp = (t->valid && t->battery_percent >= 0) ? t->battery_percent : s->power.battery_percent;
-                snprintf(bat, sizeof bat, "%d%% · %s", bp, or_dash(s->power.status_text));
-                draw_ov_row(ui, "Battery", bat, false);
-            }
 
             cui_separator(ui);
             {
@@ -984,6 +1044,73 @@ static void draw_overview(sysinfo_page_state *page, cui_ctx *ui, app_chrome *chr
                 }
             } else {
                 draw_ov_row(ui, "Network", "Offline", false);
+            }
+        }
+
+        /* Power & Battery Card */
+        cui_card(ui, .pad = 14, .gap = 6) {
+            int bp = (t->valid && t->battery_percent >= 0) ? t->battery_percent : s->power.battery_percent;
+            char pwr_badge[40] = "AC Power";
+            cui_tone pwr_tone = CUI_TONE_NEUTRAL;
+            if (s->power.has_battery_health) {
+                snprintf(pwr_badge, sizeof pwr_badge, "%.0f%% Health", (double)s->power.health_percent);
+                pwr_tone = battery_health_tone(s->power.health_percent);
+            } else if (s->power.has_battery && bp >= 0) {
+                snprintf(pwr_badge, sizeof pwr_badge, "%d%%", bp);
+                pwr_tone = s->power.is_charging ? CUI_TONE_SUCCESS : CUI_TONE_INFO;
+            }
+            draw_card_header(ui, s->power.has_battery ? CUI_ICON_BATTERY : CUI_ICON_ZAP,
+                             "Power & Battery", pwr_badge, pwr_tone, s->power.has_battery_health);
+            cui_separator(ui);
+
+            draw_ov_row(ui, "Plan", s->power.power_plan, false);
+            if (s->power.has_battery && bp >= 0) {
+                char status_line[96];
+                snprintf(status_line, sizeof status_line, "%d%% · %s", bp, or_dash(s->power.status_text));
+                draw_ov_row(ui, "Charge", status_line, false);
+                cui_progress(ui, (float)bp / 100.0f,
+                             .tone = bp <= 15 ? CUI_TONE_DANGER
+                                   : (bp <= 30 ? CUI_TONE_WARNING : CUI_TONE_SUCCESS),
+                             .height = 5.0f, .width = CUI_FILL);
+            } else {
+                draw_ov_row(ui, "Source", s->power.status_text[0] ? s->power.status_text : "AC Power", false);
+            }
+
+            if (s->power.has_battery_health) {
+                cui_separator(ui);
+                if (s->power.battery_name[0] || s->power.battery_chemistry[0]) {
+                    char binfo[140];
+                    if (s->power.battery_name[0] && s->power.battery_chemistry[0]) {
+                        snprintf(binfo, sizeof binfo, "%s · %s",
+                                 s->power.battery_name, s->power.battery_chemistry);
+                    } else if (s->power.battery_name[0]) {
+                        snprintf(binfo, sizeof binfo, "%s", s->power.battery_name);
+                    } else {
+                        snprintf(binfo, sizeof binfo, "%s", s->power.battery_chemistry);
+                    }
+                    draw_ov_row(ui, "Battery", binfo, false);
+                }
+
+                char cap_design[48], cap_full[48], health_line[64], cycles_line[32];
+                sysinfo_format_battery_capacity_mwh(s->power.design_capacity_mwh, cap_design, sizeof cap_design);
+                sysinfo_format_battery_capacity_mwh(s->power.full_charge_capacity_mwh, cap_full, sizeof cap_full);
+                sysinfo_format_battery_health_text(&s->power, health_line, sizeof health_line);
+                if (s->power.cycle_count > 0) {
+                    snprintf(cycles_line, sizeof cycles_line, "%u cycles", (unsigned)s->power.cycle_count);
+                } else {
+                    snprintf(cycles_line, sizeof cycles_line, "—");
+                }
+
+                draw_ov_row(ui, "Health", health_line, false);
+                cui_progress(ui, s->power.health_percent / 100.0f,
+                             .tone = battery_health_tone(s->power.health_percent),
+                             .height = 5.0f, .width = CUI_FILL);
+                draw_ov_row(ui, "Design", cap_design, true);
+                draw_ov_row(ui, "Full Cap", cap_full, true);
+                draw_ov_row(ui, "Cycles", cycles_line, true);
+            } else if (s->power.has_battery) {
+                cui_text(ui, "Detailed battery capacity & cycle telemetry unavailable from firmware.",
+                         .size = 11, .color = CUI_COLOR_TEXT_MUTED);
             }
         }
         }
@@ -1220,10 +1347,16 @@ static void draw_overview(sysinfo_page_state *page, cui_ctx *ui, app_chrome *chr
 
         /* Power / Battery */
         if (s->power.has_battery && s->power.battery_percent >= 0) {
-            char pri[96];
+            char pri[128], det[128];
             int bp = (t->valid && t->battery_percent >= 0) ? t->battery_percent : s->power.battery_percent;
             snprintf(pri, sizeof pri, "%d%% · %s", bp, or_dash(s->power.status_text));
-            draw_hw_spec_row(ui, CUI_ICON_BATTERY, "Battery", pri, s->power.power_plan, show_detail, first_row);
+            if (s->power.has_battery_health) {
+                snprintf(det, sizeof det, "%.1f%% health · %s",
+                         (double)s->power.health_percent, or_dash(s->power.power_plan));
+            } else {
+                snprintf(det, sizeof det, "%s", s->power.power_plan);
+            }
+            draw_hw_spec_row(ui, CUI_ICON_BATTERY, "Battery", pri, det, show_detail, first_row);
         } else if (s->power.power_plan[0]) {
             draw_hw_spec_row(ui, CUI_ICON_ZAP, "Power", s->power.power_plan, "AC Power", show_detail, first_row);
         }
@@ -1277,9 +1410,14 @@ void sysinfo_page_draw(sysinfo_page_state *page, cui_ctx *ui, app_chrome *chrome
                                         .tooltip = "Copy system summary to clipboard")) {
                         trigger_copy_summary(page, ui, chrome);
                     }
+                    if (cui_icon_button(ui, CUI_ICON_FILE_TEXT, .size = CUI_SIZE_SM,
+                                        .disabled = !page->status.loaded,
+                                        .tooltip = "Copy Markdown specs table (GitHub / Discord / Reddit)")) {
+                        trigger_copy_markdown(page, ui, chrome);
+                    }
                     if (cui_icon_button(ui, CUI_ICON_DOWNLOAD, .size = CUI_SIZE_SM,
                                         .disabled = !page->status.loaded,
-                                        .tooltip = "Export full system report (TXT / MD / JSON)")) {
+                                        .tooltip = "Export full system report (TXT / MD / JSON / HTML)")) {
                         sysinfo_page_trigger_export(page, ui, chrome);
                     }
                 } else {
@@ -1295,10 +1433,17 @@ void sysinfo_page_draw(sysinfo_page_state *page, cui_ctx *ui, app_chrome *chrome
                                    .tooltip = "Copy concise hardware & OS summary")) {
                         trigger_copy_summary(page, ui, chrome);
                     }
+                    if (cui_button(ui, avail_w >= 820.0f ? "Copy Markdown###si-copy-md" : "Copy MD###si-copy-md",
+                                   .icon = CUI_ICON_FILE_TEXT,
+                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                   .disabled = !page->status.loaded,
+                                   .tooltip = "Copy Markdown specs table for GitHub, Discord, or Reddit")) {
+                        trigger_copy_markdown(page, ui, chrome);
+                    }
                     if (cui_button(ui, "Export", .icon = CUI_ICON_DOWNLOAD,
                                    .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
                                    .disabled = !page->status.loaded,
-                                   .tooltip = "Export full report as Text, Markdown, or JSON")) {
+                                   .tooltip = "Export full report as HTML, Text, Markdown, or JSON")) {
                         sysinfo_page_trigger_export(page, ui, chrome);
                     }
                 }
@@ -1356,6 +1501,15 @@ static void cmd_copy_summary(cui_ctx *ui, void *user) {
     }
 }
 
+static void cmd_copy_markdown(cui_ctx *ui, void *user) {
+    sysinfo_page_state *page = user;
+    if (!page) return;
+    ensure_palette_snapshot_loaded(page);
+    if (page->status.loaded && ui) {
+        trigger_copy_markdown(page, ui, NULL);
+    }
+}
+
 static void cmd_export_report(cui_ctx *ui, void *user) {
     sysinfo_page_state *page = user;
     if (!page) return;
@@ -1385,6 +1539,13 @@ void sysinfo_page_provide_palette_commands(sysinfo_page_state *page, app_palette
         .icon = CUI_ICON_COPY,
         .group = "System Info",
         .on_trigger = cmd_copy_summary,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "System Info: Copy Markdown Specs Table",
+        .icon = CUI_ICON_FILE_TEXT,
+        .group = "System Info",
+        .on_trigger = cmd_copy_markdown,
         .user = page,
     });
     app_palette_add(builder, &(app_palette_command){

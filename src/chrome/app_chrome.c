@@ -1015,11 +1015,15 @@ static bool parse_cli(int argc, char **argv, app_cli_opts *opts, int *exit_code)
             fprintf(stdout,
                     "Usage: %s [options]\n\n"
                     "Options:\n"
-                    "  -h, --help             Show this help message and exit\n"
-                    "  -v, --version          Print version information and exit\n"
-                    "  --page <name>          Open directly on a page (fresh-install, apps, tweak, cleaner, disk-tools, drive-wiper, drivers, startup, tasks, services, processes, context-menu, repair, activation, system-info)\n"
-                    "  --settings <path>      Use a custom settings.json file\n"
-                    "  --software             Force the software renderer\n",
+                    "  -h, --help                   Show this help message and exit\n"
+                    "  -v, --version                Print version information and exit\n"
+                    "  --page <name>                Open directly on a page (fresh-install, apps, tweak, cleaner, disk-tools, drive-wiper, file-tools, network, env, power, drivers, startup, tasks, services, processes, context-menu, repair, diagnostics, activation, system-info)\n"
+                    "  --settings <path>            Use a custom settings.json file\n"
+                    "  --software                   Force the software renderer\n"
+                    "  --apply-plan <path.json>     Headless: apply a Fresh Install JSON plan and exit\n"
+                    "  --clean-safe                 Headless: clean default safe targets and exit\n"
+                    "  --clean-dry-run              Headless: preview default safe cleanup and exit\n"
+                    "  --export-sysinfo <path>      Headless: export System Info (.txt/.md/.json/.html) and exit\n",
                     argc > 0 && argv[0] ? argv[0] : APP_NAME);
             if (exit_code) *exit_code = 0;
             return false;
@@ -1031,6 +1035,44 @@ static bool parse_cli(int argc, char **argv, app_cli_opts *opts, int *exit_code)
         }
         if (strcmp(arg, "--software") == 0) {
             opts->software_renderer = true;
+            continue;
+        }
+        if (strcmp(arg, "--clean-safe") == 0) {
+            opts->clean_safe = true;
+            continue;
+        }
+        if (strcmp(arg, "--clean-dry-run") == 0) {
+            opts->clean_dry_run = true;
+            continue;
+        }
+        const char *plan_arg = NULL;
+        if (strcmp(arg, "--apply-plan") == 0) {
+            plan_arg = (i + 1 < argc) ? argv[++i] : "";
+        } else if (strncmp(arg, "--apply-plan=", 13) == 0) {
+            plan_arg = arg + 13;
+        }
+        if (plan_arg) {
+            if (!plan_arg[0]) {
+                fprintf(stderr, "Missing path for --apply-plan\n");
+                if (exit_code) *exit_code = 2;
+                return false;
+            }
+            opts->apply_plan_path = plan_arg;
+            continue;
+        }
+        const char *sysinfo_arg = NULL;
+        if (strcmp(arg, "--export-sysinfo") == 0) {
+            sysinfo_arg = (i + 1 < argc) ? argv[++i] : "";
+        } else if (strncmp(arg, "--export-sysinfo=", 17) == 0) {
+            sysinfo_arg = arg + 17;
+        }
+        if (sysinfo_arg) {
+            if (!sysinfo_arg[0]) {
+                fprintf(stderr, "Missing path for --export-sysinfo\n");
+                if (exit_code) *exit_code = 2;
+                return false;
+            }
+            opts->export_sysinfo_path = sysinfo_arg;
             continue;
         }
         const char *page_arg = NULL;

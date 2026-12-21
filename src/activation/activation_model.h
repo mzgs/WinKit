@@ -27,6 +27,8 @@ typedef struct {
     char partial_key[16];
     char expiration_text[160];
     char error[160];
+    bool has_oem_key;
+    char oem_product_key[36];
 } activation_status_info;
 
 #define ACTIVATION_MAX_DETAIL_ENTRIES 32
@@ -79,6 +81,10 @@ bool activation_parse_slmgr_xpr(const char *text, activation_status_info *out);
 /* Validate and normalize a 25-character Windows product key into
  * uppercase XXXXX-XXXXX-XXXXX-XXXXX-XXXXX form. */
 bool activation_validate_product_key(const char *raw, char *normalized_out, size_t cap);
+
+/* Mask a 25-character Windows product key as XXXXX-XXXXX-XXXXX-XXXXX-LAST5
+ * for safe on-screen display. Returns false if `raw` is not a valid 25-char key. */
+bool activation_mask_product_key(const char *raw, char *masked_out, size_t cap);
 
 /* Validate a local script path or HTTPS script URL (rejects empty strings,
  * non-HTTPS URLs, control/injection chars, and unsupported local extensions)

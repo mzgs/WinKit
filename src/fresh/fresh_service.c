@@ -9,6 +9,7 @@
 #include "app_log.h"
 #include "platform.h"
 #include "winkit_common.h"
+#include "winkit_history.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1079,10 +1080,10 @@ static void execute_fresh_plan(fresh_service *s, const fresh_plan *plan) {
         }
     }
 
-    /* 5. Essential Apps */
+    /* 5. Essential Apps (curated popular apps + custom extra WinGet package IDs) */
     if (planned[FRESH_STEP_APPS] && !is_cancelled_or_shutdown(s)) {
         bool wg_ok = wait_for_winget_scan(s);
-        fresh_pkg_req reqs[FRESH_MAX_APPS];
+        fresh_pkg_req reqs[FRESH_MAX_APPS + FRESH_MAX_EXTRA_APPS];
         size_t req_count = 0;
         size_t already_inst = 0;
         if (wg_ok) {
@@ -1104,8 +1105,29 @@ static void execute_fresh_plan(fresh_service *s, const fresh_plan *plan) {
                     already_inst++;
                     output_printf(s, "\x1b[2mSkipping %s (%s) — already installed.\x1b[0m\n",
                                   entry->name, entry->id);
-                } else {
+                } else if (req_count < (FRESH_MAX_APPS + FRESH_MAX_EXTRA_APPS)) {
                     reqs[req_count++] = (fresh_pkg_req){ entry->id, entry->name, entry->source };
+                }
+            }
+
+            size_t extra_n = plan->extra_app_count;
+            if (extra_n > FRESH_MAX_EXTRA_APPS) extra_n = FRESH_MAX_EXTRA_APPS;
+            for (size_t i = 0; i < extra_n; ++i) {
+                const char *eid = plan->extra_app_ids[i];
+                if (!eid[0] || !winget_is_valid_package_id(eid)) continue;
+                bool dup = false;
+                for (size_t k = 0; k < req_count; ++k) {
+                    if (winkit_str_eq_ci(reqs[k].id, eid)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                if (fresh_package_is_installed(eid, &installed)) {
+                    already_inst++;
+                    output_printf(s, "\x1b[2mSkipping %s — already installed.\x1b[0m\n", eid);
+                } else if (req_count < (FRESH_MAX_APPS + FRESH_MAX_EXTRA_APPS)) {
+                    reqs[req_count++] = (fresh_pkg_req){ eid, eid, "" };
                 }
             }
             winget_package_list_free(&installed);
@@ -1117,7 +1139,7 @@ static void execute_fresh_plan(fresh_service *s, const fresh_plan *plan) {
         }
     }
 
-    /* 6. Upgrade Outdated Apps */
+    /* 6. Upgrade Outdated Apps (skipping pinned packages) */
     if (planned[FRESH_STEP_UPGRADES] && !is_cancelled_or_shutdown(s)) {
         bool wg_ok = wait_for_winget_scan(s);
         winget_package_list updates;
@@ -1131,7 +1153,8 @@ static void execute_fresh_plan(fresh_service *s, const fresh_plan *plan) {
                 size_t cap = updates.count > WINGET_MAX_JOBS ? WINGET_MAX_JOBS : updates.count;
                 reqs = malloc(cap * sizeof *reqs);
                 if (reqs) {
-                    for (size_t i = 0; i < cap; ++i) {
+                    for (size_t i = 0; i < updates.count && req_count < cap; ++i) {
+                        if (updates.items[i].is_pinned) continue;
                         reqs[req_count++] = (fresh_pkg_req){
                             updates.items[i].id,
                             updates.items[i].name[0] ? updates.items[i].name : updates.items[i].id,
@@ -1205,6 +1228,14 @@ static void execute_fresh_plan(fresh_service *s, const fresh_plan *plan) {
     output_printf(s, "\x1b[1;%sm=== %s ===\x1b[0m\n\n",
                   was_cancelled ? "33" : (ev.had_errors ? "33" : "32"), ev.summary);
     app_log_info("Fresh Install setup ended: %s", ev.summary);
+
+    char hist_action[96];
+    snprintf(hist_action, sizeof hist_action, "Fresh Install setup (%s)",
+             pinfo ? pinfo->title : "Custom");
+    winkit_history_record("Fresh Install", "fresh-install",
+                          hist_action, ev.summary,
+                          "Revert tweaks from Tweak backup or System Restore Point",
+                          !was_cancelled && !ev.had_errors);
 
     /* Refresh readiness snapshots in background if anything changed (and not shutting down). */
     if (!is_shutdown(s) && (changed_bloat || changed_apps || changed_tweaks)) {
@@ -1595,5 +1626,125 @@ bool fresh_service_pop_event(fresh_service *svc, fresh_run_event *out) {
     svc->event_head = (svc->event_head + 1) % FRESH_EVENT_CAP;
     svc->event_count--;
     unlock_svc(svc);
+    return true;
+}
+
+/* ---------------- Blocking / Headless Plan Runner ---------------- */
+
+static void strip_ansi_into_line(const char *src, size_t len, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    size_t out = 0;
+    size_t i = 0;
+    while (i < len && out + 1 < cap) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == 0x1Bu) {
+            ++i;
+            if (i < len && src[i] == '[') {
+                ++i;
+                while (i < len && !((unsigned char)src[i] >= 0x40u && (unsigned char)src[i] <= 0x7Eu)) {
+                    ++i;
+                }
+                if (i < len) ++i;
+            } else if (i < len) {
+                ++i;
+            }
+            continue;
+        }
+        if (c == '\r') {
+            ++i;
+            continue;
+        }
+        dst[out++] = src[i++];
+    }
+    dst[out] = '\0';
+}
+
+static void drain_sync_lines(fresh_service *svc, char *line_buf, size_t *line_len,
+                             size_t line_cap, fresh_log_fn on_log, void *user) {
+    char chunk[4096];
+    for (;;) {
+        size_t got = fresh_service_drain_output(svc, chunk, sizeof chunk);
+        if (got == 0) break;
+        if (!on_log) continue;
+
+        for (size_t i = 0; i < got; ++i) {
+            char c = chunk[i];
+            if (c == '\n') {
+                char clean[1024];
+                strip_ansi_into_line(line_buf, *line_len, clean, sizeof clean);
+                on_log(clean, user);
+                *line_len = 0;
+            } else if (*line_len + 1 < line_cap) {
+                line_buf[(*line_len)++] = c;
+            }
+        }
+    }
+}
+
+bool fresh_service_run_plan_sync(const fresh_plan *plan,
+                                 const char *settings_dir,
+                                 fresh_log_fn on_log, void *user,
+                                 char *err, size_t err_cap) {
+    if (err && err_cap > 0) err[0] = '\0';
+    if (!plan) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "No Fresh Install plan provided.");
+        return false;
+    }
+    if (fresh_plan_total_enabled_steps(plan) == 0) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "Fresh Install plan has no enabled steps.");
+        return false;
+    }
+
+    fresh_service *svc = fresh_service_create(settings_dir);
+    if (!svc) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "Could not initialize Fresh Install service.");
+        return false;
+    }
+
+    if (!fresh_service_start_run(svc, plan)) {
+        fresh_service_destroy(svc);
+        if (err && err_cap > 0) snprintf(err, err_cap, "Could not start Fresh Install setup.");
+        return false;
+    }
+
+    char line_buf[1024];
+    size_t line_len = 0;
+    fresh_run_event final_ev;
+    memset(&final_ev, 0, sizeof final_ev);
+    bool got_event = false;
+
+    for (;;) {
+        drain_sync_lines(svc, line_buf, &line_len, sizeof line_buf, on_log, user);
+
+        fresh_run_event ev;
+        while (fresh_service_pop_event(svc, &ev)) {
+            final_ev = ev;
+            got_event = true;
+        }
+
+        fresh_service_status st;
+        fresh_service_get_status(svc, &st);
+        if (!st.run_active && (st.run_completed || got_event)) {
+            break;
+        }
+        Sleep(50);
+    }
+
+    drain_sync_lines(svc, line_buf, &line_len, sizeof line_buf, on_log, user);
+    if (on_log && line_len > 0) {
+        char clean[1024];
+        strip_ansi_into_line(line_buf, line_len, clean, sizeof clean);
+        if (clean[0]) on_log(clean, user);
+    }
+
+    fresh_service_destroy(svc);
+
+    if (got_event && (final_ev.cancelled || final_ev.had_errors)) {
+        if (err && err_cap > 0) {
+            snprintf(err, err_cap, "%s",
+                     final_ev.summary[0] ? final_ev.summary : "Fresh Install finished with errors.");
+        }
+        return false;
+    }
     return true;
 }

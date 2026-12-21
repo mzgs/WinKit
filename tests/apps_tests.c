@@ -1,4 +1,5 @@
 #include "app_icons.h"
+#include "apps_leftovers.h"
 #include "apps_page.h"
 #include "apps_popular.h"
 #include "winget_parser.h"
@@ -229,6 +230,7 @@ static void test_inventory_cache_roundtrip_and_load(void) {
         .version = "26.04",
         .available = "26.06",
         .source = "winget",
+        .is_pinned = true,
     };
     winget_package b = {
         .name = "Android Studio",
@@ -267,9 +269,12 @@ static void test_inventory_cache_roundtrip_and_load(void) {
     if (inst2.count == 3 && upd2.count == 2) {
         CHECK(strcmp(inst2.items[0].id, "7zip.7zip") == 0);
         CHECK(strcmp(inst2.items[0].available, "26.06") == 0);
+        CHECK(inst2.items[0].is_pinned);
+        CHECK(!inst2.items[1].is_pinned);
         CHECK(strcmp(inst2.items[2].id, "ARP\\Machine\\X64\\LocalTool") == 0);
         CHECK(inst2.items[2].source[0] == '\0');
         CHECK(!upd2.items[0].explicit_target);
+        CHECK(upd2.items[0].is_pinned);
         CHECK(upd2.items[1].explicit_target);
     }
 
@@ -465,6 +470,58 @@ static void test_service_and_page_ui_smoke(void) {
             page.status.queued_count = 0;
             page.job_count = 0;
             page.service = saved_svc;
+
+            /* Exercise pinned badge, Hide pinned toggle, Leftover banner/sheet & Import dialog */
+            page.installed.items[0].is_pinned = true;
+            page.updates.items[0].is_pinned = true;
+            page.updates_hide_pinned = true;
+            page.active_tab = APPS_TAB_UPDATES;
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            apps_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+            CHECK(page.upd_view_valid && page.upd_view_count == 1);
+
+            page.show_leftover_banner = true;
+            snprintf(page.last_uninstalled_name, sizeof page.last_uninstalled_name, "Mozilla Firefox");
+            snprintf(page.last_uninstalled_id, sizeof page.last_uninstalled_id, "Mozilla.Firefox");
+            page.leftover_sheet_open = true;
+            apps_leftover_list_clear(&page.leftover_items);
+            apps_leftover_item lo1;
+            memset(&lo1, 0, sizeof lo1);
+            lo1.kind = APPS_LEFTOVER_FOLDER;
+            snprintf(lo1.path, sizeof lo1.path, "C:\\Users\\test\\AppData\\Roaming\\Mozilla\\Firefox");
+            snprintf(lo1.location, sizeof lo1.location, "%%APPDATA%%");
+            lo1.size_bytes = 4096;
+            lo1.selected = true;
+            apps_leftover_list_push(&page.leftover_items, &lo1);
+            apps_leftover_item lo2;
+            memset(&lo2, 0, sizeof lo2);
+            lo2.kind = APPS_LEFTOVER_REGKEY;
+            lo2.reg_hive = APPS_LEFTOVER_HIVE_HKCU;
+            snprintf(lo2.path, sizeof lo2.path, "HKCU\\Software\\Mozilla\\Firefox");
+            snprintf(lo2.reg_subkey, sizeof lo2.reg_subkey, "Software\\Mozilla\\Firefox");
+            snprintf(lo2.location, sizeof lo2.location, "HKCU\\Software");
+            lo2.selected = true;
+            apps_leftover_list_push(&page.leftover_items, &lo2);
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            apps_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+
+            page.leftover_sheet_open = false;
+            page.import_dialog_open = true;
+            winget_package_list_clear(&page.import_candidates);
+            winget_package imp_pkg = { .name = "Obsidian", .id = "Obsidian.Obsidian", .source = "winget" };
+            winget_package_list_push(&page.import_candidates, &imp_pkg);
+            page.import_already_installed = 2;
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            apps_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+            cui_end_frame(ui);
+
+            page.import_dialog_open = false;
+            page.show_leftover_banner = false;
+            page.updates_hide_pinned = false;
+            page.installed.items[0].is_pinned = false;
+            page.updates.items[0].is_pinned = false;
         }
     }
 
@@ -691,12 +748,323 @@ static void test_icon_helpers(void) {
     app_icons_destroy(icons);
 }
 
+static void test_pin_list_parser_and_cmdlines(void) {
+    const char *sample =
+        "  - \rName            Id                  Version   Source Pin type   Pinned version\r\n"
+        "---------------------------------------------------------------------------------\r\n"
+        "7-Zip           7zip.7zip           26.04     winget Blocking\r\n"
+        "Mozilla Firefox Mozilla.Firefox     162.0     winget Gating     162.*\r\n"
+        "Git             Git.Git                       winget Pinning\r\n";
+
+    winget_package_list pins;
+    winget_package_list_init(&pins);
+    CHECK(winget_parse_pin_list_output(sample, &pins));
+    CHECK(pins.count == 3);
+    if (pins.count == 3) {
+        CHECK(strcmp(pins.items[0].name, "7-Zip") == 0);
+        CHECK(strcmp(pins.items[0].id, "7zip.7zip") == 0);
+        CHECK(strcmp(pins.items[0].source, "winget") == 0);
+        CHECK(pins.items[0].is_pinned);
+
+        CHECK(strcmp(pins.items[1].id, "Mozilla.Firefox") == 0);
+        CHECK(pins.items[1].is_pinned);
+
+        CHECK(strcmp(pins.items[2].id, "Git.Git") == 0);
+        CHECK(pins.items[2].is_pinned);
+    }
+
+    /* Cross-reference pins onto installed list (case-insensitive) */
+    winget_package_list inv;
+    winget_package_list_init(&inv);
+    winget_package i1 = { .name = "7-Zip", .id = "7ZIP.7ZIP", .version = "26.04", .source = "winget" };
+    winget_package i2 = { .name = "VLC", .id = "VideoLAN.VLC", .version = "3.0.21", .source = "winget", .is_pinned = true };
+    winget_package_list_push(&inv, &i1);
+    winget_package_list_push(&inv, &i2);
+    CHECK(winget_apply_pins(&inv, &pins) == 1);
+    CHECK(inv.items[0].is_pinned);
+    CHECK(!inv.items[1].is_pinned);
+    winget_package_list_free(&inv);
+
+    /* Localized pin list header fallback */
+    const char *localized =
+        "Ad              Kimlik         S\xc3\xbcr\xc3\xbcm   Kaynak Sabitleme t\xc3\xbcr\xc3\xbc\r\n"
+        "---------------------------------------------------------------\r\n"
+        "7-Zip           7zip.7zip      26.04   winget Engelleme\r\n";
+    CHECK(winget_parse_pin_list_output(localized, &pins));
+    CHECK(pins.count == 1);
+    if (pins.count == 1) {
+        CHECK(strcmp(pins.items[0].id, "7zip.7zip") == 0);
+        CHECK(pins.items[0].is_pinned);
+    }
+
+    /* Empty / no pins configured */
+    CHECK(winget_parse_pin_list_output("There are no pins configured.\r\n", &pins));
+    CHECK(pins.count == 0);
+    winget_package_list_free(&pins);
+
+    /* Pin command lines */
+    char cmd[512];
+    CHECK(winget_build_pin_list_cmdline(cmd, sizeof cmd));
+    CHECK(strstr(cmd, "winget.exe pin list --accept-source-agreements") != NULL);
+    CHECK(winget_build_pin_add_cmdline("7zip.7zip", "winget", true, cmd, sizeof cmd));
+    CHECK(strstr(cmd, "winget.exe pin add --id 7zip.7zip --exact --source winget --blocking --accept-source-agreements") != NULL);
+    CHECK(winget_build_pin_add_cmdline("7zip.7zip", NULL, false, cmd, sizeof cmd));
+    CHECK(strstr(cmd, "--blocking") == NULL);
+    CHECK(strstr(cmd, "--source") == NULL);
+    CHECK(winget_build_pin_remove_cmdline("7zip.7zip", "winget", cmd, sizeof cmd));
+    CHECK(strstr(cmd, "winget.exe pin remove --id 7zip.7zip --exact --source winget --accept-source-agreements") != NULL);
+    CHECK(!winget_build_pin_add_cmdline("--evil", "winget", true, cmd, sizeof cmd));
+    CHECK(!winget_build_pin_remove_cmdline("", "winget", cmd, sizeof cmd));
+}
+
+static void test_export_import_packages_json(void) {
+    winget_package_list list;
+    winget_package_list_init(&list);
+
+    winget_package p1 = { .name = "7-Zip 26.04", .id = "7zip.7zip", .version = "26.04", .source = "winget", .is_pinned = true };
+    winget_package p2 = { .name = "Brave", .id = "XP8C9QZMS2PC1T", .version = "159.0", .source = "msstore" };
+    winget_package p3 = { .name = "Local ARP App", .id = "ARP\\Machine\\X64\\LocalApp", .version = "1.0" };
+    winget_package p4 = { .name = "System MSIX", .id = "MSIX\\Foo_1.0_x64", .version = "1.0" };
+    winget_package p5 = { .name = "7-Zip Duplicate", .id = "7ZIP.7ZIP", .version = "26.04", .source = "winget" };
+    winget_package_list_push(&list, &p1);
+    winget_package_list_push(&list, &p2);
+    winget_package_list_push(&list, &p3);
+    winget_package_list_push(&list, &p4);
+    winget_package_list_push(&list, &p5);
+
+    char *exported = winget_export_packages_json(&list);
+    CHECK(exported != NULL);
+    if (exported) {
+        CHECK(strstr(exported, "\"Sources\"") != NULL);
+        CHECK(strstr(exported, "\"PackageIdentifier\": \"7zip.7zip\"") != NULL);
+        CHECK(strstr(exported, "\"PackageIdentifier\": \"XP8C9QZMS2PC1T\"") != NULL);
+        CHECK(strstr(exported, "ARP\\\\") == NULL);
+        CHECK(strstr(exported, "MSIX\\\\") == NULL);
+        CHECK(strstr(exported, "\"WinKit\"") != NULL);
+
+        winget_package_list reimported;
+        winget_package_list_init(&reimported);
+        CHECK(winget_import_packages_json(exported, &reimported));
+        CHECK(reimported.count == 2);
+        if (reimported.count == 2) {
+            CHECK(strcmp(reimported.items[0].id, "7zip.7zip") == 0);
+            CHECK(strcmp(reimported.items[0].name, "7-Zip 26.04") == 0);
+            CHECK(strcmp(reimported.items[0].version, "26.04") == 0);
+            CHECK(strcmp(reimported.items[0].source, "winget") == 0);
+            CHECK(reimported.items[0].is_pinned);
+
+            CHECK(strcmp(reimported.items[1].id, "XP8C9QZMS2PC1T") == 0);
+            CHECK(strcmp(reimported.items[1].source, "msstore") == 0);
+        }
+        winget_package_list_free(&reimported);
+        free(exported);
+    }
+    winget_package_list_free(&list);
+
+    /* Official winget export JSON (without WinKit metadata block) */
+    const char *official =
+        "{"
+        "  \"$schema\": \"https://aka.ms/winget-packages.schema.2.0.json\","
+        "  \"Sources\": ["
+        "    {"
+        "      \"Packages\": ["
+        "        { \"PackageIdentifier\": \"Mozilla.Firefox\" },"
+        "        { \"PackageIdentifier\": \"Git.Git\", \"Version\": \"2.55.0\" }"
+        "      ],"
+        "      \"SourceDetails\": { \"Name\": \"winget\" }"
+        "    }"
+        "  ]"
+        "}";
+    winget_package_list out;
+    winget_package_list_init(&out);
+    CHECK(winget_import_packages_json(official, &out));
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        CHECK(strcmp(out.items[0].id, "Mozilla.Firefox") == 0);
+        CHECK(strcmp(out.items[0].name, "Mozilla.Firefox") == 0);
+        CHECK(strcmp(out.items[0].source, "winget") == 0);
+        CHECK(strcmp(out.items[1].id, "Git.Git") == 0);
+        CHECK(strcmp(out.items[1].version, "2.55.0") == 0);
+    }
+
+    /* Simple WinKit string array JSON */
+    CHECK(winget_import_packages_json("[\"Obsidian.Obsidian\", \"VideoLAN.VLC\", \"obsidian.obsidian\"]", &out));
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        CHECK(strcmp(out.items[0].id, "Obsidian.Obsidian") == 0);
+        CHECK(strcmp(out.items[1].id, "VideoLAN.VLC") == 0);
+    }
+
+    /* Object with packages array */
+    CHECK(winget_import_packages_json("{\"packages\":[{\"id\":\"voidtools.Everything\",\"name\":\"Everything\"}]}", &out));
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        CHECK(strcmp(out.items[0].id, "voidtools.Everything") == 0);
+        CHECK(strcmp(out.items[0].name, "Everything") == 0);
+    }
+
+    /* Invalid / unrecognized JSON fails without clobbering existing list */
+    CHECK(!winget_import_packages_json("", &out));
+    CHECK(!winget_import_packages_json("not json", &out));
+    CHECK(!winget_import_packages_json("{\"unrelated\":true}", &out));
+    CHECK(out.count == 1);
+    winget_package_list_free(&out);
+}
+
+static void delete_dir_recursive_a(const char *dir) {
+    char pat[MAX_PATH];
+    snprintf(pat, sizeof pat, "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+            char child[MAX_PATH];
+            snprintf(child, sizeof child, "%s\\%s", dir, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                delete_dir_recursive_a(child);
+            } else {
+                DeleteFileA(child);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryA(dir);
+}
+
+static void test_leftovers_safety_and_temp_scan(void) {
+    /* Token safety guard */
+    CHECK(!apps_leftover_is_safe_token(NULL));
+    CHECK(!apps_leftover_is_safe_token(""));
+    CHECK(!apps_leftover_is_safe_token("ab"));
+    CHECK(!apps_leftover_is_safe_token("1234"));
+    CHECK(!apps_leftover_is_safe_token("Windows"));
+    CHECK(!apps_leftover_is_safe_token("Microsoft"));
+    CHECK(!apps_leftover_is_safe_token("System"));
+    CHECK(!apps_leftover_is_safe_token("Common"));
+    CHECK(!apps_leftover_is_safe_token("App"));
+    CHECK(!apps_leftover_is_safe_token("Update"));
+    CHECK(!apps_leftover_is_safe_token("Driver"));
+    CHECK(!apps_leftover_is_safe_token("WinKit"));
+    CHECK(apps_leftover_is_safe_token("Firefox"));
+    CHECK(apps_leftover_is_safe_token("7-Zip"));
+    CHECK(apps_leftover_is_safe_token("Mozilla Firefox"));
+    CHECK(apps_leftover_is_safe_token("Obsidian"));
+
+    /* Path safety guard */
+    CHECK(!apps_leftover_is_safe_path(NULL));
+    CHECK(!apps_leftover_is_safe_path("C:\\"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Windows"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Windows\\System32"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Program Files"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Program Files\\Common Files"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Program Files\\WinKit"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Users\\alice"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Users\\alice\\AppData\\Roaming"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Firefox"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Users\\alice\\AppData\\Local\\Packages\\SomePkg"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Users\\alice\\AppData\\Local\\Temp"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Apps\\ab"));
+    CHECK(!apps_leftover_is_safe_path("C:\\Apps\\..\\Windows\\Firefox"));
+    CHECK(!apps_leftover_is_safe_path("relative\\Firefox"));
+    CHECK(apps_leftover_is_safe_path("C:\\Program Files\\Mozilla Firefox"));
+    CHECK(apps_leftover_is_safe_path("C:\\Users\\alice\\AppData\\Roaming\\Mozilla\\Firefox"));
+    CHECK(apps_leftover_is_safe_path("C:\\ProgramData\\7-Zip"));
+
+    /* Registry safety guard */
+    CHECK(!apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_NONE, "Software\\Firefox"));
+    CHECK(!apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_HKCU, "Software"));
+    CHECK(!apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_HKCU, "Software\\"));
+    CHECK(!apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_HKCU, "Software\\Microsoft\\Firefox"));
+    CHECK(!apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_HKLM, "Software\\Windows\\App"));
+    CHECK(!apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_HKCU, "Software\\WinKit"));
+    CHECK(!apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_HKCU, "Software\\Classes\\Firefox"));
+    CHECK(!apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_HKLM, "Software\\Policies\\Mozilla"));
+    CHECK(!apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_HKCU, "Software\\ab"));
+    CHECK(!apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_HKLM, "SYSTEM\\CurrentControlSet\\Services"));
+    CHECK(apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_HKCU, "Software\\Mozilla\\Firefox"));
+    CHECK(apps_leftover_is_safe_regkey(APPS_LEFTOVER_HIVE_HKLM, "Software\\7-Zip"));
+
+    /* Temp-directory leftover scan test */
+    char temp_dir[MAX_PATH] = "";
+    DWORD tn = GetTempPathA(MAX_PATH, temp_dir);
+    CHECK(tn > 0 && tn < MAX_PATH);
+    if (tn > 0 && tn < MAX_PATH) {
+        char root[MAX_PATH];
+        snprintf(root, sizeof root, "%swinkit_leftover_test_%lu", temp_dir, (unsigned long)GetCurrentProcessId());
+        delete_dir_recursive_a(root);
+
+        char d_moz[MAX_PATH], d_ff[MAX_PATH], d_tb[MAX_PATH], d_mff[MAX_PATH];
+        char d_ms[MAX_PATH], d_ms_ff[MAX_PATH], d_wk[MAX_PATH], d_other[MAX_PATH];
+        snprintf(d_moz, sizeof d_moz, "%s\\Mozilla", root);
+        snprintf(d_ff, sizeof d_ff, "%s\\Mozilla\\Firefox", root);
+        snprintf(d_tb, sizeof d_tb, "%s\\Mozilla\\Thunderbird", root);
+        snprintf(d_mff, sizeof d_mff, "%s\\Mozilla Firefox", root);
+        snprintf(d_ms, sizeof d_ms, "%s\\Microsoft", root);
+        snprintf(d_ms_ff, sizeof d_ms_ff, "%s\\Microsoft\\Firefox", root);
+        snprintf(d_wk, sizeof d_wk, "%s\\WinKit", root);
+        snprintf(d_other, sizeof d_other, "%s\\OtherTool", root);
+
+        CreateDirectoryA(root, NULL);
+        CreateDirectoryA(d_moz, NULL);
+        CreateDirectoryA(d_ff, NULL);
+        CreateDirectoryA(d_tb, NULL);
+        CreateDirectoryA(d_mff, NULL);
+        CreateDirectoryA(d_ms, NULL);
+        CreateDirectoryA(d_ms_ff, NULL);
+        CreateDirectoryA(d_wk, NULL);
+        CreateDirectoryA(d_other, NULL);
+
+        char sample_file[MAX_PATH];
+        snprintf(sample_file, sizeof sample_file, "%s\\profile.dat", d_ff);
+        FILE *f = fopen(sample_file, "wb");
+        if (f) {
+            const char payload[64] = "firefox-test-profile-bytes";
+            fwrite(payload, 1, sizeof payload, f);
+            fclose(f);
+        }
+
+        apps_leftover_list found;
+        apps_leftover_list_init(&found);
+        size_t n = apps_leftover_scan_dir_root(root, "%APPDATA%",
+                                               "Mozilla Firefox (x64 en-US)",
+                                               "Mozilla.Firefox", &found);
+        CHECK(n == 2);
+        CHECK(found.count == 2);
+        CHECK(found.total_bytes >= 64);
+
+        bool saw_sub_ff = false, saw_top_mff = false, saw_bad = false;
+        for (size_t i = 0; i < found.count; ++i) {
+            if (strstr(found.items[i].path, "\\Mozilla\\Firefox") != NULL) saw_sub_ff = true;
+            else if (strstr(found.items[i].path, "\\Mozilla Firefox") != NULL) saw_top_mff = true;
+            else saw_bad = true;
+            CHECK(found.items[i].kind == APPS_LEFTOVER_FOLDER);
+            CHECK(found.items[i].selected);
+        }
+        CHECK(saw_sub_ff);
+        CHECK(saw_top_mff);
+        CHECK(!saw_bad);
+
+        /* Generic/protected query must return 0 matches */
+        apps_leftover_list_clear(&found);
+        CHECK(apps_leftover_scan_dir_root(root, "%APPDATA%", "Microsoft Windows", "Microsoft.Windows", &found) == 0);
+        CHECK(apps_leftover_scan_dir_root(root, "%APPDATA%", "WinKit", "mzgs.WinKit", &found) == 0);
+        CHECK(found.count == 0);
+
+        apps_leftover_list_free(&found);
+        delete_dir_recursive_a(root);
+    }
+}
+
 int main(void) {
     test_parse_winget_list();
     test_parse_winget_upgrade();
     test_parse_winget_search();
     test_version_and_cmdlines();
     test_inventory_cache_roundtrip_and_load();
+    test_pin_list_parser_and_cmdlines();
+    test_export_import_packages_json();
+    test_leftovers_safety_and_temp_scan();
     test_icon_helpers();
     test_popular_catalog();
     test_service_and_page_ui_smoke();

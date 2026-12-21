@@ -8,6 +8,7 @@
 #include "cleaner_service.h"
 #include "app_log.h"
 #include "platform.h"
+#include "winkit_history.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -712,6 +713,13 @@ static void execute_clean(cleaner_service *s, const bool *mask, bool dry_run, bo
 
     output_printf(s, "\x1b[36m==> %s\x1b[0m\n\n", ev.summary);
     app_log_info("Cleaner: %s", ev.summary);
+    if (!dry_run) {
+        winkit_history_record("Cleaner", "cleaner",
+                              "Disk Cleanup",
+                              ev.summary,
+                              "Temporary files and caches are recreated automatically by apps.",
+                              !cancelled && !had_errors);
+    }
 }
 
 static DWORD WINAPI cleaner_worker_thread(LPVOID param) {

@@ -28,6 +28,7 @@ enum {
 enum {
     FRESH_MAX_RUNTIMES = 16,
     FRESH_MAX_APPS = 64,
+    FRESH_MAX_EXTRA_APPS = 64,
 };
 
 typedef struct {
@@ -67,9 +68,11 @@ typedef struct {
     bool install_runtimes;
     bool selected_runtimes[FRESH_MAX_RUNTIMES];
 
-    /* Step 5: Essential Apps (indexed parallel to apps_popular_get()) */
+    /* Step 5: Essential Apps (indexed parallel to apps_popular_get()) + custom WinGet IDs */
     bool install_apps;
     bool selected_apps[FRESH_MAX_APPS];
+    char extra_app_ids[FRESH_MAX_EXTRA_APPS][WINGET_ID_MAX];
+    size_t extra_app_count;
     bool silent_winget;
 
     /* Step 6: Upgrade Existing WinGet Apps */
@@ -96,6 +99,18 @@ fresh_profile_id fresh_plan_detect_profile(const fresh_plan *plan);
 size_t fresh_plan_count_selected_runtimes(const fresh_plan *plan);
 size_t fresh_plan_count_selected_apps(const fresh_plan *plan);
 size_t fresh_plan_total_enabled_steps(const fresh_plan *plan);
+
+/* Manage custom WinGet package IDs beyond the curated popular apps catalog. */
+bool fresh_plan_add_extra_app(fresh_plan *plan, const char *pkg_id);
+bool fresh_plan_remove_extra_app(fresh_plan *plan, size_t index);
+void fresh_plan_clear_extra_apps(fresh_plan *plan);
+
+/* Capture this PC's installed WinGet apps, runtimes, and applied tweak presets into a custom plan.
+ * Returns total packages captured (matched runtimes + popular apps + extra WinGet package IDs). */
+size_t fresh_plan_capture_from_system(fresh_plan *plan,
+                                      const winget_package_list *installed,
+                                      const tweak_state *live_tweaks,
+                                      size_t tweak_count);
 
 bool fresh_package_is_installed(const char *pkg_id, const winget_package_list *installed);
 

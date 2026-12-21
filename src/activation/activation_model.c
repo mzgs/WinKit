@@ -182,11 +182,16 @@ static void extract_channel_from_description(const char *desc, char *out, size_t
 bool activation_parse_slmgr_dli(const char *text, activation_status_info *out) {
     if (!out) return false;
     char saved_exp[sizeof out->expiration_text];
+    bool saved_has_oem = out->has_oem_key;
+    char saved_oem[sizeof out->oem_product_key];
     snprintf(saved_exp, sizeof saved_exp, "%s", out->expiration_text);
+    snprintf(saved_oem, sizeof saved_oem, "%s", out->oem_product_key);
 
     memset(out, 0, sizeof *out);
     out->queried = true;
     snprintf(out->expiration_text, sizeof out->expiration_text, "%s", saved_exp);
+    out->has_oem_key = saved_has_oem;
+    snprintf(out->oem_product_key, sizeof out->oem_product_key, "%s", saved_oem);
 
     if (!text || !text[0]) return false;
 
@@ -355,6 +360,18 @@ bool activation_validate_product_key(const char *raw, char *normalized_out, size
         }
         normalized_out[o] = '\0';
     }
+    return true;
+}
+
+bool activation_mask_product_key(const char *raw, char *masked_out, size_t cap) {
+    if (!masked_out || cap == 0) return false;
+    masked_out[0] = '\0';
+    if (cap < 30) return false;
+
+    char norm[32];
+    if (!activation_validate_product_key(raw, norm, sizeof norm)) return false;
+
+    snprintf(masked_out, cap, "XXXXX-XXXXX-XXXXX-XXXXX-%s", norm + 24);
     return true;
 }
 

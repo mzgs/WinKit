@@ -18,6 +18,7 @@
 #include "app_log.h"
 #include "platform.h"
 #include "winkit_common.h"
+#include "winkit_history.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -146,6 +147,12 @@ static void event_push_locked(drivers_service *s, const driver_job *job) {
     size_t idx = (s->event_head + s->event_count) % DRV_JOB_EVENT_CAP;
     s->events[idx] = *job;
     s->event_count++;
+    if (job->status == DRIVER_JOB_SUCCEEDED || job->status == DRIVER_JOB_FAILED) {
+        winkit_history_record("Drivers", "drivers",
+                              job->name[0] ? job->name : "Driver operation",
+                              job->status == DRIVER_JOB_SUCCEEDED ? "Completed successfully" : job->error,
+                              "", job->status == DRIVER_JOB_SUCCEEDED);
+    }
 }
 
 /* ---------------- UTF-16 / UTF-8 helpers ---------------- */

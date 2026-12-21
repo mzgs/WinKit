@@ -406,6 +406,222 @@ static void test_telemetry_ring_and_reports(void) {
     sysinfo_snapshot_free(&snap);
 }
 
+static void test_battery_health_oem_key_markdown_and_html(void) {
+    char buf[128];
+
+    /* Battery chemistry formatting */
+    sysinfo_format_battery_chemistry("LION", buf, sizeof buf);
+    CHECK(strcmp(buf, "Li-Ion") == 0);
+    sysinfo_format_battery_chemistry("LIPO", buf, sizeof buf);
+    CHECK(strcmp(buf, "Li-Po") == 0);
+    sysinfo_format_battery_chemistry("NiMH", buf, sizeof buf);
+    CHECK(strcmp(buf, "NiMH") == 0);
+    sysinfo_format_battery_chemistry("PbAc", buf, sizeof buf);
+    CHECK(strcmp(buf, "Lead-Acid") == 0);
+
+    /* Battery capacity & health math */
+    sysinfo_format_battery_capacity_mwh(0, buf, sizeof buf);
+    CHECK(strcmp(buf, "—") == 0);
+    sysinfo_format_battery_capacity_mwh(60000, buf, sizeof buf);
+    CHECK(strcmp(buf, "60.0 Wh (60,000 mWh)") == 0);
+    sysinfo_format_battery_capacity_mwh(850, buf, sizeof buf);
+    CHECK(strcmp(buf, "850 mWh") == 0);
+
+    sysinfo_power pwr;
+    memset(&pwr, 0, sizeof pwr);
+    pwr.design_capacity_mwh = 60000;
+    pwr.full_charge_capacity_mwh = 51000;
+    pwr.cycle_count = 142;
+    sysinfo_compute_battery_health(&pwr);
+    CHECK(pwr.has_battery_health);
+    CHECK(pwr.health_percent > 84.9f && pwr.health_percent < 85.1f);
+    CHECK(pwr.wear_percent > 14.9f && pwr.wear_percent < 15.1f);
+    sysinfo_format_battery_health_text(&pwr, buf, sizeof buf);
+    CHECK(strcmp(buf, "85.0% health (15.0% wear)") == 0);
+
+    /* Clamping when full > design */
+    pwr.full_charge_capacity_mwh = 62000;
+    sysinfo_compute_battery_health(&pwr);
+    CHECK(pwr.has_battery_health);
+    CHECK(pwr.health_percent == 100.0f);
+    CHECK(pwr.wear_percent == 0.0f);
+
+    /* Missing design capacity -> no health */
+    pwr.design_capacity_mwh = 0;
+    sysinfo_compute_battery_health(&pwr);
+    CHECK(!pwr.has_battery_health);
+
+    /* OEM key masking */
+    sysinfo_mask_product_key("ABCDE-FGHIJ-KLMNO-PQRST-UVWXY", buf, sizeof buf);
+    CHECK(strcmp(buf, "XXXXX-XXXXX-XXXXX-XXXXX-UVWXY") == 0);
+    sysinfo_mask_product_key("", buf, sizeof buf);
+    CHECK(buf[0] == '\0');
+
+    /* Build snapshot with battery health, OEM key, and special HTML/Markdown chars */
+    sysinfo_snapshot snap;
+    sysinfo_snapshot_init(&snap);
+    snprintf(snap.collected_at, sizeof snap.collected_at, "2026-12-20 18:00");
+    snprintf(snap.os.product_name, sizeof snap.os.product_name, "Windows 11 Pro");
+    snprintf(snap.os.display_version, sizeof snap.os.display_version, "24H2");
+    snprintf(snap.os.build_number, sizeof snap.os.build_number, "26100.1");
+    snprintf(snap.os.arch, sizeof snap.os.arch, "64-bit (x64)");
+    snprintf(snap.os.computer_name, sizeof snap.os.computer_name, "DEV<PC>&\"1\"'s");
+    snprintf(snap.os.user_name, sizeof snap.os.user_name, "alice");
+    snap.os.has_oem_key = true;
+    snprintf(snap.os.oem_product_key, sizeof snap.os.oem_product_key, "SECRET-12345-ABCDE-FGHIJ-99999");
+
+    snprintf(snap.cpu.name, sizeof snap.cpu.name, "Intel Core | Ultra 7 <script>");
+    snap.cpu.physical_cores = 16;
+    snap.cpu.logical_processors = 22;
+    snap.cpu.max_mhz = 4800;
+
+    snap.memory.installed_bytes = 32ULL * 1024 * 1024 * 1024;
+    snap.memory.total_usable_bytes = 32ULL * 1024 * 1024 * 1024;
+    snprintf(snap.memory.primary_type, sizeof snap.memory.primary_type, "LPDDR5X");
+    snap.memory.primary_speed_mts = 7467;
+    snap.memory.used_slots = 2;
+    snap.memory.total_slots = 2;
+
+    snprintf(snap.board.board_manufacturer, sizeof snap.board.board_manufacturer, "Lenovo");
+    snprintf(snap.board.board_product, sizeof snap.board.board_product, "ThinkPad X1");
+    snprintf(snap.board.bios_version, sizeof snap.board.bios_version, "N40ET44W");
+
+    sysinfo_gpu gpu;
+    memset(&gpu, 0, sizeof gpu);
+    snprintf(gpu.name, sizeof gpu.name, "Intel Arc Graphics");
+    snprintf(gpu.vendor, sizeof gpu.vendor, "Intel");
+    gpu.dedicated_vram_bytes = 4ULL * 1024 * 1024 * 1024;
+    CHECK(sysinfo_snapshot_push_gpu(&snap, &gpu));
+
+    sysinfo_display disp;
+    memset(&disp, 0, sizeof disp);
+    snprintf(disp.name, sizeof disp.name, "Built-in OLED");
+    disp.width = 2880;
+    disp.height = 1800;
+    disp.refresh_hz = 120;
+    disp.scale_percent = 200;
+    disp.is_primary = true;
+    CHECK(sysinfo_snapshot_push_display(&snap, &disp));
+
+    sysinfo_disk dk;
+    memset(&dk, 0, sizeof dk);
+    dk.disk_index = 0;
+    snprintf(dk.model, sizeof dk.model, "Samsung PM9A1");
+    snprintf(dk.media_type, sizeof dk.media_type, "NVMe SSD");
+    snprintf(dk.bus_type, sizeof dk.bus_type, "NVMe");
+    dk.size_bytes = 1000000000000ULL;
+    CHECK(sysinfo_snapshot_push_disk(&snap, &dk));
+
+    snprintf(snap.power.power_plan, sizeof snap.power.power_plan, "Balanced");
+    snap.power.has_battery = true;
+    snap.power.on_ac_power = true;
+    snap.power.is_charging = true;
+    snap.power.battery_percent = 84;
+    snprintf(snap.power.status_text, sizeof snap.power.status_text, "Charging");
+    snap.power.design_capacity_mwh = 57000;
+    snap.power.full_charge_capacity_mwh = 51300;
+    snap.power.cycle_count = 88;
+    snprintf(snap.power.battery_chemistry, sizeof snap.power.battery_chemistry, "Li-Po");
+    snprintf(snap.power.battery_name, sizeof snap.power.battery_name, "L23M3P71");
+    sysinfo_compute_battery_health(&snap.power);
+
+    /* Concise Markdown Specs snippet */
+    char *specs_md = sysinfo_format_specs_markdown(&snap, NULL);
+    CHECK(specs_md != NULL);
+    if (specs_md) {
+        CHECK(strstr(specs_md, "| Component | Specification |") != NULL);
+        CHECK(strstr(specs_md, "| **OS** |") != NULL);
+        CHECK(strstr(specs_md, "| **CPU** |") != NULL);
+        CHECK(strstr(specs_md, "Intel Core \\| Ultra 7") != NULL); /* pipe escaped */
+        CHECK(strstr(specs_md, "| **RAM** |") != NULL);
+        CHECK(strstr(specs_md, "| **Motherboard** |") != NULL);
+        CHECK(strstr(specs_md, "| **GPU** |") != NULL);
+        CHECK(strstr(specs_md, "| **Displays** |") != NULL);
+        CHECK(strstr(specs_md, "| **Storage** |") != NULL);
+        CHECK(strstr(specs_md, "| **Battery** |") != NULL);
+        CHECK(strstr(specs_md, "90.0% Health") != NULL);
+        CHECK(strstr(specs_md, "88 cycles") != NULL);
+        CHECK(strstr(specs_md, "SECRET-12345") == NULL); /* NEVER leak raw OEM key */
+        free(specs_md);
+    }
+
+    /* Full HTML Report & escaping + privacy checks */
+    char *html = sysinfo_format_full_report_html(&snap, NULL);
+    CHECK(html != NULL);
+    if (html) {
+        CHECK(strstr(html, "<!DOCTYPE html>") != NULL);
+        CHECK(strstr(html, "prefers-color-scheme:dark") != NULL);
+        CHECK(strstr(html, "DEV&lt;PC&gt;&amp;&quot;1&quot;&#39;s") != NULL);
+        CHECK(strstr(html, "&lt;script&gt;") != NULL);
+        CHECK(strstr(html, "<script>") == NULL); /* raw script tag MUST NOT exist */
+        CHECK(strstr(html, "57.0 Wh (57,000 mWh)") != NULL);
+        CHECK(strstr(html, "51.3 Wh (51,300 mWh)") != NULL);
+        CHECK(strstr(html, "90.0% (10.0% wear)") != NULL);
+        CHECK(strstr(html, "XXXXX-XXXXX-XXXXX-XXXXX-99999") != NULL);
+        CHECK(strstr(html, "SECRET-12345") == NULL); /* NEVER leak raw OEM key */
+        free(html);
+    }
+
+    /* Verify TXT, Full MD, and JSON also include battery health & keep OEM key masked */
+    char *txt = sysinfo_format_full_report_text(&snap, NULL);
+    CHECK(txt != NULL);
+    if (txt) {
+        CHECK(strstr(txt, "90.0% (10.0% wear)") != NULL);
+        CHECK(strstr(txt, "XXXXX-XXXXX-XXXXX-XXXXX-99999") != NULL);
+        CHECK(strstr(txt, "SECRET-12345") == NULL);
+        free(txt);
+    }
+
+    char *full_md = sysinfo_format_full_report_markdown(&snap, NULL);
+    CHECK(full_md != NULL);
+    if (full_md) {
+        CHECK(strstr(full_md, "## Power & Battery") != NULL);
+        CHECK(strstr(full_md, "XXXXX-XXXXX-XXXXX-XXXXX-99999") != NULL);
+        CHECK(strstr(full_md, "SECRET-12345") == NULL);
+        free(full_md);
+    }
+
+    char *json = sysinfo_format_full_report_json(&snap, NULL);
+    CHECK(json != NULL);
+    if (json) {
+        CHECK(strstr(json, "\"design_capacity_mwh\": 57000") != NULL);
+        CHECK(strstr(json, "\"full_charge_capacity_mwh\": 51300") != NULL);
+        CHECK(strstr(json, "\"cycle_count\": 88") != NULL);
+        CHECK(strstr(json, "XXXXX-XXXXX-XXXXX-XXXXX-99999") != NULL);
+        CHECK(strstr(json, "SECRET-12345") == NULL);
+        free(json);
+    }
+
+    /* Headless UI render coverage for Power card & OEM key row */
+    sysinfo_page_state page;
+    sysinfo_page_init(&page, true);
+    sysinfo_service_destroy(page.service);
+    page.service = NULL;
+    page.status.loaded = true;
+    CHECK(sysinfo_snapshot_copy(&page.snapshot, &snap));
+
+    cui_ctx *ui = cui_create(NULL);
+    CHECK(ui != NULL);
+    if (ui) {
+        cui_set_reduced_motion(ui, true);
+        static const float widths[] = { 1080.0f, 520.0f };
+        static const cui_theme_mode themes[] = { CUI_THEME_LIGHT, CUI_THEME_DARK };
+        for (int t = 0; t < 2; ++t) {
+            cui_set_theme(ui, themes[t]);
+            for (int w = 0; w < 2; ++w) {
+                page.oem_key_revealed = (w == 1);
+                cui_set_viewport(ui, widths[w], 720.0f, 1.0f);
+                cui_begin_frame(ui, 1.0f / 60.0f);
+                sysinfo_page_draw(&page, ui, NULL, widths[w] < 640.0f);
+                cui_end_frame(ui);
+            }
+        }
+        cui_destroy(ui);
+    }
+    sysinfo_page_shutdown(&page);
+    sysinfo_snapshot_free(&snap);
+}
+
 static void test_live_service_and_page_lifecycle(void) {
     sysinfo_service *svc = sysinfo_service_create();
     CHECK(svc != NULL);
@@ -519,6 +735,7 @@ int main(void) {
     test_formatting_and_strings();
     test_smbios_parser();
     test_telemetry_ring_and_reports();
+    test_battery_health_oem_key_markdown_and_html();
     test_live_service_and_page_lifecycle();
     test_pawnio_auto_install_gate_and_persistence();
 

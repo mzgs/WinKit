@@ -116,6 +116,11 @@ static void open_inspect_process(startup_page_state *page, const win_process_ite
     page->inspect_kind = STARTUP_INSPECT_PROCESS;
     snprintf(page->inspect_key, sizeof page->inspect_key, "%s", p->name);
     page->inspect_pid = p->pid;
+    page->inspect_proc_ctrl_pid = p->pid;
+    page->inspect_proc_prio_idx = startup_priority_class_to_index(p->priority_class);
+    page->inspect_proc_affinity = p->affinity_mask;
+    page->inspect_proc_synced_prio = p->priority_class;
+    page->inspect_proc_synced_affinity = p->affinity_mask;
     page->inspector_open = true;
 }
 
@@ -181,6 +186,65 @@ static cui_tone svc_start_tone(win_service_start_type st) {
     case SVC_START_DISABLED:     return CUI_TONE_WARNING;
     default:                     return CUI_TONE_NEUTRAL;
     }
+}
+
+static int sig_status_rank(winkit_sig_status st) {
+    switch (st) {
+    case WINKIT_SIG_INVALID:      return 0;
+    case WINKIT_SIG_UNSIGNED:     return 1;
+    case WINKIT_SIG_SIGNED_VALID: return 2;
+    case WINKIT_SIG_NOT_FOUND:    return 3;
+    default:                      return 4;
+    }
+}
+
+static void draw_sig_badge_cell(cui_ctx *ui, winkit_sig_status st, const char *signer) {
+    switch (st) {
+    case WINKIT_SIG_SIGNED_VALID:
+        cui_badge(ui, "Signed", .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+        if (signer && signer[0]) {
+            char tip[192];
+            snprintf(tip, sizeof tip, "Verified: %s", signer);
+            cui_tooltip(ui, tip);
+        }
+        break;
+    case WINKIT_SIG_UNSIGNED:
+        cui_badge(ui, "Unsigned", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+        cui_tooltip(ui, "No valid Authenticode or Windows catalog signature found");
+        break;
+    case WINKIT_SIG_INVALID:
+        cui_badge(ui, "Invalid", .tone = CUI_TONE_DANGER, .size = CUI_SIZE_SM);
+        if (signer && signer[0]) {
+            char tip[192];
+            snprintf(tip, sizeof tip, "Invalid or untrusted signature (%s)", signer);
+            cui_tooltip(ui, tip);
+        } else {
+            cui_tooltip(ui, "Digital signature failed verification");
+        }
+        break;
+    default:
+        cui_text(ui, "—", .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+        break;
+    }
+}
+
+static void draw_sig_badge_header(cui_ctx *ui, winkit_sig_status st, const char *signer) {
+    if (st == WINKIT_SIG_SIGNED_VALID || st == WINKIT_SIG_UNSIGNED || st == WINKIT_SIG_INVALID) {
+        draw_sig_badge_cell(ui, st, signer);
+    }
+}
+
+static const char *startup_delete_confirm_desc(startup_source src) {
+    if (startup_source_is_folder(src)) {
+        return "Moves the shortcut/file to the Recycle Bin.";
+    }
+    if (src == STARTUP_SRC_IFEO) {
+        return "Deletes the Debugger redirect value from this Image File Execution Options key.";
+    }
+    if (src == STARTUP_SRC_BHO) {
+        return "Deletes this Browser Helper Object CLSID registration from the Windows Registry.";
+    }
+    return "Deletes this Run value from the Windows Registry.";
 }
 
 /* ---------------- Service Synchronization ---------------- */
@@ -388,8 +452,9 @@ static int cmp_startup_idx(const void *pa, const void *pb) {
     switch (g_sort.col) {
     case 0: cmp = winkit_str_cmp_ci(a->name, b->name); break;
     case 1: cmp = (int)a->source - (int)b->source; break;
-    case 2: cmp = winkit_str_cmp_ci(a->command, b->command); break;
-    case 3:
+    case 2: cmp = sig_status_rank(a->sig_status) - sig_status_rank(b->sig_status); break;
+    case 3: cmp = winkit_str_cmp_ci(a->command, b->command); break;
+    case 4:
         cmp = (a->enabled == b->enabled) ? 0 : (a->enabled ? -1 : 1);
         break;
     default: cmp = winkit_str_cmp_ci(a->name, b->name); break;
@@ -418,9 +483,10 @@ static int cmp_task_idx(const void *pa, const void *pb) {
     switch (g_sort.col) {
     case 0: cmp = winkit_str_cmp_ci(a->name, b->name); break;
     case 1: cmp = winkit_str_cmp_ci(a->triggers, b->triggers); break;
-    case 2: cmp = task_state_rank(a->state) - task_state_rank(b->state); break;
-    case 3: cmp = strcmp(a->next_run[0] ? a->next_run : "~", b->next_run[0] ? b->next_run : "~"); break;
-    case 4: cmp = strcmp(a->last_run[0] ? a->last_run : " ", b->last_run[0] ? b->last_run : " "); break;
+    case 2: cmp = sig_status_rank(a->sig_status) - sig_status_rank(b->sig_status); break;
+    case 3: cmp = task_state_rank(a->state) - task_state_rank(b->state); break;
+    case 4: cmp = strcmp(a->next_run[0] ? a->next_run : "~", b->next_run[0] ? b->next_run : "~"); break;
+    case 5: cmp = strcmp(a->last_run[0] ? a->last_run : " ", b->last_run[0] ? b->last_run : " "); break;
     default: cmp = winkit_str_cmp_ci(a->name, b->name); break;
     }
     if (cmp == 0) cmp = winkit_str_cmp_ci(a->name, b->name);
@@ -451,7 +517,8 @@ static int cmp_service_idx(const void *pa, const void *pb) {
     case 0: cmp = winkit_str_cmp_ci(a->display_name, b->display_name); break;
     case 1: cmp = svc_state_rank(a->state) - svc_state_rank(b->state); break;
     case 2: cmp = (int)a->start_type - (int)b->start_type; break;
-    case 3: cmp = (a->pid < b->pid) ? -1 : (a->pid > b->pid ? 1 : 0); break;
+    case 3: cmp = sig_status_rank(a->sig_status) - sig_status_rank(b->sig_status); break;
+    case 4: cmp = (a->pid < b->pid) ? -1 : (a->pid > b->pid ? 1 : 0); break;
     default: cmp = winkit_str_cmp_ci(a->display_name, b->display_name); break;
     }
     if (cmp == 0) cmp = winkit_str_cmp_ci(a->display_name, b->display_name);
@@ -480,9 +547,10 @@ static int cmp_proc_idx(const void *pa, const void *pb) {
     }
     case 3: cmp = (a->working_set_bytes < b->working_set_bytes) ? -1
                 : (a->working_set_bytes > b->working_set_bytes ? 1 : 0); break;
-    case 4: cmp = (a->thread_count < b->thread_count) ? -1
+    case 4: cmp = sig_status_rank(a->sig_status) - sig_status_rank(b->sig_status); break;
+    case 5: cmp = (a->thread_count < b->thread_count) ? -1
                 : (a->thread_count > b->thread_count ? 1 : 0); break;
-    case 5: cmp = (a->cpu_time_ms < b->cpu_time_ms) ? -1
+    case 6: cmp = (a->cpu_time_ms < b->cpu_time_ms) ? -1
                 : (a->cpu_time_ms > b->cpu_time_ms ? 1 : 0); break;
     default: cmp = winkit_str_cmp_ci(a->name, b->name); break;
     }
@@ -513,11 +581,14 @@ static void draw_admin_notice(const startup_page_state *page, cui_ctx *ui, app_c
 static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
     (void)narrow;
     size_t enabled_cnt = 0, disabled_cnt = 0, missing_cnt = 0, machine_cnt = 0;
+    size_t unsigned_cnt = 0, nonstandard_cnt = 0;
     for (size_t i = 0; i < page->startups.count; ++i) {
         const startup_item *it = &page->startups.items[i];
         if (it->enabled) enabled_cnt++; else disabled_cnt++;
         if (it->target_missing) missing_cnt++;
         if (it->needs_admin) machine_cnt++;
+        if (startup_sig_is_unsigned(it->sig_status)) unsigned_cnt++;
+        if (it->is_nonstandard) nonstandard_cnt++;
     }
 
     /* Compact summary strip */
@@ -531,6 +602,15 @@ static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *
             snprintf(buf, sizeof buf, "%zu Machine-wide", machine_cnt);
             cui_badge(ui, buf, .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
         }
+        if (unsigned_cnt > 0) {
+            snprintf(buf, sizeof buf, "%zu Unsigned", unsigned_cnt);
+            cui_badge(ui, buf, .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+        }
+        if (nonstandard_cnt > 0) {
+            snprintf(buf, sizeof buf, "%zu Non-Standard", nonstandard_cnt);
+            cui_badge(ui, buf, .tone = CUI_TONE_DANGER, .icon = CUI_ICON_TRIANGLE_ALERT,
+                      .size = CUI_SIZE_SM);
+        }
         if (missing_cnt > 0) {
             snprintf(buf, sizeof buf, "%zu Missing Target%s", missing_cnt, missing_cnt == 1 ? "" : "s");
             cui_badge(ui, buf, .tone = CUI_TONE_WARNING, .icon = CUI_ICON_TRIANGLE_ALERT,
@@ -538,13 +618,13 @@ static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *
         }
         cui_spacer(ui);
         if (page->status.startup_loaded && cui_viewport_size(ui).x >= 1040.0f) {
-            cui_muted(ui, "Synced with Task Manager StartupApproved");
+            cui_muted(ui, "Run, Folders, UWP, Winlogon, IFEO & BHO");
         }
     }
 
     if (!page->status.is_admin && machine_cnt > 0) {
         draw_admin_notice(page, ui, chrome,
-                          "Machine-wide (HKLM / All Users) startup entries require Administrator privileges to modify.");
+                          "Machine-wide (HKLM / All Users / IFEO / BHO) startup entries require Administrator privileges to modify.");
     }
 
     /* Filter toolbar */
@@ -559,10 +639,12 @@ static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *
                       &page->startup_status_filter, .size = CUI_SIZE_SM);
 
         static const char *const src_items[] = {
-            "All Sources", "Registry", "Folders", "Store Apps"
+            "All Sources", "Registry", "Folders", "Store Apps", "Winlogon / IFEO / BHO"
         };
-        cui_select(ui, "startup-src-filter", src_items, 4,
-                   &page->startup_source_filter, .width = CUI_PX(132));
+        cui_select(ui, "startup-src-filter", src_items, 5,
+                   &page->startup_source_filter, .width = CUI_PX(156));
+
+        cui_chip(ui, "Unsigned Only", &page->startup_unsigned_only, .icon = CUI_ICON_SHIELD);
 
         if (missing_cnt > 0) {
             cui_chip(ui, "Missing", &page->startup_missing_only,
@@ -576,7 +658,7 @@ static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *
         cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 10,
                    .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
             cui_spinner(ui, 24);
-            cui_secondary(ui, "Scanning Windows startup entries, folders, and Store apps…");
+            cui_secondary(ui, "Scanning startup entries, Winlogon, IFEO, BHO, and verifying signatures…");
         }
         return;
     }
@@ -590,9 +672,12 @@ static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *
         if (page->startup_source_filter == 1 && !startup_source_is_registry(it->source)) continue;
         if (page->startup_source_filter == 2 && !startup_source_is_folder(it->source)) continue;
         if (page->startup_source_filter == 3 && it->source != STARTUP_SRC_UWP) continue;
+        if (page->startup_source_filter == 4 && !startup_source_is_advanced_autorun(it->source)) continue;
+        if (page->startup_unsigned_only && !startup_sig_is_unsigned(it->sig_status)) continue;
         if (page->startup_missing_only && !it->target_missing) continue;
         if (!winkit_str_contains_ci(it->name, page->startup_filter) &&
             !winkit_str_contains_ci(it->publisher, page->startup_filter) &&
+            !winkit_str_contains_ci(it->sig_signer, page->startup_filter) &&
             !winkit_str_contains_ci(it->description, page->startup_filter) &&
             !winkit_str_contains_ci(it->command, page->startup_filter) &&
             !winkit_str_contains_ci(it->location, page->startup_filter) &&
@@ -615,29 +700,30 @@ static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *
             if (page->startups.count == 0) {
                 if (cui_empty_state(ui, "No startup items found",
                                     .icon = CUI_ICON_ZAP,
-                                    .description = "No Registry Run keys, Startup Folder items, or UWP startup tasks were detected.",
+                                    .description = "No Registry Run keys, Startup Folder items, UWP tasks, or autorun keys were detected.",
                                     .action = "Add Startup Entry")) {
                     open_add_startup_dialog(page);
                 }
             } else {
                 cui_empty_state(ui, "No matching startup entries",
                                 .icon = CUI_ICON_FILTER,
-                                .description = "Clear the search or adjust source and status filters.");
+                                .description = "Clear the search or adjust source, status, and Unsigned Only filters.");
             }
         }
         return;
     }
 
     static const cui_grid_column cols[] = {
-        { "Application", 215, CUI_TEXT_LEFT, true,  false, 0 },
-        { "Source",      126, CUI_TEXT_LEFT, true,  false, 2 },
-        { "Command",     230, CUI_TEXT_LEFT, true,  false, 3 },
+        { "Application", 200, CUI_TEXT_LEFT, true,  false, 0 },
+        { "Source",      118, CUI_TEXT_LEFT, true,  false, 2 },
+        { "Signature",    92, CUI_TEXT_LEFT, true,  false, 3 },
+        { "Command",     205, CUI_TEXT_LEFT, true,  false, 4 },
         { "Status",      144, CUI_TEXT_LEFT, true,  false, 1 },
         { "Actions",     116, CUI_TEXT_END,  false, true,  0 },
     };
 
     int first = 0, last = 0;
-    if (cui_data_grid_begin(ui, "startup-entries-grid", cols, 5, (int)view_count, &first, &last,
+    if (cui_data_grid_begin(ui, "startup-entries-grid", cols, 6, (int)view_count, &first, &last,
                             .height = CUI_FILL, .row_height = 46, .striped = true,
                             .sort = &page->startup_sort)) {
         for (int r = first; r < last; ++r) {
@@ -647,38 +733,55 @@ static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *
 
             /* Col 0: Application */
             cui_data_grid_cell(ui);
-            cui_icon(ui,
-                     it->target_missing ? CUI_ICON_TRIANGLE_ALERT
-                     : it->source == STARTUP_SRC_UWP ? CUI_ICON_PACKAGE
-                     : startup_source_is_folder(it->source) ? CUI_ICON_FOLDER
-                     : CUI_ICON_ZAP,
-                     15,
-                     it->target_missing ? CUI_COLOR_WARNING : CUI_COLOR_TEXT_SECONDARY);
+            const char *row_icon =
+                (it->is_nonstandard || it->target_missing) ? CUI_ICON_TRIANGLE_ALERT
+                : it->source == STARTUP_SRC_IFEO ? CUI_ICON_BUG
+                : it->source == STARTUP_SRC_WINLOGON ? CUI_ICON_SHIELD
+                : it->source == STARTUP_SRC_BHO ? CUI_ICON_GLOBE
+                : it->source == STARTUP_SRC_UWP ? CUI_ICON_PACKAGE
+                : startup_source_is_folder(it->source) ? CUI_ICON_FOLDER
+                : CUI_ICON_ZAP;
+            cui_color row_icon_col =
+                it->is_nonstandard ? CUI_COLOR_DANGER
+                : (it->target_missing || it->source == STARTUP_SRC_IFEO) ? CUI_COLOR_WARNING
+                : CUI_COLOR_TEXT_SECONDARY;
+            cui_icon(ui, row_icon, 15, row_icon_col);
             cui_column(ui, .width = CUI_FILL, .gap = 1) {
                 cui_text(ui, it->name, .font = CUI_FONT_MEDIUM, .size = 12,
                          .nowrap = true, .width = CUI_FILL);
                 const char *sub = it->publisher[0] ? it->publisher
-                                : (it->description[0] ? it->description : it->location);
+                                : (it->sig_signer[0] ? it->sig_signer
+                                : (it->description[0] ? it->description : it->location));
                 cui_text(ui, sub, .size = 11, .color = CUI_COLOR_TEXT_MUTED,
                          .nowrap = true, .width = CUI_FILL);
             }
 
             /* Col 1: Source */
             cui_data_grid_cell(ui);
+            cui_tone src_tone =
+                it->is_nonstandard ? CUI_TONE_DANGER
+                : it->source == STARTUP_SRC_IFEO ? CUI_TONE_WARNING
+                : it->source == STARTUP_SRC_WINLOGON ? CUI_TONE_TEAL
+                : it->source == STARTUP_SRC_UWP ? CUI_TONE_VIOLET
+                : it->needs_admin ? CUI_TONE_INFO : CUI_TONE_NEUTRAL;
             cui_badge(ui, startup_source_short_label(it->source),
                       .icon = it->needs_admin ? CUI_ICON_SHIELD : NULL,
-                      .tone = it->source == STARTUP_SRC_UWP ? CUI_TONE_VIOLET
-                            : it->needs_admin ? CUI_TONE_INFO : CUI_TONE_NEUTRAL,
+                      .tone = src_tone,
                       .size = CUI_SIZE_SM);
 
-            /* Col 2: Command */
+            /* Col 2: Signature */
+            cui_data_grid_cell(ui);
+            draw_sig_badge_cell(ui, it->sig_status, it->sig_signer);
+
+            /* Col 3: Command */
             cui_data_grid_cell(ui);
             cui_text(ui, it->command[0] ? it->command : "—",
                      .font = CUI_FONT_MONO, .size = 11,
-                     .color = it->target_missing ? CUI_COLOR_WARNING : CUI_COLOR_TEXT_SECONDARY,
+                     .color = it->is_nonstandard ? CUI_COLOR_DANGER
+                            : it->target_missing ? CUI_COLOR_WARNING : CUI_COLOR_TEXT_SECONDARY,
                      .nowrap = true, .width = CUI_FILL);
 
-            /* Col 3: Status + Inline Toggle */
+            /* Col 4: Status + Inline Toggle */
             cui_data_grid_cell(ui);
             cui_push_id(ui, it->id);
             bool sw_val = it->enabled;
@@ -692,8 +795,13 @@ static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *
                     cui_tooltip(ui, "Requires Administrator privileges");
                 }
             }
-            if (it->target_missing) {
+            if (it->is_nonstandard) {
+                cui_badge(ui, "Non-Standard", .tone = CUI_TONE_DANGER,
+                          .icon = CUI_ICON_TRIANGLE_ALERT, .size = CUI_SIZE_SM);
+            } else if (it->target_missing) {
                 cui_badge(ui, "Missing", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+            } else if (it->source == STARTUP_SRC_WINLOGON) {
+                cui_badge(ui, "Protected", .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
             } else if (it->policy_locked) {
                 cui_badge(ui, it->enabled ? "Policy On" : "Policy Off",
                           .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
@@ -704,7 +812,7 @@ static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *
             }
             cui_pop_id(ui);
 
-            /* Col 4: Actions */
+            /* Col 5: Actions */
             cui_data_grid_cell(ui);
             cui_push_id(ui, it->id);
             cui_spacer(ui);
@@ -732,9 +840,7 @@ static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *
                 }
                 if (cui_confirm_popover(ui, "del-startup",
                                         .title = "Remove startup entry?",
-                                        .description = startup_source_is_folder(it->source)
-                                            ? "Moves the shortcut/file to the Recycle Bin."
-                                            : "Deletes this Run value from the Windows Registry.",
+                                        .description = startup_delete_confirm_desc(it->source),
                                         .confirm_label = "Remove",
                                         .danger = true)) {
                     row_action = true;
@@ -755,13 +861,14 @@ static void draw_startup_tab(startup_page_state *page, cui_ctx *ui, app_chrome *
 
 static void draw_tasks_tab(startup_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
     (void)narrow;
-    size_t ready_cnt = 0, running_cnt = 0, disabled_cnt = 0, third_party_cnt = 0;
+    size_t ready_cnt = 0, running_cnt = 0, disabled_cnt = 0, third_party_cnt = 0, unsigned_cnt = 0;
     for (size_t i = 0; i < page->tasks.count; ++i) {
         const sched_task_item *t = &page->tasks.items[i];
         if (t->state == SCHED_STATE_RUNNING) running_cnt++;
         else if (t->enabled) ready_cnt++;
         else disabled_cnt++;
         if (!t->is_microsoft) third_party_cnt++;
+        if (startup_sig_is_unsigned(t->sig_status)) unsigned_cnt++;
     }
 
     cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
@@ -776,6 +883,10 @@ static void draw_tasks_tab(startup_page_state *page, cui_ctx *ui, app_chrome *ch
         cui_badge(ui, buf, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
         snprintf(buf, sizeof buf, "%zu Third-Party", third_party_cnt);
         cui_badge(ui, buf, .tone = CUI_TONE_VIOLET, .size = CUI_SIZE_SM);
+        if (unsigned_cnt > 0) {
+            snprintf(buf, sizeof buf, "%zu Unsigned", unsigned_cnt);
+            cui_badge(ui, buf, .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+        }
         cui_spacer(ui);
         if (page->status.tasks_loaded && cui_viewport_size(ui).x >= 1040.0f) {
             cui_muted(ui, "Windows Task Scheduler 2.0");
@@ -805,6 +916,7 @@ static void draw_tasks_tab(startup_page_state *page, cui_ctx *ui, app_chrome *ch
                       &page->tasks_status_filter, .size = CUI_SIZE_SM);
 
         cui_chip(ui, "Third-Party", &page->tasks_third_party_only, .icon = CUI_ICON_FILTER);
+        cui_chip(ui, "Unsigned Only", &page->tasks_unsigned_only, .icon = CUI_ICON_SHIELD);
     }
 
     if (page->status.tasks_busy && !page->status.tasks_loaded) {
@@ -821,12 +933,14 @@ static void draw_tasks_tab(startup_page_state *page, cui_ctx *ui, app_chrome *ch
     for (size_t i = 0; i < page->tasks.count; ++i) {
         const sched_task_item *t = &page->tasks.items[i];
         if (page->tasks_third_party_only && t->is_microsoft) continue;
+        if (page->tasks_unsigned_only && !startup_sig_is_unsigned(t->sig_status)) continue;
         if (page->tasks_status_filter == 1 && !t->enabled) continue;
         if (page->tasks_status_filter == 2 && t->enabled) continue;
         if (page->tasks_status_filter == 3 && t->state != SCHED_STATE_RUNNING) continue;
         if (!winkit_str_contains_ci(t->name, page->tasks_filter) &&
             !winkit_str_contains_ci(t->full_path, page->tasks_filter) &&
             !winkit_str_contains_ci(t->author, page->tasks_filter) &&
+            !winkit_str_contains_ci(t->sig_signer, page->tasks_filter) &&
             !winkit_str_contains_ci(t->triggers, page->tasks_filter) &&
             !winkit_str_contains_ci(t->command, page->tasks_filter) &&
             !winkit_str_contains_ci(t->description, page->tasks_filter)) {
@@ -850,22 +964,23 @@ static void draw_tasks_tab(startup_page_state *page, cui_ctx *ui, app_chrome *ch
                             .icon = page->tasks.count == 0 ? CUI_ICON_CLOCK : CUI_ICON_FILTER,
                             .description = page->tasks.count == 0
                                 ? "Click Refresh to query Windows Task Scheduler."
-                                : "Try turning off Third-Party only or clearing the search filter.");
+                                : "Try turning off Third-Party / Unsigned Only or clearing the search filter.");
         }
         return;
     }
 
     static const cui_grid_column cols[] = {
-        { "Task",     250, CUI_TEXT_LEFT, true,  false, 0 },
-        { "Triggers", 130, CUI_TEXT_LEFT, true,  false, 2 },
-        { "State",     92, CUI_TEXT_LEFT, true,  false, 1 },
-        { "Next Run", 128, CUI_TEXT_LEFT, true,  false, 3 },
-        { "Last Run", 128, CUI_TEXT_LEFT, true,  false, 4 },
-        { "Actions",  140, CUI_TEXT_END,  false, true,  0 },
+        { "Task",      230, CUI_TEXT_LEFT, true,  false, 0 },
+        { "Triggers",  122, CUI_TEXT_LEFT, true,  false, 3 },
+        { "Signature",  90, CUI_TEXT_LEFT, true,  false, 2 },
+        { "State",      90, CUI_TEXT_LEFT, true,  false, 1 },
+        { "Next Run",  122, CUI_TEXT_LEFT, true,  false, 4 },
+        { "Last Run",  122, CUI_TEXT_LEFT, true,  false, 5 },
+        { "Actions",   132, CUI_TEXT_END,  false, true,  0 },
     };
 
     int first = 0, last = 0;
-    if (cui_data_grid_begin(ui, "sched-tasks-grid", cols, 6, (int)view_count, &first, &last,
+    if (cui_data_grid_begin(ui, "sched-tasks-grid", cols, 7, (int)view_count, &first, &last,
                             .height = CUI_FILL, .row_height = 46, .striped = true,
                             .sort = &page->tasks_sort)) {
         for (int r = first; r < last; ++r) {
@@ -889,26 +1004,30 @@ static void draw_tasks_tab(startup_page_state *page, cui_ctx *ui, app_chrome *ch
             cui_text(ui, t->triggers, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY,
                      .nowrap = true, .width = CUI_FILL);
 
-            /* Col 2: State */
+            /* Col 2: Signature */
+            cui_data_grid_cell(ui);
+            draw_sig_badge_cell(ui, t->sig_status, t->sig_signer);
+
+            /* Col 3: State */
             cui_data_grid_cell(ui);
             cui_badge(ui, sched_state_label(t->state),
                       .tone = sched_state_tone(t->state),
                       .dot = (t->state == SCHED_STATE_RUNNING),
                       .size = CUI_SIZE_SM);
 
-            /* Col 3: Next Run */
+            /* Col 4: Next Run */
             cui_data_grid_cell(ui);
             cui_text(ui, t->next_run[0] ? t->next_run : "—", .tabular = true, .size = 11,
                      .color = t->next_run[0] ? CUI_COLOR_TEXT_SECONDARY : CUI_COLOR_TEXT_MUTED,
                      .nowrap = true);
 
-            /* Col 4: Last Run */
+            /* Col 5: Last Run */
             cui_data_grid_cell(ui);
             cui_text(ui, t->last_run[0] ? t->last_run : "—", .tabular = true, .size = 11,
                      .color = t->last_run[0] ? CUI_COLOR_TEXT_SECONDARY : CUI_COLOR_TEXT_MUTED,
                      .nowrap = true);
 
-            /* Col 5: Actions */
+            /* Col 6: Actions */
             cui_data_grid_cell(ui);
             cui_push_id(ui, t->full_path);
             cui_spacer(ui);
@@ -952,13 +1071,14 @@ static void draw_tasks_tab(startup_page_state *page, cui_ctx *ui, app_chrome *ch
 
 static void draw_services_tab(startup_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
     (void)narrow;
-    size_t running_cnt = 0, stopped_cnt = 0, disabled_cnt = 0, third_party_cnt = 0;
+    size_t running_cnt = 0, stopped_cnt = 0, disabled_cnt = 0, third_party_cnt = 0, unsigned_cnt = 0;
     for (size_t i = 0; i < page->services.count; ++i) {
         const win_service_item *s = &page->services.items[i];
         if (s->state == SVC_STATE_RUNNING) running_cnt++;
         else if (s->state == SVC_STATE_STOPPED) stopped_cnt++;
         if (s->start_type == SVC_START_DISABLED) disabled_cnt++;
         if (!s->is_microsoft) third_party_cnt++;
+        if (startup_sig_is_unsigned(s->sig_status)) unsigned_cnt++;
     }
 
     cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
@@ -971,6 +1091,10 @@ static void draw_services_tab(startup_page_state *page, cui_ctx *ui, app_chrome 
         cui_badge(ui, buf, .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
         snprintf(buf, sizeof buf, "%zu Third-Party", third_party_cnt);
         cui_badge(ui, buf, .tone = CUI_TONE_VIOLET, .size = CUI_SIZE_SM);
+        if (unsigned_cnt > 0) {
+            snprintf(buf, sizeof buf, "%zu Unsigned", unsigned_cnt);
+            cui_badge(ui, buf, .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+        }
         cui_spacer(ui);
         if (page->status.services_loaded && cui_viewport_size(ui).x >= 1040.0f) {
             cui_muted(ui, "Click any service to configure Startup Type or Restart");
@@ -1000,6 +1124,7 @@ static void draw_services_tab(startup_page_state *page, cui_ctx *ui, app_chrome 
                       &page->services_state_filter, .size = CUI_SIZE_SM);
 
         cui_chip(ui, "Third-Party", &page->services_third_party_only, .icon = CUI_ICON_FILTER);
+        cui_chip(ui, "Unsigned Only", &page->services_unsigned_only, .icon = CUI_ICON_SHIELD);
     }
 
     if (page->status.services_busy && !page->status.services_loaded) {
@@ -1016,6 +1141,7 @@ static void draw_services_tab(startup_page_state *page, cui_ctx *ui, app_chrome 
     for (size_t i = 0; i < page->services.count; ++i) {
         const win_service_item *s = &page->services.items[i];
         if (page->services_third_party_only && s->is_microsoft) continue;
+        if (page->services_unsigned_only && !startup_sig_is_unsigned(s->sig_status)) continue;
         if (page->services_state_filter == 1 && s->state != SVC_STATE_RUNNING) continue;
         if (page->services_state_filter == 2 && s->state != SVC_STATE_STOPPED) continue;
         if (page->services_state_filter == 3 && s->start_type != SVC_START_DISABLED) continue;
@@ -1023,6 +1149,7 @@ static void draw_services_tab(startup_page_state *page, cui_ctx *ui, app_chrome 
             !winkit_str_contains_ci(s->name, page->services_filter) &&
             !winkit_str_contains_ci(s->description, page->services_filter) &&
             !winkit_str_contains_ci(s->publisher, page->services_filter) &&
+            !winkit_str_contains_ci(s->sig_signer, page->services_filter) &&
             !winkit_str_contains_ci(s->binary_path, page->services_filter) &&
             !winkit_str_contains_ci(s->account, page->services_filter)) {
             continue;
@@ -1043,21 +1170,22 @@ static void draw_services_tab(startup_page_state *page, cui_ctx *ui, app_chrome 
             cui_empty_state(ui,
                             page->services.count == 0 ? "No services loaded" : "No matching services",
                             .icon = page->services.count == 0 ? CUI_ICON_SERVER : CUI_ICON_FILTER,
-                            .description = "Clear search or adjust the state / Third-Party filter.");
+                            .description = "Clear search or adjust the state / Third-Party / Unsigned Only filter.");
         }
         return;
     }
 
     static const cui_grid_column cols[] = {
-        { "Service", 240, CUI_TEXT_LEFT, true,  false, 0 },
-        { "Status",   98, CUI_TEXT_LEFT, true,  false, 1 },
-        { "Startup", 122, CUI_TEXT_LEFT, true,  false, 2 },
-        { "PID",      66, CUI_TEXT_END,  true,  false, 3 },
-        { "Actions", 118, CUI_TEXT_END,  false, true,  0 },
+        { "Service",   225, CUI_TEXT_LEFT, true,  false, 0 },
+        { "Status",     94, CUI_TEXT_LEFT, true,  false, 1 },
+        { "Startup",   118, CUI_TEXT_LEFT, true,  false, 2 },
+        { "Signature",  90, CUI_TEXT_LEFT, true,  false, 3 },
+        { "PID",        64, CUI_TEXT_END,  true,  false, 4 },
+        { "Actions",   118, CUI_TEXT_END,  false, true,  0 },
     };
 
     int first = 0, last = 0;
-    if (cui_data_grid_begin(ui, "win-services-grid", cols, 5, (int)view_count, &first, &last,
+    if (cui_data_grid_begin(ui, "win-services-grid", cols, 6, (int)view_count, &first, &last,
                             .height = CUI_FILL, .row_height = 46, .striped = true,
                             .sort = &page->services_sort)) {
         for (int r = first; r < last; ++r) {
@@ -1097,7 +1225,11 @@ static void draw_services_tab(startup_page_state *page, cui_ctx *ui, app_chrome 
                       .tone = svc_start_tone(s->start_type),
                       .size = CUI_SIZE_SM);
 
-            /* Col 3: PID */
+            /* Col 3: Signature */
+            cui_data_grid_cell(ui);
+            draw_sig_badge_cell(ui, s->sig_status, s->sig_signer);
+
+            /* Col 4: PID */
             cui_data_grid_cell(ui);
             cui_spacer(ui);
             if (s->pid > 0) {
@@ -1109,7 +1241,7 @@ static void draw_services_tab(startup_page_state *page, cui_ctx *ui, app_chrome 
                 cui_text(ui, "—", .size = 12, .color = CUI_COLOR_TEXT_MUTED);
             }
 
-            /* Col 4: Actions */
+            /* Col 5: Actions */
             cui_data_grid_cell(ui);
             cui_push_id(ui, s->name);
             cui_spacer(ui);
@@ -1167,12 +1299,13 @@ static void draw_processes_tab(startup_page_state *page, cui_ctx *ui, app_chrome
     (void)chrome;
     (void)narrow;
     uint64_t total_ws = 0;
-    size_t third_party_cnt = 0, svc_host_cnt = 0;
+    size_t third_party_cnt = 0, svc_host_cnt = 0, unsigned_cnt = 0;
     for (size_t i = 0; i < page->processes.count; ++i) {
         const win_process_item *p = &page->processes.items[i];
         total_ws += p->working_set_bytes;
         if (!p->is_microsoft) third_party_cnt++;
         if (p->hosted_service_count > 0) svc_host_cnt++;
+        if (startup_sig_is_unsigned(p->sig_status)) unsigned_cnt++;
     }
 
     cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
@@ -1195,6 +1328,10 @@ static void draw_processes_tab(startup_page_state *page, cui_ctx *ui, app_chrome
         if (svc_host_cnt > 0) {
             snprintf(buf, sizeof buf, "%zu Service Hosts", svc_host_cnt);
             cui_badge(ui, buf, .tone = CUI_TONE_TEAL, .size = CUI_SIZE_SM);
+        }
+        if (unsigned_cnt > 0) {
+            snprintf(buf, sizeof buf, "%zu Unsigned", unsigned_cnt);
+            cui_badge(ui, buf, .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
         }
         cui_spacer(ui);
         if (cui_button(ui, page->procs_live_monitoring ? "Live" : "Paused",
@@ -1230,6 +1367,7 @@ static void draw_processes_tab(startup_page_state *page, cui_ctx *ui, app_chrome
                       &page->procs_scope_filter, .size = CUI_SIZE_SM);
 
         cui_chip(ui, "Services", &page->procs_services_only, .icon = CUI_ICON_SERVER);
+        cui_chip(ui, "Unsigned Only", &page->procs_unsigned_only, .icon = CUI_ICON_SHIELD);
     }
 
     if (page->status.processes_busy && !page->status.processes_loaded) {
@@ -1248,11 +1386,13 @@ static void draw_processes_tab(startup_page_state *page, cui_ctx *ui, app_chrome
         if (page->procs_scope_filter == 1 && p->is_microsoft) continue;
         if (page->procs_scope_filter == 2 && !p->is_microsoft) continue;
         if (page->procs_services_only && p->hosted_service_count == 0) continue;
+        if (page->procs_unsigned_only && !startup_sig_is_unsigned(p->sig_status)) continue;
         char pid_str[24];
         snprintf(pid_str, sizeof pid_str, "%u", p->pid);
         if (!winkit_str_contains_ci(p->name, page->procs_filter) &&
             !winkit_str_contains_ci(pid_str, page->procs_filter) &&
             !winkit_str_contains_ci(p->publisher, page->procs_filter) &&
+            !winkit_str_contains_ci(p->sig_signer, page->procs_filter) &&
             !winkit_str_contains_ci(p->description, page->procs_filter) &&
             !winkit_str_contains_ci(p->image_path, page->procs_filter) &&
             !winkit_str_contains_ci(p->hosted_services, page->procs_filter)) {
@@ -1280,17 +1420,18 @@ static void draw_processes_tab(startup_page_state *page, cui_ctx *ui, app_chrome
     }
 
     static const cui_grid_column cols[] = {
-        { "Process",  200, CUI_TEXT_LEFT, true,  false, 0 },
-        { "PID",       78, CUI_TEXT_END,  true,  false, 2 },
-        { "CPU",       74, CUI_TEXT_END,  true,  false, 1 },
-        { "Memory",    94, CUI_TEXT_END,  true,  false, 1 },
-        { "Threads",   92, CUI_TEXT_END,  true,  false, 3 },
-        { "CPU Time",  88, CUI_TEXT_END,  true,  false, 4 },
-        { "Actions",  112, CUI_TEXT_END,  false, true,  0 },
+        { "Process",   188, CUI_TEXT_LEFT, true,  false, 0 },
+        { "PID",        70, CUI_TEXT_END,  true,  false, 2 },
+        { "CPU",        68, CUI_TEXT_END,  true,  false, 1 },
+        { "Memory",     88, CUI_TEXT_END,  true,  false, 1 },
+        { "Signature",  90, CUI_TEXT_LEFT, true,  false, 3 },
+        { "Threads",    76, CUI_TEXT_END,  true,  false, 4 },
+        { "CPU Time",   82, CUI_TEXT_END,  true,  false, 5 },
+        { "Actions",   142, CUI_TEXT_END,  false, true,  0 },
     };
 
     int first = 0, last = 0;
-    if (cui_data_grid_begin(ui, "win-procs-grid", cols, 7, (int)view_count, &first, &last,
+    if (cui_data_grid_begin(ui, "win-procs-grid", cols, 8, (int)view_count, &first, &last,
                             .height = CUI_FILL, .row_height = 44, .striped = true,
                             .sort = &page->procs_sort)) {
         for (int r = first; r < last; ++r) {
@@ -1353,7 +1494,11 @@ static void draw_processes_tab(startup_page_state *page, cui_ctx *ui, app_chrome
             cui_text(ui, mem_buf, .tabular = true, .size = 12,
                      .color = CUI_COLOR_FOREGROUND, .nowrap = true);
 
-            /* Col 4: Threads */
+            /* Col 4: Signature */
+            cui_data_grid_cell(ui);
+            draw_sig_badge_cell(ui, p->sig_status, p->sig_signer);
+
+            /* Col 5: Threads */
             cui_data_grid_cell(ui);
             cui_spacer(ui);
             char th_buf[24];
@@ -1361,7 +1506,7 @@ static void draw_processes_tab(startup_page_state *page, cui_ctx *ui, app_chrome
             cui_text(ui, th_buf, .tabular = true, .size = 12,
                      .color = CUI_COLOR_TEXT_SECONDARY, .nowrap = true);
 
-            /* Col 5: CPU Time */
+            /* Col 6: CPU Time */
             cui_data_grid_cell(ui);
             cui_spacer(ui);
             char cpu_buf[32];
@@ -1369,7 +1514,7 @@ static void draw_processes_tab(startup_page_state *page, cui_ctx *ui, app_chrome
             cui_text(ui, cpu_buf, .tabular = true, .size = 12,
                      .color = CUI_COLOR_TEXT_SECONDARY, .nowrap = true);
 
-            /* Col 6: Actions */
+            /* Col 7: Actions */
             cui_data_grid_cell(ui);
             cui_push_id_int(ui, (int)p->pid);
             cui_spacer(ui);
@@ -1402,6 +1547,23 @@ static void draw_processes_tab(startup_page_state *page, cui_ctx *ui, app_chrome
                                     .danger = true)) {
                 row_action = true;
                 startup_service_terminate_process(page->service, p->pid, p->name);
+            }
+            if (cui_icon_button(ui, CUI_ICON_GIT_BRANCH, .size = CUI_SIZE_SM,
+                                .color = CUI_COLOR_DANGER,
+                                .disabled = cant_kill,
+                                .tooltip = p->is_self ? "Cannot end WinKit itself"
+                                         : p->is_system_critical ? "Protected system process"
+                                         : "Kill process tree (process + child processes)")) {
+                row_action = true;
+                cui_popover_open(ui, "kill-proc-tree");
+            }
+            if (cui_confirm_popover(ui, "kill-proc-tree",
+                                    .title = "Kill entire process tree?",
+                                    .description = "Terminates this process and all child processes spawned by it immediately.",
+                                    .confirm_label = "Kill Process Tree",
+                                    .danger = true)) {
+                row_action = true;
+                startup_service_kill_process_tree(page->service, p->pid, p->name);
             }
             cui_pop_id(ui);
 
@@ -1439,12 +1601,39 @@ static void draw_inspector_sheet(startup_page_state *page, cui_ctx *ui, app_chro
                                       .tone = it->enabled ? CUI_TONE_SUCCESS : CUI_TONE_NEUTRAL,
                                       .dot = true, .size = CUI_SIZE_SM);
                             cui_badge(ui, startup_source_short_label(it->source),
-                                      .tone = it->needs_admin ? CUI_TONE_INFO : CUI_TONE_NEUTRAL,
+                                      .tone = it->source == STARTUP_SRC_IFEO ? CUI_TONE_WARNING
+                                            : it->source == STARTUP_SRC_WINLOGON ? CUI_TONE_TEAL
+                                            : it->needs_admin ? CUI_TONE_INFO : CUI_TONE_NEUTRAL,
                                       .size = CUI_SIZE_SM);
+                            draw_sig_badge_header(ui, it->sig_status, it->sig_signer);
+                            if (it->is_nonstandard) {
+                                cui_badge(ui, "Non-Standard", .tone = CUI_TONE_DANGER,
+                                          .icon = CUI_ICON_TRIANGLE_ALERT, .size = CUI_SIZE_SM);
+                            }
                             if (it->target_missing) {
                                 cui_badge(ui, "Missing Target", .tone = CUI_TONE_WARNING,
                                           .icon = CUI_ICON_TRIANGLE_ALERT, .size = CUI_SIZE_SM);
                             }
+                        }
+
+                        if (it->is_nonstandard) {
+                            cui_alert(ui, "Non-standard Winlogon value detected",
+                                      .description = "Standard Windows defaults are userinit.exe, and explorer.exe. Unexpected values or extra comma-separated programs can indicate persistence or hijacking.",
+                                      .tone = CUI_TONE_DANGER);
+                        } else if (it->source == STARTUP_SRC_WINLOGON) {
+                            cui_alert(ui, "Protected Windows logon entry",
+                                      .description = "Winlogon Shell and Userinit values are inspect-only here to protect Windows sign-in.",
+                                      .tone = CUI_TONE_INFO);
+                        } else if (it->source == STARTUP_SRC_IFEO) {
+                            cui_alert(ui, "IFEO Debugger redirect",
+                                      .description = "Windows launches the configured debugger whenever this executable starts. Remove this value if unexpected (requires Administrator).",
+                                      .tone = CUI_TONE_WARNING);
+                        }
+
+                        if (it->sig_status == WINKIT_SIG_INVALID) {
+                            cui_alert(ui, "Invalid digital signature",
+                                      .description = "The Authenticode signature on this binary failed verification or is untrusted.",
+                                      .tone = CUI_TONE_DANGER);
                         }
 
                         if (it->target_missing) {
@@ -1456,6 +1645,10 @@ static void draw_inspector_sheet(startup_page_state *page, cui_ctx *ui, app_chro
                         cui_card(ui, .pad = 12, .gap = 6) {
                             cui_label(ui, "Details");
                             draw_kv_row(ui, "Publisher", it->publisher, false);
+                            draw_kv_row(ui, "Signature", winkit_sig_status_label(it->sig_status), false);
+                            if (it->sig_signer[0]) {
+                                draw_kv_row(ui, "Verified Signer", it->sig_signer, false);
+                            }
                             draw_kv_row(ui, "Description", it->description, false);
                             draw_kv_row(ui, "Source", startup_source_label(it->source), false);
                             draw_kv_row(ui, "Value / File", it->value_name, true);
@@ -1501,9 +1694,7 @@ static void draw_inspector_sheet(startup_page_state *page, cui_ctx *ui, app_chro
                                 }
                                 if (cui_confirm_popover(ui, "insp-del-startup",
                                                         .title = "Remove startup entry?",
-                                                        .description = startup_source_is_folder(it->source)
-                                                            ? "Moves the shortcut/file to the Recycle Bin."
-                                                            : "Deletes this Run value from the Windows Registry.",
+                                                        .description = startup_delete_confirm_desc(it->source),
                                                         .confirm_label = "Remove",
                                                         .danger = true)) {
                                     startup_service_delete_startup_entry(page->service, it);
@@ -1534,6 +1725,13 @@ static void draw_inspector_sheet(startup_page_state *page, cui_ctx *ui, app_chro
                             cui_badge(ui, t->is_microsoft ? "Microsoft" : "Third-Party",
                                       .tone = t->is_microsoft ? CUI_TONE_NEUTRAL : CUI_TONE_VIOLET,
                                       .size = CUI_SIZE_SM);
+                            draw_sig_badge_header(ui, t->sig_status, t->sig_signer);
+                        }
+
+                        if (t->sig_status == WINKIT_SIG_INVALID) {
+                            cui_alert(ui, "Invalid digital signature",
+                                      .description = "The target executable's Authenticode signature failed verification.",
+                                      .tone = CUI_TONE_DANGER);
                         }
 
                         if (t->description[0]) {
@@ -1562,6 +1760,10 @@ static void draw_inspector_sheet(startup_page_state *page, cui_ctx *ui, app_chro
                             draw_kv_row(ui, "Program", t->command, true);
                             if (t->arguments[0]) draw_kv_row(ui, "Arguments", t->arguments, true);
                             if (t->target_path[0]) draw_kv_row(ui, "Resolved", t->target_path, true);
+                            draw_kv_row(ui, "Signature", winkit_sig_status_label(t->sig_status), false);
+                            if (t->sig_signer[0]) {
+                                draw_kv_row(ui, "Verified Signer", t->sig_signer, false);
+                            }
                         }
 
                         cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true) {
@@ -1628,6 +1830,13 @@ static void draw_inspector_sheet(startup_page_state *page, cui_ctx *ui, app_chro
                                 cui_badge(ui, "Protected Core", .icon = CUI_ICON_SHIELD,
                                           .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
                             }
+                            draw_sig_badge_header(ui, s->sig_status, s->sig_signer);
+                        }
+
+                        if (s->sig_status == WINKIT_SIG_INVALID) {
+                            cui_alert(ui, "Invalid digital signature",
+                                      .description = "This service binary's Authenticode signature failed verification.",
+                                      .tone = CUI_TONE_DANGER);
                         }
 
                         if (s->is_protected) {
@@ -1722,6 +1931,10 @@ static void draw_inspector_sheet(startup_page_state *page, cui_ctx *ui, app_chro
                             draw_kv_row(ui, "Process ID", pid_buf, true);
                             draw_kv_row(ui, "Log On As", s->account, true);
                             draw_kv_row(ui, "Publisher", s->publisher, false);
+                            draw_kv_row(ui, "Signature", winkit_sig_status_label(s->sig_status), false);
+                            if (s->sig_signer[0]) {
+                                draw_kv_row(ui, "Verified Signer", s->sig_signer, false);
+                            }
                             draw_kv_row(ui, "Dependencies", s->dependencies, true);
                         }
 
@@ -1748,12 +1961,36 @@ static void draw_inspector_sheet(startup_page_state *page, cui_ctx *ui, app_chro
                 if (!p) {
                     cui_muted(ui, "This process has exited or is no longer in the snapshot.");
                 } else {
+                    uint64_t sys_mask = p->system_affinity_mask ? p->system_affinity_mask
+                                                                : page->status.system_affinity_mask;
+                    if (page->inspect_proc_ctrl_pid != p->pid) {
+                        page->inspect_proc_ctrl_pid = p->pid;
+                        page->inspect_proc_prio_idx = startup_priority_class_to_index(p->priority_class);
+                        page->inspect_proc_affinity = p->affinity_mask ? p->affinity_mask : sys_mask;
+                        page->inspect_proc_synced_prio = p->priority_class;
+                        page->inspect_proc_synced_affinity = p->affinity_mask;
+                    } else {
+                        if (p->priority_class != page->inspect_proc_synced_prio) {
+                            page->inspect_proc_synced_prio = p->priority_class;
+                            page->inspect_proc_prio_idx = startup_priority_class_to_index(p->priority_class);
+                        }
+                        if (p->affinity_mask != page->inspect_proc_synced_affinity) {
+                            page->inspect_proc_synced_affinity = p->affinity_mask;
+                            page->inspect_proc_affinity = p->affinity_mask ? p->affinity_mask : sys_mask;
+                        }
+                    }
+
                     cui_column(ui, .width = CUI_FILL, .gap = 10) {
                         cui_heading(ui, p->name, 4);
                         cui_row(ui, .gap = 6, .wrap = true, .align = CUI_ALIGN_CENTER) {
                             char pid_badge[32];
                             snprintf(pid_badge, sizeof pid_badge, "PID %u", p->pid);
                             cui_badge(ui, pid_badge, .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                            if (p->priority_class != 0) {
+                                cui_badge(ui, startup_priority_class_label(p->priority_class),
+                                          .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+                            }
+                            draw_sig_badge_header(ui, p->sig_status, p->sig_signer);
                             if (p->is_self) {
                                 cui_badge(ui, "Current App", .tone = CUI_TONE_ACCENT, .size = CUI_SIZE_SM);
                             }
@@ -1763,23 +2000,126 @@ static void draw_inspector_sheet(startup_page_state *page, cui_ctx *ui, app_chro
                             }
                         }
 
+                        if (p->sig_status == WINKIT_SIG_INVALID) {
+                            cui_alert(ui, "Invalid digital signature",
+                                      .description = "This running binary's Authenticode signature failed verification.",
+                                      .tone = CUI_TONE_DANGER);
+                        }
+
                         cui_card(ui, .pad = 12, .gap = 6) {
                             cui_label(ui, "Process Metrics");
-                            char b0[24], b1[32], b2[32], b3[32], b4[32], b5[32];
+                            char b0[24], b1[32], b2[32], b3[32], b4[32], b5[32], b6[48];
                             startup_format_cpu_percent(p->cpu_percent, p->has_cpu_percent, b0, sizeof b0);
                             snprintf(b1, sizeof b1, "%u", p->parent_pid);
                             snprintf(b2, sizeof b2, "%u", p->thread_count);
                             winkit_format_bytes(p->working_set_bytes, WINKIT_BYTES_DASH_ZERO, b3, sizeof b3);
                             winkit_format_bytes(p->private_bytes, WINKIT_BYTES_DASH_ZERO, b4, sizeof b4);
                             startup_format_cpu_time(p->cpu_time_ms, b5, sizeof b5);
+                            startup_format_affinity_mask(p->affinity_mask, sys_mask, b6, sizeof b6);
                             draw_kv_row(ui, "CPU Usage", b0, true);
                             draw_kv_row(ui, "CPU Time", b5, true);
                             draw_kv_row(ui, "Working Set", b3, true);
                             draw_kv_row(ui, "Private Memory", b4, true);
                             draw_kv_row(ui, "Parent PID", b1, true);
                             draw_kv_row(ui, "Threads", b2, true);
+                            draw_kv_row(ui, "Priority",
+                                        p->priority_class ? startup_priority_class_label(p->priority_class) : "",
+                                        false);
+                            draw_kv_row(ui, "CPU Affinity", b6, true);
+                            draw_kv_row(ui, "Signature", winkit_sig_status_label(p->sig_status), false);
+                            if (p->sig_signer[0]) {
+                                draw_kv_row(ui, "Verified Signer", p->sig_signer, false);
+                            }
                             draw_kv_row(ui, "Publisher", p->publisher, false);
                             draw_kv_row(ui, "Description", p->description, false);
+                        }
+
+                        /* Priority & CPU Affinity Controls */
+                        {
+                            bool ctrl_disabled = p->is_system_critical || p->pid <= 4;
+                            cui_card(ui, .pad = 12, .gap = 8) {
+                                cui_label(ui, "Priority & CPU Affinity");
+
+                                cui_text(ui, "Scheduling Priority", .font = CUI_FONT_MEDIUM, .size = 12);
+                                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                                    static const char *const prio_opts[] = {
+                                        "Idle", "Below Normal", "Normal", "Above Normal", "High"
+                                    };
+                                    cui_select(ui, "insp-proc-priority", prio_opts, 5,
+                                               &page->inspect_proc_prio_idx,
+                                               .disabled = ctrl_disabled, .width = CUI_FILL);
+                                    uint32_t chosen_prio =
+                                        startup_index_to_priority_class(page->inspect_proc_prio_idx);
+                                    bool prio_changed = (chosen_prio != p->priority_class);
+                                    if (cui_button(ui, "Apply##prio", .variant = CUI_BUTTON_PRIMARY,
+                                                   .size = CUI_SIZE_SM,
+                                                   .disabled = ctrl_disabled || !prio_changed)) {
+                                        startup_service_set_process_priority(
+                                            page->service, p->pid, p->name, chosen_prio);
+                                    }
+                                }
+
+                                cui_separator(ui);
+
+                                cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER) {
+                                    cui_text(ui, "CPU Affinity", .font = CUI_FONT_MEDIUM, .size = 12);
+                                    cui_spacer(ui);
+                                    if (cui_button(ui, "All Cores", .icon = CUI_ICON_CPU,
+                                                   .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                                                   .disabled = ctrl_disabled || sys_mask == 0 ||
+                                                               page->inspect_proc_affinity == sys_mask)) {
+                                        page->inspect_proc_affinity = sys_mask;
+                                    }
+                                }
+
+                                if (sys_mask == 0) {
+                                    cui_muted(ui, "CPU affinity mask is unavailable for this process.");
+                                } else {
+                                    cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true) {
+                                        for (uint32_t core = 0; core < 64u; ++core) {
+                                            uint64_t bit = 1ULL << core;
+                                            if ((sys_mask & bit) == 0) continue;
+                                            bool checked = (page->inspect_proc_affinity & bit) != 0;
+                                            char clbl[20];
+                                            snprintf(clbl, sizeof clbl, "CPU %u##aff", core);
+                                            if (cui_checkbox(ui, clbl, &checked, .disabled = ctrl_disabled)) {
+                                                if (checked) page->inspect_proc_affinity |= bit;
+                                                else page->inspect_proc_affinity &= ~bit;
+                                            }
+                                        }
+                                    }
+
+                                    uint32_t sel_cnt = startup_affinity_mask_count_cores(page->inspect_proc_affinity);
+                                    uint32_t tot_cnt = startup_affinity_mask_count_cores(sys_mask);
+                                    bool aff_valid = startup_affinity_mask_is_valid(page->inspect_proc_affinity, sys_mask);
+                                    bool aff_changed = (page->inspect_proc_affinity != p->affinity_mask);
+
+                                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                                        if (!aff_valid) {
+                                            cui_text(ui, "Select at least 1 CPU core", .size = 11,
+                                                     .color = CUI_COLOR_WARNING);
+                                        } else {
+                                            char csum[48];
+                                            snprintf(csum, sizeof csum, "%u / %u logical cores selected",
+                                                     sel_cnt, tot_cnt);
+                                            cui_muted(ui, csum);
+                                        }
+                                        cui_spacer(ui);
+                                        if (cui_button(ui, "Apply##affinity", .variant = CUI_BUTTON_PRIMARY,
+                                                       .size = CUI_SIZE_SM,
+                                                       .disabled = ctrl_disabled || !aff_valid || !aff_changed)) {
+                                            startup_service_set_process_affinity(
+                                                page->service, p->pid, p->name, page->inspect_proc_affinity);
+                                        }
+                                    }
+                                }
+
+                                if (ctrl_disabled) {
+                                    cui_muted(ui, "Priority and affinity controls are disabled for protected system processes.");
+                                } else if (!page->status.is_admin && p->affinity_mask == 0) {
+                                    cui_muted(ui, "Elevated processes may require Administrator privileges to modify.");
+                                }
+                            }
                         }
 
                         if (p->hosted_service_count > 0) {
@@ -1820,6 +2160,19 @@ static void draw_inspector_sheet(startup_page_state *page, cui_ctx *ui, app_chro
                                                     .confirm_label = "End Process",
                                                     .danger = true)) {
                                 startup_service_terminate_process(page->service, p->pid, p->name);
+                                page->inspector_open = false;
+                            }
+                            if (cui_button(ui, "Kill Process Tree", .icon = CUI_ICON_GIT_BRANCH,
+                                           .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM,
+                                           .disabled = cant_kill)) {
+                                cui_popover_open(ui, "insp-kill-proc-tree");
+                            }
+                            if (cui_confirm_popover(ui, "insp-kill-proc-tree",
+                                                    .title = "Kill entire process tree?",
+                                                    .description = "Terminates this process and all descendant child processes immediately.",
+                                                    .confirm_label = "Kill Process Tree",
+                                                    .danger = true)) {
+                                startup_service_kill_process_tree(page->service, p->pid, p->name);
                                 page->inspector_open = false;
                             }
                         }

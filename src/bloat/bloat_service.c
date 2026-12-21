@@ -19,6 +19,7 @@
 #include "app_log.h"
 #include "platform.h"
 #include "winkit_common.h"
+#include "winkit_history.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -127,6 +128,15 @@ static void event_push_locked(bloat_service *s, const bloat_job *job) {
     size_t idx = (s->event_head + s->event_count) % BLOAT_EVENT_CAP;
     s->events[idx] = *job;
     s->event_count++;
+    if (job->status == BLOAT_JOB_SUCCEEDED || job->status == BLOAT_JOB_FAILED) {
+        char act[96];
+        snprintf(act, sizeof act, "%s: %s",
+                 job->kind == BLOAT_JOB_CREATE_RESTORE_POINT ? "Create Restore Point" : "Remove App",
+                 job->name[0] ? job->name : job->target_id);
+        winkit_history_record("Tweak", "tweak", act,
+                              job->status == BLOAT_JOB_SUCCEEDED ? "Completed" : job->error,
+                              "", job->status == BLOAT_JOB_SUCCEEDED);
+    }
 }
 
 static wchar_t *utf8_to_wide_alloc(const char *s) {

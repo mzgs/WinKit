@@ -25,6 +25,7 @@
 #include "app_log.h"
 #include "platform.h"
 #include "winkit_common.h"
+#include "winkit_history.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -34,7 +35,7 @@
 enum {
     STARTUP_EVENT_CAP = 32,
     STARTUP_ACTION_CAP = 32,
-    STARTUP_VER_CACHE_CAP = 512,
+    STARTUP_VER_CACHE_INIT_CAP = 1024,
     STARTUP_MAX_TASKS = 4096,
     STARTUP_MAX_TASK_DEPTH = 16,
 };
@@ -53,6 +54,9 @@ typedef enum {
     ACT_SVC_RESTART,
     ACT_SVC_SET_START_TYPE,
     ACT_PROC_KILL,
+    ACT_PROC_KILL_TREE,
+    ACT_PROC_SET_PRIORITY,
+    ACT_PROC_SET_AFFINITY,
 } startup_action_kind;
 
 typedef struct {
@@ -66,14 +70,21 @@ typedef struct {
     startup_source source;
     win_service_start_type start_type;
     uint32_t pid;
+    uint32_t priority_class;
+    uint64_t affinity_mask;
     bool flag;
 } startup_action;
 
 typedef struct {
+    bool occupied;
+    uint64_t hash;
     char path_lower[512];
     char company[160];
     char description[256];
     bool exists;
+    bool sig_checked;
+    winkit_sig_status sig_status;
+    char sig_signer[128];
 } ver_cache_entry;
 
 typedef struct {
@@ -134,6 +145,8 @@ struct startup_service {
     char processes_error[256];
     float total_cpu_percent;
     bool has_cpu_sample;
+    uint64_t system_affinity_mask;
+    uint32_t logical_cpu_count;
 
     startup_item_list startups;
     sched_task_list tasks;
@@ -221,12 +234,34 @@ static void push_event(startup_service *svc, startup_event_level level, const ch
     LeaveCriticalSection(&svc->mu);
 }
 
-/* ---------------- File Path Resolution & Version Info Cache ---------------- */
+/* ---------------- File Path Resolution, Version Info & Signature Cache ---------------- */
+
+static uint64_t fnv1a_hash_str(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static void normalize_cache_path(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t i = 0;
+    if (in) {
+        for (; in[i] && i + 1 < cap; ++i) {
+            char ch = (char)tolower((unsigned char)in[i]);
+            if (ch == '/') ch = '\\';
+            out[i] = ch;
+        }
+    }
+    out[i] = '\0';
+}
 
 static void ver_cache_init(ver_cache *c) {
-    c->entries = calloc(STARTUP_VER_CACHE_CAP, sizeof(ver_cache_entry));
+    c->entries = calloc(STARTUP_VER_CACHE_INIT_CAP, sizeof(ver_cache_entry));
     c->count = 0;
-    c->cap = c->entries ? STARTUP_VER_CACHE_CAP : 0;
+    c->cap = c->entries ? STARTUP_VER_CACHE_INIT_CAP : 0;
 }
 
 static void ver_cache_free(ver_cache *c) {
@@ -234,6 +269,60 @@ static void ver_cache_free(ver_cache *c) {
     c->entries = NULL;
     c->count = 0;
     c->cap = 0;
+}
+
+static bool ver_cache_grow(ver_cache *c) {
+    if (!c) return false;
+    size_t next_cap = c->cap ? (c->cap * 2) : STARTUP_VER_CACHE_INIT_CAP;
+    ver_cache_entry *next = calloc(next_cap, sizeof(ver_cache_entry));
+    if (!next) return false;
+    size_t mask = next_cap - 1;
+    for (size_t i = 0; i < c->cap; ++i) {
+        if (!c->entries[i].occupied) continue;
+        size_t idx = (size_t)(c->entries[i].hash & mask);
+        while (next[idx].occupied) {
+            idx = (idx + 1) & mask;
+        }
+        next[idx] = c->entries[i];
+    }
+    free(c->entries);
+    c->entries = next;
+    c->cap = next_cap;
+    return true;
+}
+
+static ver_cache_entry *ver_cache_find(ver_cache *c, const char *lower, uint64_t h) {
+    if (!c || !c->entries || c->cap == 0) return NULL;
+    size_t mask = c->cap - 1;
+    size_t idx = (size_t)(h & mask);
+    for (size_t step = 0; step < c->cap; ++step) {
+        ver_cache_entry *e = &c->entries[idx];
+        if (!e->occupied) return NULL;
+        if (e->hash == h && strcmp(e->path_lower, lower) == 0) return e;
+        idx = (idx + 1) & mask;
+    }
+    return NULL;
+}
+
+static ver_cache_entry *ver_cache_insert(ver_cache *c, const ver_cache_entry *src) {
+    if (!c || !src) return NULL;
+    if (c->cap == 0 || (c->count + 1) * 2 >= c->cap) {
+        if (!ver_cache_grow(c)) return NULL;
+    }
+    size_t mask = c->cap - 1;
+    size_t idx = (size_t)(src->hash & mask);
+    while (c->entries[idx].occupied) {
+        if (c->entries[idx].hash == src->hash &&
+            strcmp(c->entries[idx].path_lower, src->path_lower) == 0) {
+            c->entries[idx] = *src;
+            return &c->entries[idx];
+        }
+        idx = (idx + 1) & mask;
+    }
+    c->entries[idx] = *src;
+    c->entries[idx].occupied = true;
+    c->count++;
+    return &c->entries[idx];
 }
 
 static void query_file_version_info(const wchar_t *wpath, char *company_out, size_t company_cap,
@@ -354,31 +443,44 @@ static bool resolve_executable_path(const char *raw_exe, char *resolved_out, siz
 }
 
 static void ver_cache_lookup(ver_cache *c, const char *resolved_path, bool skip_sys32_version,
+                             bool verify_sig,
                              char *company_out, size_t company_cap,
-                             char *desc_out, size_t desc_cap, bool *exists_out) {
+                             char *desc_out, size_t desc_cap, bool *exists_out,
+                             winkit_sig_status *sig_status_out,
+                             char *sig_signer_out, size_t sig_signer_cap) {
     if (company_out && company_cap) company_out[0] = '\0';
     if (desc_out && desc_cap) desc_out[0] = '\0';
+    if (sig_status_out) *sig_status_out = WINKIT_SIG_UNKNOWN;
+    if (sig_signer_out && sig_signer_cap) sig_signer_out[0] = '\0';
     if (!resolved_path || !resolved_path[0]) {
         if (exists_out) *exists_out = false;
         return;
     }
 
     char lower[512];
-    size_t i = 0;
-    for (; resolved_path[i] && i + 1 < sizeof lower; ++i) {
-        lower[i] = (char)tolower((unsigned char)resolved_path[i]);
-    }
-    lower[i] = '\0';
+    normalize_cache_path(resolved_path, lower, sizeof lower);
+    uint64_t h = fnv1a_hash_str(lower);
 
-    if (c && c->entries) {
-        for (size_t k = 0; k < c->count; ++k) {
-            if (strcmp(c->entries[k].path_lower, lower) == 0) {
-                if (company_out && company_cap) snprintf(company_out, company_cap, "%s", c->entries[k].company);
-                if (desc_out && desc_cap) snprintf(desc_out, desc_cap, "%s", c->entries[k].description);
-                if (exists_out) *exists_out = c->entries[k].exists;
-                return;
+    ver_cache_entry *hit = ver_cache_find(c, lower, h);
+    if (hit) {
+        if (verify_sig && !hit->sig_checked) {
+            if (!hit->exists) {
+                hit->sig_status = WINKIT_SIG_NOT_FOUND;
+                hit->sig_signer[0] = '\0';
+            } else {
+                hit->sig_status = winkit_verify_file_signature(
+                    resolved_path, hit->sig_signer, sizeof hit->sig_signer);
             }
+            hit->sig_checked = true;
         }
+        if (company_out && company_cap) snprintf(company_out, company_cap, "%s", hit->company);
+        if (desc_out && desc_cap) snprintf(desc_out, desc_cap, "%s", hit->description);
+        if (exists_out) *exists_out = hit->exists;
+        if (sig_status_out) *sig_status_out = hit->sig_status;
+        if (sig_signer_out && sig_signer_cap) {
+            snprintf(sig_signer_out, sig_signer_cap, "%s", hit->sig_signer);
+        }
+        return;
     }
 
     wchar_t *wpath = utf8_to_wide_alloc(resolved_path);
@@ -401,17 +503,38 @@ static void ver_cache_lookup(ver_cache *c, const char *resolved_path, bool skip_
         free(wpath);
     }
 
-    if (c && c->entries && c->count < c->cap) {
-        ver_cache_entry *e = &c->entries[c->count++];
-        snprintf(e->path_lower, sizeof e->path_lower, "%s", lower);
-        snprintf(e->company, sizeof e->company, "%s", comp);
-        snprintf(e->description, sizeof e->description, "%s", desc);
-        e->exists = exists;
+    winkit_sig_status sig_st = WINKIT_SIG_UNKNOWN;
+    char sig_signer[128] = { 0 };
+    bool sig_checked = false;
+    if (verify_sig) {
+        if (!exists) {
+            sig_st = WINKIT_SIG_NOT_FOUND;
+        } else {
+            sig_st = winkit_verify_file_signature(resolved_path, sig_signer, sizeof sig_signer);
+        }
+        sig_checked = true;
+    }
+
+    if (c) {
+        ver_cache_entry entry;
+        memset(&entry, 0, sizeof entry);
+        entry.occupied = true;
+        entry.hash = h;
+        snprintf(entry.path_lower, sizeof entry.path_lower, "%s", lower);
+        snprintf(entry.company, sizeof entry.company, "%s", comp);
+        snprintf(entry.description, sizeof entry.description, "%s", desc);
+        entry.exists = exists;
+        entry.sig_checked = sig_checked;
+        entry.sig_status = sig_st;
+        snprintf(entry.sig_signer, sizeof entry.sig_signer, "%s", sig_signer);
+        ver_cache_insert(c, &entry);
     }
 
     if (company_out && company_cap) snprintf(company_out, company_cap, "%s", comp);
     if (desc_out && desc_cap) snprintf(desc_out, desc_cap, "%s", desc);
     if (exists_out) *exists_out = exists;
+    if (sig_status_out) *sig_status_out = sig_st;
+    if (sig_signer_out && sig_signer_cap) snprintf(sig_signer_out, sig_signer_cap, "%s", sig_signer);
 }
 
 /* ---------------- Startup Scanner ---------------- */
@@ -501,9 +624,10 @@ static void scan_registry_run_key(startup_item_list *out, ver_cache *vc,
             bool exists = false;
             resolve_executable_path(raw_exe, it.target_path, sizeof it.target_path, &exists);
             if (it.target_path[0]) {
-                ver_cache_lookup(vc, it.target_path, false,
+                ver_cache_lookup(vc, it.target_path, false, true,
                                  it.publisher, sizeof it.publisher,
-                                 it.description, sizeof it.description, &exists);
+                                 it.description, sizeof it.description, &exists,
+                                 &it.sig_status, it.sig_signer, sizeof it.sig_signer);
                 it.target_missing = !exists;
             }
         }
@@ -603,9 +727,10 @@ static void scan_startup_folder(startup_item_list *out, ver_cache *vc,
                     bool exists = false;
                     resolve_executable_path(target, it.target_path, sizeof it.target_path, &exists);
                     if (it.target_path[0]) {
-                        ver_cache_lookup(vc, it.target_path, false,
+                        ver_cache_lookup(vc, it.target_path, false, true,
                                          it.publisher, sizeof it.publisher,
-                                         it.description, sizeof it.description, &exists);
+                                         it.description, sizeof it.description, &exists,
+                                         &it.sig_status, it.sig_signer, sizeof it.sig_signer);
                         it.target_missing = !exists;
                     }
                     if (!it.description[0] && ldesc[0]) {
@@ -619,9 +744,10 @@ static void scan_startup_folder(startup_item_list *out, ver_cache *vc,
                 wide_to_utf8(full_w, it.command, sizeof it.command);
                 wide_to_utf8(full_w, it.target_path, sizeof it.target_path);
                 bool exists = true;
-                ver_cache_lookup(vc, it.target_path, false,
+                ver_cache_lookup(vc, it.target_path, false, true,
                                  it.publisher, sizeof it.publisher,
-                                 it.description, sizeof it.description, &exists);
+                                 it.description, sizeof it.description, &exists,
+                                 &it.sig_status, it.sig_signer, sizeof it.sig_signer);
                 it.target_missing = !exists;
             }
             it.is_microsoft = startup_is_microsoft_publisher(it.publisher, it.target_path);
@@ -728,6 +854,280 @@ static void scan_uwp_startup_tasks(startup_item_list *out) {
     RegCloseKey(hroot);
 }
 
+static bool read_reg_string_value(HKEY root, const wchar_t *subkey, REGSAM wow_flag,
+                                  const wchar_t *val_name, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    HKEY h = NULL;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ | wow_flag, &h) != ERROR_SUCCESS) {
+        return false;
+    }
+    BYTE buf[2048];
+    DWORD sz = sizeof buf - sizeof(wchar_t);
+    DWORD type = 0;
+    LONG r = RegQueryValueExW(h, val_name, NULL, &type, buf, &sz);
+    RegCloseKey(h);
+    if (r != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || sz == 0) {
+        return false;
+    }
+    buf[sz] = 0;
+    buf[sz + 1] = 0;
+    wide_to_utf8((const wchar_t *)buf, out, cap);
+    trim_inplace(out);
+    return out[0] != '\0';
+}
+
+static void scan_winlogon_entries(startup_item_list *out, ver_cache *vc) {
+    static const wchar_t *k_subkey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+    static const char *k_loc = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+    static const struct {
+        const wchar_t *wname;
+        const char *name;
+        const char *default_desc;
+    } k_vals[] = {
+        { L"Userinit", "Userinit", "Windows Logon user initialization launcher" },
+        { L"Shell",    "Shell",    "Windows Logon desktop shell executable" },
+    };
+
+    for (size_t i = 0; i < sizeof k_vals / sizeof k_vals[0]; ++i) {
+        char val_data[1024] = { 0 };
+        if (!read_reg_string_value(HKEY_LOCAL_MACHINE, k_subkey, KEY_WOW64_64KEY,
+                                   k_vals[i].wname, val_data, sizeof val_data)) {
+            continue;
+        }
+
+        startup_item it;
+        memset(&it, 0, sizeof it);
+        it.source = STARTUP_SRC_WINLOGON;
+        it.needs_admin = true;
+        it.enabled = true;
+        it.can_toggle = false;
+        it.can_delete = false;
+        snprintf(it.value_name, sizeof it.value_name, "%s", k_vals[i].name);
+        snprintf(it.name, sizeof it.name, "Winlogon: %s", k_vals[i].name);
+        snprintf(it.id, sizeof it.id, "winlogon:%s", k_vals[i].name);
+        snprintf(it.location, sizeof it.location, "%s", k_loc);
+        snprintf(it.command, sizeof it.command, "%s", val_data);
+        it.is_nonstandard = startup_winlogon_is_nonstandard(k_vals[i].name, it.command);
+
+        /* If a comma-separated extra command was injected after Userinit/Shell,
+         * verify the injected target so unsigned hijackers are immediately surfaced. */
+        const char *target_cmd = it.command;
+        const char *comma = strchr(it.command, ',');
+        if (comma) {
+            const char *extra = comma + 1;
+            while (*extra && isspace((unsigned char)*extra)) ++extra;
+            if (*extra) target_cmd = extra;
+        }
+
+        char raw_exe[512] = { 0 };
+        if (startup_extract_exe_path(target_cmd, raw_exe, sizeof raw_exe)) {
+            bool exists = false;
+            resolve_executable_path(raw_exe, it.target_path, sizeof it.target_path, &exists);
+            if (it.target_path[0]) {
+                ver_cache_lookup(vc, it.target_path, false, true,
+                                 it.publisher, sizeof it.publisher,
+                                 it.description, sizeof it.description, &exists,
+                                 &it.sig_status, it.sig_signer, sizeof it.sig_signer);
+                it.target_missing = !exists;
+            }
+        }
+        if (!it.description[0]) {
+            snprintf(it.description, sizeof it.description, "%s", k_vals[i].default_desc);
+        }
+        it.is_microsoft = !it.is_nonstandard &&
+                          startup_is_microsoft_publisher(it.publisher, it.target_path);
+
+        startup_item_list_push(out, &it);
+    }
+}
+
+static void scan_ifeo_entries(startup_item_list *out, ver_cache *vc) {
+    static const wchar_t *k_ifeo =
+        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options";
+    HKEY hroot = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, k_ifeo, 0, KEY_READ | KEY_WOW64_64KEY, &hroot) != ERROR_SUCCESS) {
+        return;
+    }
+
+    for (DWORD idx = 0; ; ++idx) {
+        wchar_t wsub[260];
+        DWORD wsub_len = (DWORD)(sizeof wsub / sizeof wsub[0]);
+        LONG r = RegEnumKeyExW(hroot, idx, wsub, &wsub_len, NULL, NULL, NULL, NULL);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS || wsub[0] == L'\0') continue;
+
+        HKEY hsub = NULL;
+        if (RegOpenKeyExW(hroot, wsub, 0, KEY_READ | KEY_WOW64_64KEY, &hsub) != ERROR_SUCCESS) {
+            continue;
+        }
+        BYTE data[2048];
+        DWORD data_sz = sizeof data - sizeof(wchar_t);
+        DWORD type = 0;
+        LONG qr = RegQueryValueExW(hsub, L"Debugger", NULL, &type, data, &data_sz);
+        RegCloseKey(hsub);
+        if (qr != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || data_sz == 0) {
+            continue;
+        }
+
+        data[data_sz] = 0;
+        data[data_sz + 1] = 0;
+        char dbg_cmd[1024] = { 0 };
+        wide_to_utf8((const wchar_t *)data, dbg_cmd, sizeof dbg_cmd);
+        trim_inplace(dbg_cmd);
+        if (!dbg_cmd[0]) continue;
+
+        char exe_name[260] = { 0 };
+        wide_to_utf8(wsub, exe_name, sizeof exe_name);
+        trim_inplace(exe_name);
+        if (!exe_name[0]) continue;
+
+        startup_item it;
+        memset(&it, 0, sizeof it);
+        it.source = STARTUP_SRC_IFEO;
+        it.needs_admin = true;
+        it.enabled = true;
+        it.can_toggle = false;
+        it.can_delete = true;
+        snprintf(it.value_name, sizeof it.value_name, "%s", exe_name);
+        snprintf(it.name, sizeof it.name, "IFEO: %s", exe_name);
+        snprintf(it.id, sizeof it.id, "ifeo:%s", exe_name);
+        snprintf(it.location, sizeof it.location,
+                 "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\%s",
+                 exe_name);
+        snprintf(it.command, sizeof it.command, "%s", dbg_cmd);
+
+        char raw_exe[512] = { 0 };
+        if (startup_extract_exe_path(it.command, raw_exe, sizeof raw_exe)) {
+            bool exists = false;
+            resolve_executable_path(raw_exe, it.target_path, sizeof it.target_path, &exists);
+            if (it.target_path[0]) {
+                ver_cache_lookup(vc, it.target_path, false, true,
+                                 it.publisher, sizeof it.publisher,
+                                 it.description, sizeof it.description, &exists,
+                                 &it.sig_status, it.sig_signer, sizeof it.sig_signer);
+                it.target_missing = !exists;
+            }
+        }
+        if (!it.description[0]) {
+            snprintf(it.description, sizeof it.description,
+                     "IFEO Debugger redirect for %s", exe_name);
+        }
+        it.is_microsoft = startup_is_microsoft_publisher(it.publisher, it.target_path);
+
+        startup_item_list_push(out, &it);
+    }
+
+    RegCloseKey(hroot);
+}
+
+static void scan_bho_key(startup_item_list *out, ver_cache *vc, REGSAM wow_flag,
+                         const char *id_prefix, const char *loc_label) {
+    static const wchar_t *k_bho =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects";
+    HKEY hroot = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, k_bho, 0, KEY_READ | wow_flag, &hroot) != ERROR_SUCCESS) {
+        return;
+    }
+
+    for (DWORD idx = 0; ; ++idx) {
+        wchar_t wclsid[160];
+        DWORD wclsid_len = (DWORD)(sizeof wclsid / sizeof wclsid[0]);
+        LONG r = RegEnumKeyExW(hroot, idx, wclsid, &wclsid_len, NULL, NULL, NULL, NULL);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS || wclsid[0] == L'\0') continue;
+
+        char clsid_u8[160] = { 0 };
+        wide_to_utf8(wclsid, clsid_u8, sizeof clsid_u8);
+        trim_inplace(clsid_u8);
+        if (!clsid_u8[0]) continue;
+
+        char bho_def[160] = { 0 };
+        {
+            HKEY hb = NULL;
+            if (RegOpenKeyExW(hroot, wclsid, 0, KEY_READ | wow_flag, &hb) == ERROR_SUCCESS) {
+                BYTE bbuf[512];
+                DWORD bsz = sizeof bbuf - sizeof(wchar_t);
+                DWORD btype = 0;
+                if (RegQueryValueExW(hb, NULL, NULL, &btype, bbuf, &bsz) == ERROR_SUCCESS &&
+                    (btype == REG_SZ || btype == REG_EXPAND_SZ) && bsz > 0) {
+                    bbuf[bsz] = 0;
+                    bbuf[bsz + 1] = 0;
+                    wide_to_utf8((const wchar_t *)bbuf, bho_def, sizeof bho_def);
+                    trim_inplace(bho_def);
+                }
+                RegCloseKey(hb);
+            }
+        }
+
+        wchar_t clsid_sub[320];
+        wchar_t inproc_sub[360];
+        swprintf(clsid_sub, sizeof clsid_sub / sizeof clsid_sub[0],
+                 L"SOFTWARE\\Classes\\CLSID\\%ls", wclsid);
+        swprintf(inproc_sub, sizeof inproc_sub / sizeof inproc_sub[0],
+                 L"SOFTWARE\\Classes\\CLSID\\%ls\\InprocServer32", wclsid);
+
+        char clsid_name[160] = { 0 };
+        char dll_path[512] = { 0 };
+        if (!read_reg_string_value(HKEY_LOCAL_MACHINE, clsid_sub, wow_flag,
+                                   NULL, clsid_name, sizeof clsid_name)) {
+            wchar_t hkcr_sub[260];
+            swprintf(hkcr_sub, sizeof hkcr_sub / sizeof hkcr_sub[0], L"CLSID\\%ls", wclsid);
+            (void)read_reg_string_value(HKEY_CLASSES_ROOT, hkcr_sub, wow_flag,
+                                        NULL, clsid_name, sizeof clsid_name);
+        }
+        if (!read_reg_string_value(HKEY_LOCAL_MACHINE, inproc_sub, wow_flag,
+                                   NULL, dll_path, sizeof dll_path)) {
+            wchar_t hkcr_inproc[300];
+            swprintf(hkcr_inproc, sizeof hkcr_inproc / sizeof hkcr_inproc[0],
+                     L"CLSID\\%ls\\InprocServer32", wclsid);
+            (void)read_reg_string_value(HKEY_CLASSES_ROOT, hkcr_inproc, wow_flag,
+                                        NULL, dll_path, sizeof dll_path);
+        }
+
+        startup_item it;
+        memset(&it, 0, sizeof it);
+        it.source = STARTUP_SRC_BHO;
+        it.needs_admin = true;
+        it.enabled = true;
+        it.can_toggle = false;
+        it.can_delete = true;
+        snprintf(it.value_name, sizeof it.value_name, "%s", clsid_u8);
+        const char *best_name = clsid_name[0] ? clsid_name : (bho_def[0] ? bho_def : clsid_u8);
+        if (wow_flag == KEY_WOW64_32KEY) {
+            snprintf(it.name, sizeof it.name, "%s (32-bit)", best_name);
+        } else {
+            snprintf(it.name, sizeof it.name, "%s", best_name);
+        }
+        snprintf(it.id, sizeof it.id, "%s:%s", id_prefix, clsid_u8);
+        snprintf(it.location, sizeof it.location, "%s", loc_label);
+        snprintf(it.command, sizeof it.command, "%s", dll_path[0] ? dll_path : clsid_u8);
+
+        if (dll_path[0]) {
+            char raw_exe[512] = { 0 };
+            if (startup_extract_exe_path(dll_path, raw_exe, sizeof raw_exe)) {
+                bool exists = false;
+                resolve_executable_path(raw_exe, it.target_path, sizeof it.target_path, &exists);
+                if (it.target_path[0]) {
+                    ver_cache_lookup(vc, it.target_path, false, true,
+                                     it.publisher, sizeof it.publisher,
+                                     it.description, sizeof it.description, &exists,
+                                     &it.sig_status, it.sig_signer, sizeof it.sig_signer);
+                    it.target_missing = !exists;
+                }
+            }
+        }
+        if (!it.description[0]) {
+            snprintf(it.description, sizeof it.description, "Browser Helper Object (%s)", clsid_u8);
+        }
+        it.is_microsoft = startup_is_microsoft_publisher(it.publisher, it.target_path);
+
+        startup_item_list_push(out, &it);
+    }
+
+    RegCloseKey(hroot);
+}
+
 static void perform_scan_startup(startup_service *svc, ver_cache *vc) {
     startup_item_list list;
     startup_item_list_init(&list);
@@ -760,6 +1160,12 @@ static void perform_scan_startup(startup_service *svc, ver_cache *vc) {
     scan_startup_folder(&list, vc, &FOLDERID_Startup, STARTUP_SRC_FOLDER_USER, "folder-user");
     scan_startup_folder(&list, vc, &FOLDERID_CommonStartup, STARTUP_SRC_FOLDER_COMMON, "folder-common");
     scan_uwp_startup_tasks(&list);
+    scan_winlogon_entries(&list, vc);
+    scan_ifeo_entries(&list, vc);
+    scan_bho_key(&list, vc, KEY_WOW64_64KEY, "bho",
+                 "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects");
+    scan_bho_key(&list, vc, KEY_WOW64_32KEY, "bho32",
+                 "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects");
 
     EnterCriticalSection(&svc->mu);
     startup_item_list_free(&svc->startups);
@@ -814,7 +1220,7 @@ static void append_unique_token(char *buf, size_t cap, const char *tok) {
 }
 
 static void scan_task_folder_recursive(ITaskFolder *folder, int depth,
-                                       sched_task_list *out) {
+                                       sched_task_list *out, ver_cache *vc) {
     if (!folder || !out || depth > STARTUP_MAX_TASK_DEPTH || out->count >= STARTUP_MAX_TASKS) {
         return;
     }
@@ -995,6 +1401,11 @@ static void scan_task_folder_recursive(ITaskFolder *folder, int depth,
                     if (startup_extract_exe_path(item.command, raw_exe, sizeof raw_exe)) {
                         bool exists = false;
                         resolve_executable_path(raw_exe, item.target_path, sizeof item.target_path, &exists);
+                        if (item.target_path[0]) {
+                            ver_cache_lookup(vc, item.target_path, true, true,
+                                             NULL, 0, NULL, 0, &exists,
+                                             &item.sig_status, item.sig_signer, sizeof item.sig_signer);
+                        }
                     }
                 }
 
@@ -1022,7 +1433,7 @@ static void scan_task_folder_recursive(ITaskFolder *folder, int depth,
                 vidx.lVal = i;
                 ITaskFolder *sub = NULL;
                 if (SUCCEEDED(ITaskFolderCollection_get_Item(subs, vidx, &sub)) && sub) {
-                    scan_task_folder_recursive(sub, depth + 1, out);
+                    scan_task_folder_recursive(sub, depth + 1, out, vc);
                     ITaskFolder_Release(sub);
                 }
             }
@@ -1031,7 +1442,7 @@ static void scan_task_folder_recursive(ITaskFolder *folder, int depth,
     }
 }
 
-static void perform_scan_tasks(startup_service *svc) {
+static void perform_scan_tasks(startup_service *svc, ver_cache *vc) {
     sched_task_list list;
     sched_task_list_init(&list);
     char err[256] = { 0 };
@@ -1053,7 +1464,7 @@ static void perform_scan_tasks(startup_service *svc) {
             BSTR root_path = SysAllocString(L"\\");
             ITaskFolder *root = NULL;
             if (root_path && SUCCEEDED(ITaskService_GetFolder(ts, root_path, &root)) && root) {
-                scan_task_folder_recursive(root, 0, &list);
+                scan_task_folder_recursive(root, 0, &list, vc);
                 ITaskFolder_Release(root);
             } else {
                 snprintf(err, sizeof err, "Could not enumerate root Task Scheduler folder.");
@@ -1241,9 +1652,10 @@ static void perform_scan_services(startup_service *svc, ver_cache *vc) {
                             resolve_executable_path(raw_exe, it.target_path, sizeof it.target_path, &exists);
                             if (it.target_path[0]) {
                                 char fdesc[256] = { 0 };
-                                ver_cache_lookup(vc, it.target_path, true,
+                                ver_cache_lookup(vc, it.target_path, true, true,
                                                  it.publisher, sizeof it.publisher,
-                                                 fdesc, sizeof fdesc, &exists);
+                                                 fdesc, sizeof fdesc, &exists,
+                                                 &it.sig_status, it.sig_signer, sizeof it.sig_signer);
                             }
                         }
                         it.is_microsoft = it.is_protected ||
@@ -1308,10 +1720,31 @@ static void proc_cpu_entries_push(proc_cpu_entry **arr, size_t *count, size_t *c
     (*arr)[(*count)++] = *e;
 }
 
+static void query_system_affinity_info(uint64_t *sys_mask_out, uint32_t *cpu_count_out) {
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    uint64_t mask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && sys_mask != 0) {
+        mask = (uint64_t)sys_mask;
+    } else {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        uint32_t n = (uint32_t)si.dwNumberOfProcessors;
+        if (n >= 64u) mask = ~0ULL;
+        else if (n > 0u) mask = (1ULL << n) - 1ULL;
+        else mask = 1ULL;
+    }
+    if (sys_mask_out) *sys_mask_out = mask;
+    if (cpu_count_out) *cpu_count_out = startup_affinity_mask_count_cores(mask);
+}
+
 static void perform_scan_processes(startup_service *svc, ver_cache *vc, proc_cpu_tracker *cpu) {
     win_process_list list;
     win_process_list_init(&list);
     char err[256] = { 0 };
+
+    uint64_t default_sys_mask = 0;
+    uint32_t logical_cpus = 0;
+    query_system_affinity_info(&default_sys_mask, &logical_cpus);
 
     /* Snapshot current services list to cross-reference hosted services by PID */
     win_service_list svcs_snap;
@@ -1419,15 +1852,25 @@ static void perform_scan_processes(startup_service *svc, ver_cache *vc, proc_cpu
                                 proc_cpu_entries_push(&next_entries, &next_count, &next_cap, &ne);
                             }
                         }
+                        it.priority_class = (uint32_t)GetPriorityClass(hp);
+                        DWORD_PTR proc_aff = 0, sys_aff = 0;
+                        if (GetProcessAffinityMask(hp, &proc_aff, &sys_aff)) {
+                            it.affinity_mask = (uint64_t)proc_aff;
+                            it.system_affinity_mask = (uint64_t)sys_aff;
+                        }
                         CloseHandle(hp);
                     }
+                }
+                if (it.system_affinity_mask == 0) {
+                    it.system_affinity_mask = default_sys_mask;
                 }
 
                 if (it.image_path[0]) {
                     bool exists = false;
-                    ver_cache_lookup(vc, it.image_path, true,
+                    ver_cache_lookup(vc, it.image_path, true, true,
                                      it.publisher, sizeof it.publisher,
-                                     it.description, sizeof it.description, &exists);
+                                     it.description, sizeof it.description, &exists,
+                                     &it.sig_status, it.sig_signer, sizeof it.sig_signer);
                 }
 
                 if (it.pid > 4 && svcs_snap.count > 0) {
@@ -1487,6 +1930,8 @@ static void perform_scan_processes(startup_service *svc, ver_cache *vc, proc_cpu
         svc->total_cpu_percent = total_cpu_pct;
         svc->has_cpu_sample = true;
     }
+    svc->system_affinity_mask = default_sys_mask;
+    svc->logical_cpu_count = logical_cpus;
     svc->processes_gen++;
     LeaveCriticalSection(&svc->mu);
 }
@@ -1556,6 +2001,10 @@ static void exec_toggle_startup(startup_service *svc, const startup_action *act)
         app_log_warn("%s", msg);
         push_event(svc, STARTUP_EVENT_ERROR, msg);
     }
+    winkit_history_record("Startup", "startup",
+                          act->flag ? "Enable Startup Entry" : "Disable Startup Entry",
+                          ok ? act->display_name : msg,
+                          "Toggle back in Startup & Services > Startup", ok);
 }
 
 static void exec_add_startup(startup_service *svc, const startup_action *act) {
@@ -1605,14 +2054,27 @@ static void exec_add_startup(startup_service *svc, const startup_action *act) {
         app_log_warn("%s", msg);
         push_event(svc, STARTUP_EVENT_ERROR, msg);
     }
+    winkit_history_record("Startup", "startup", "Add Startup Entry",
+                          msg, "Remove entry in Startup & Services > Startup", ok);
 }
 
 static void exec_delete_startup(startup_service *svc, const startup_action *act) {
     char msg[256] = { 0 };
     bool ok = false;
     DWORD err_code = ERROR_INVALID_PARAMETER;
+    const char *hist_action = "Remove Startup Entry";
+    const char *undo_hint = "Re-add entry in Startup & Services > Startup";
+
+    if (act->source == STARTUP_SRC_WINLOGON) {
+        snprintf(msg, sizeof msg, "Refused to remove protected Winlogon entry \"%s\".", act->display_name);
+        app_log_warn("%s", msg);
+        push_event(svc, STARTUP_EVENT_WARN, msg);
+        winkit_history_record("Startup", "startup", hist_action, msg, "", false);
+        return;
+    }
 
     if (startup_source_is_folder(act->source)) {
+        undo_hint = "Restore shortcut from Windows Recycle Bin";
         char full[1024];
         snprintf(full, sizeof full, "%s\\%s", act->location, act->name);
         wchar_t *wfull = utf8_to_wide_alloc(full);
@@ -1632,6 +2094,54 @@ static void exec_delete_startup(startup_service *svc, const startup_action *act)
                 free(double_nul);
             }
             free(wfull);
+        }
+    } else if (act->source == STARTUP_SRC_IFEO) {
+        hist_action = "Remove IFEO Debugger";
+        undo_hint = "Recreate Debugger value under Image File Execution Options if needed";
+        if (act->name[0] && !strchr(act->name, '\\') && !strchr(act->name, '/')) {
+            wchar_t *wexe = utf8_to_wide_alloc(act->name);
+            if (wexe) {
+                wchar_t sub[512];
+                swprintf(sub, sizeof sub / sizeof sub[0],
+                         L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\%ls",
+                         wexe);
+                free(wexe);
+                HKEY h = NULL;
+                LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &h);
+                if (r == ERROR_SUCCESS) {
+                    r = RegDeleteValueW(h, L"Debugger");
+                    RegCloseKey(h);
+                    ok = (r == ERROR_SUCCESS);
+                    err_code = (DWORD)r;
+                } else {
+                    err_code = (DWORD)r;
+                }
+            }
+        }
+    } else if (act->source == STARTUP_SRC_BHO) {
+        hist_action = "Remove Browser Helper Object";
+        undo_hint = "Reinstall browser extension if needed";
+        if (act->name[0] == '{' && !strchr(act->name, '\\') && !strchr(act->name, '/')) {
+            REGSAM wow = winkit_str_contains_ci(act->location, "WOW6432Node")
+                ? KEY_WOW64_32KEY : KEY_WOW64_64KEY;
+            wchar_t *wclsid = utf8_to_wide_alloc(act->name);
+            if (wclsid) {
+                static const wchar_t *k_bho =
+                    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects";
+                HKEY h = NULL;
+                LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, k_bho, 0,
+                                       DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE | wow,
+                                       &h);
+                if (r == ERROR_SUCCESS) {
+                    r = RegDeleteTreeW(h, wclsid);
+                    RegCloseKey(h);
+                    ok = (r == ERROR_SUCCESS);
+                    err_code = (DWORD)r;
+                } else {
+                    err_code = (DWORD)r;
+                }
+                free(wclsid);
+            }
         }
     } else if (startup_source_is_registry(act->source)) {
         HKEY root = startup_source_is_machine(act->source) ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
@@ -1681,6 +2191,7 @@ static void exec_delete_startup(startup_service *svc, const startup_action *act)
         app_log_warn("%s", msg);
         push_event(svc, STARTUP_EVENT_ERROR, msg);
     }
+    winkit_history_record("Startup", "startup", hist_action, msg, undo_hint, ok);
 }
 
 static bool open_task_by_full_path(ITaskService **ts_out, ITaskFolder **folder_out,
@@ -1790,6 +2301,8 @@ static void exec_task_action(startup_service *svc, const startup_action *act) {
             app_log_warn("%s", msg);
             push_event(svc, STARTUP_EVENT_ERROR, msg);
         }
+        winkit_history_record("Startup", "startup", "Delete Scheduled Task",
+                              SUCCEEDED(hr) ? act->full_path : msg, "", SUCCEEDED(hr));
         return;
     }
 
@@ -1809,6 +2322,9 @@ static void exec_task_action(startup_service *svc, const startup_action *act) {
         ITaskService_Release(ts);
     }
 
+    const char *hist_action = (act->kind == ACT_TASK_ENABLE)
+        ? (act->flag ? "Enable Scheduled Task" : "Disable Scheduled Task")
+        : (act->kind == ACT_TASK_RUN) ? "Run Scheduled Task" : "Stop Scheduled Task";
     if (SUCCEEDED(hr)) {
         const char *verb = (act->kind == ACT_TASK_ENABLE) ? (act->flag ? "Enabled" : "Disabled")
                          : (act->kind == ACT_TASK_RUN)    ? "Started"
@@ -1824,6 +2340,11 @@ static void exec_task_action(startup_service *svc, const startup_action *act) {
         app_log_warn("%s", msg);
         push_event(svc, STARTUP_EVENT_ERROR, msg);
     }
+    winkit_history_record("Startup", "startup", hist_action,
+                          SUCCEEDED(hr) ? act->full_path : msg,
+                          act->kind == ACT_TASK_ENABLE
+                              ? "Toggle back in Startup & Services > Tasks" : "",
+                          SUCCEEDED(hr));
 }
 
 static bool wait_service_state(SC_HANDLE hsvc, DWORD target_state, DWORD timeout_ms) {
@@ -1846,12 +2367,23 @@ static void exec_win_service_action(startup_service *svc, const startup_action *
     wchar_t *wsvc = utf8_to_wide_alloc(act->name);
     if (!wsvc) return;
 
+    const char *hist_action = (act->kind == ACT_SVC_START)   ? "Start Windows Service"
+                            : (act->kind == ACT_SVC_STOP)    ? "Stop Windows Service"
+                            : (act->kind == ACT_SVC_RESTART) ? "Restart Windows Service"
+                                                             : "Change Service Startup Type";
+    const char *undo_hint = (act->kind == ACT_SVC_START)   ? "Stop service in Startup & Services > Services"
+                          : (act->kind == ACT_SVC_STOP)    ? "Start service in Startup & Services > Services"
+                          : (act->kind == ACT_SVC_SET_START_TYPE)
+                                                           ? "Revert Startup Type in Startup & Services > Services"
+                                                           : "";
+
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
     if (!scm) {
         char err[128];
         format_win32_error(GetLastError(), err, sizeof err);
         snprintf(msg, sizeof msg, "Could not open Service Control Manager: %s", err);
         push_event(svc, STARTUP_EVENT_ERROR, msg);
+        winkit_history_record("Startup", "startup", hist_action, msg, "", false);
         free(wsvc);
         return;
     }
@@ -1869,6 +2401,7 @@ static void exec_win_service_action(startup_service *svc, const startup_action *
         format_win32_error(err_code, err, sizeof err);
         snprintf(msg, sizeof msg, "Could not open service \"%s\": %s", act->display_name, err);
         push_event(svc, STARTUP_EVENT_ERROR, msg);
+        winkit_history_record("Startup", "startup", hist_action, msg, "", false);
         CloseServiceHandle(scm);
         free(wsvc);
         return;
@@ -1955,6 +2488,7 @@ static void exec_win_service_action(startup_service *svc, const startup_action *
         app_log_warn("%s", msg);
         push_event(svc, STARTUP_EVENT_ERROR, msg);
     }
+    winkit_history_record("Startup", "startup", hist_action, msg, undo_hint, ok);
 }
 
 static void exec_process_kill(startup_service *svc, const startup_action *act) {
@@ -1964,6 +2498,7 @@ static void exec_process_kill(startup_service *svc, const startup_action *act) {
         snprintf(msg, sizeof msg, "Refused to terminate protected system process \"%s\" (PID %u).",
                  act->name, act->pid);
         push_event(svc, STARTUP_EVENT_WARN, msg);
+        winkit_history_record("Startup", "startup", "End Process", msg, "", false);
         return;
     }
 
@@ -1973,6 +2508,7 @@ static void exec_process_kill(startup_service *svc, const startup_action *act) {
         format_win32_error(GetLastError(), err, sizeof err);
         snprintf(msg, sizeof msg, "Could not end \"%s\" (PID %u): %s", act->name, act->pid, err);
         push_event(svc, STARTUP_EVENT_ERROR, msg);
+        winkit_history_record("Startup", "startup", "End Process", msg, "", false);
         return;
     }
     BOOL ok = TerminateProcess(hp, 1);
@@ -1990,6 +2526,223 @@ static void exec_process_kill(startup_service *svc, const startup_action *act) {
         app_log_warn("%s", msg);
         push_event(svc, STARTUP_EVENT_ERROR, msg);
     }
+    winkit_history_record("Startup", "startup", "End Process", msg,
+                          "Restart the closed application if needed", ok != FALSE);
+}
+
+static void exec_process_kill_tree(startup_service *svc, const startup_action *act) {
+    char msg[256] = { 0 };
+    DWORD self_pid = GetCurrentProcessId();
+    if (act->pid == 0 || act->pid == 4 || act->pid == self_pid ||
+        startup_is_critical_process(act->pid, act->name)) {
+        snprintf(msg, sizeof msg, "Refused to terminate protected process tree \"%s\" (PID %u).",
+                 act->name, act->pid);
+        push_event(svc, STARTUP_EVENT_WARN, msg);
+        winkit_history_record("Startup", "startup", "Kill Process Tree", msg, "", false);
+        return;
+    }
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        char err[128];
+        format_win32_error(GetLastError(), err, sizeof err);
+        snprintf(msg, sizeof msg, "Could not snapshot process tree for \"%s\": %s", act->name, err);
+        push_event(svc, STARTUP_EVENT_ERROR, msg);
+        winkit_history_record("Startup", "startup", "Kill Process Tree", msg, "", false);
+        return;
+    }
+
+    startup_pid_node *nodes = NULL;
+    size_t node_count = 0, node_cap = 0;
+    PROCESSENTRY32W pe;
+    memset(&pe, 0, sizeof pe);
+    pe.dwSize = sizeof pe;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (node_count >= node_cap) {
+                size_t next_cap = node_cap ? node_cap * 2 : 256;
+                startup_pid_node *grown = realloc(nodes, next_cap * sizeof(startup_pid_node));
+                if (!grown) break;
+                nodes = grown;
+                node_cap = next_cap;
+            }
+            startup_pid_node *n = &nodes[node_count++];
+            memset(n, 0, sizeof *n);
+            n->pid = pe.th32ProcessID;
+            n->parent_pid = pe.th32ParentProcessID;
+            wide_to_utf8(pe.szExeFile, n->name, sizeof n->name);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    uint32_t *pids = node_count > 0 ? malloc(node_count * sizeof(uint32_t)) : NULL;
+    size_t kill_count = pids
+        ? startup_collect_descendant_pids(nodes, node_count, act->pid, self_pid, pids, node_count)
+        : 0;
+
+    if (kill_count == 0) {
+        free(pids);
+        free(nodes);
+        snprintf(msg, sizeof msg, "Process \"%s\" (PID %u) is protected or no longer running.",
+                 act->name, act->pid);
+        push_event(svc, STARTUP_EVENT_WARN, msg);
+        winkit_history_record("Startup", "startup", "Kill Process Tree", msg, "", false);
+        return;
+    }
+
+    size_t killed = 0;
+    size_t failed = 0;
+    DWORD last_err = ERROR_SUCCESS;
+    for (size_t i = 0; i < kill_count; ++i) {
+        uint32_t target_pid = pids[i];
+        if (target_pid == 0 || target_pid == 4 || target_pid == self_pid) continue;
+        HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, target_pid);
+        if (!hp) {
+            DWORD e = GetLastError();
+            if (e != ERROR_INVALID_PARAMETER) {
+                failed++;
+                last_err = e;
+            }
+            continue;
+        }
+        if (TerminateProcess(hp, 1)) {
+            killed++;
+        } else {
+            failed++;
+            last_err = GetLastError();
+        }
+        CloseHandle(hp);
+    }
+
+    free(pids);
+    free(nodes);
+
+    bool ok = (killed > 0 && failed == 0);
+    if (ok) {
+        snprintf(msg, sizeof msg, "Ended process tree for \"%s\" (PID %u, %zu process%s).",
+                 act->name, act->pid, killed, killed == 1 ? "" : "es");
+        app_log_info("%s", msg);
+        push_event(svc, STARTUP_EVENT_OK, msg);
+    } else if (killed > 0) {
+        snprintf(msg, sizeof msg, "Partially ended tree for \"%s\" (%zu ended, %zu failed).",
+                 act->name, killed, failed);
+        app_log_warn("%s", msg);
+        push_event(svc, STARTUP_EVENT_WARN, msg);
+    } else {
+        char err[128];
+        format_win32_error(last_err, err, sizeof err);
+        snprintf(msg, sizeof msg, "Could not end process tree for \"%s\" (PID %u): %s",
+                 act->name, act->pid, err);
+        app_log_warn("%s", msg);
+        push_event(svc, STARTUP_EVENT_ERROR, msg);
+    }
+    winkit_history_record("Startup", "startup", "Kill Process Tree", msg,
+                          "Restart the closed application if needed", ok);
+}
+
+static void exec_process_set_priority(startup_service *svc, const startup_action *act) {
+    char msg[256] = { 0 };
+    if (act->pid <= 4 || !startup_priority_class_is_allowed(act->priority_class)) {
+        snprintf(msg, sizeof msg, "Refused to set priority for \"%s\" (PID %u).", act->name, act->pid);
+        push_event(svc, STARTUP_EVENT_WARN, msg);
+        winkit_history_record("Startup", "startup", "Set Process Priority", msg, "", false);
+        return;
+    }
+
+    HANDLE hp = OpenProcess(PROCESS_SET_INFORMATION, FALSE, act->pid);
+    if (!hp) {
+        char err[128];
+        format_win32_error(GetLastError(), err, sizeof err);
+        snprintf(msg, sizeof msg, "Could not change priority for \"%s\" (PID %u): %s",
+                 act->name, act->pid, err);
+        push_event(svc, STARTUP_EVENT_ERROR, msg);
+        winkit_history_record("Startup", "startup", "Set Process Priority", msg, "", false);
+        return;
+    }
+
+    BOOL ok = SetPriorityClass(hp, (DWORD)act->priority_class);
+    DWORD err_code = ok ? 0 : GetLastError();
+    CloseHandle(hp);
+
+    if (ok) {
+        snprintf(msg, sizeof msg, "Set priority of \"%s\" (PID %u) to %s.",
+                 act->name, act->pid, startup_priority_class_label(act->priority_class));
+        app_log_info("%s", msg);
+        push_event(svc, STARTUP_EVENT_OK, msg);
+    } else {
+        char err[128];
+        format_win32_error(err_code, err, sizeof err);
+        snprintf(msg, sizeof msg, "Failed to set priority for \"%s\" (PID %u): %s",
+                 act->name, act->pid, err);
+        app_log_warn("%s", msg);
+        push_event(svc, STARTUP_EVENT_ERROR, msg);
+    }
+    winkit_history_record("Startup", "startup", "Set Process Priority", msg,
+                          "Reset priority to Normal in Startup & Services > Processes", ok != FALSE);
+}
+
+static void exec_process_set_affinity(startup_service *svc, const startup_action *act) {
+    char msg[256] = { 0 };
+    if (act->pid <= 4 || act->affinity_mask == 0) {
+        snprintf(msg, sizeof msg, "Invalid CPU affinity request for \"%s\" (PID %u).",
+                 act->name, act->pid);
+        push_event(svc, STARTUP_EVENT_WARN, msg);
+        winkit_history_record("Startup", "startup", "Set CPU Affinity", msg, "", false);
+        return;
+    }
+
+    HANDLE hp = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                            FALSE, act->pid);
+    if (!hp) {
+        char err[128];
+        format_win32_error(GetLastError(), err, sizeof err);
+        snprintf(msg, sizeof msg, "Could not change CPU affinity for \"%s\" (PID %u): %s",
+                 act->name, act->pid, err);
+        push_event(svc, STARTUP_EVENT_ERROR, msg);
+        winkit_history_record("Startup", "startup", "Set CPU Affinity", msg, "", false);
+        return;
+    }
+
+    DWORD_PTR cur_mask = 0, sys_mask = 0;
+    uint64_t valid_sys_mask = 0;
+    if (GetProcessAffinityMask(hp, &cur_mask, &sys_mask) && sys_mask != 0) {
+        valid_sys_mask = (uint64_t)sys_mask;
+    } else {
+        query_system_affinity_info(&valid_sys_mask, NULL);
+    }
+
+    if (!startup_affinity_mask_is_valid(act->affinity_mask, valid_sys_mask)) {
+        CloseHandle(hp);
+        snprintf(msg, sizeof msg,
+                 "Invalid CPU affinity mask (0x%llX) for \"%s\" (available: 0x%llX).",
+                 (unsigned long long)act->affinity_mask, act->name,
+                 (unsigned long long)valid_sys_mask);
+        push_event(svc, STARTUP_EVENT_ERROR, msg);
+        winkit_history_record("Startup", "startup", "Set CPU Affinity", msg, "", false);
+        return;
+    }
+
+    BOOL ok = SetProcessAffinityMask(hp, (DWORD_PTR)act->affinity_mask);
+    DWORD err_code = ok ? 0 : GetLastError();
+    CloseHandle(hp);
+
+    if (ok) {
+        char aff_buf[64];
+        startup_format_affinity_mask(act->affinity_mask, valid_sys_mask, aff_buf, sizeof aff_buf);
+        snprintf(msg, sizeof msg, "Set CPU affinity of \"%s\" (PID %u) to %s.",
+                 act->name, act->pid, aff_buf);
+        app_log_info("%s", msg);
+        push_event(svc, STARTUP_EVENT_OK, msg);
+    } else {
+        char err[128];
+        format_win32_error(err_code, err, sizeof err);
+        snprintf(msg, sizeof msg, "Failed to set CPU affinity for \"%s\" (PID %u): %s",
+                 act->name, act->pid, err);
+        app_log_warn("%s", msg);
+        push_event(svc, STARTUP_EVENT_ERROR, msg);
+    }
+    winkit_history_record("Startup", "startup", "Set CPU Affinity", msg,
+                          "Reset to All Cores in Startup & Services > Processes", ok != FALSE);
 }
 
 /* ---------------- Worker Thread ---------------- */
@@ -2088,6 +2841,25 @@ static DWORD WINAPI worker_thread_proc(LPVOID param) {
                 svc->scan_processes_req = true;
                 LeaveCriticalSection(&svc->mu);
                 break;
+            case ACT_PROC_KILL_TREE:
+                exec_process_kill_tree(svc, &act);
+                Sleep(150);
+                EnterCriticalSection(&svc->mu);
+                svc->scan_processes_req = true;
+                LeaveCriticalSection(&svc->mu);
+                break;
+            case ACT_PROC_SET_PRIORITY:
+                exec_process_set_priority(svc, &act);
+                EnterCriticalSection(&svc->mu);
+                svc->scan_processes_req = true;
+                LeaveCriticalSection(&svc->mu);
+                break;
+            case ACT_PROC_SET_AFFINITY:
+                exec_process_set_affinity(svc, &act);
+                EnterCriticalSection(&svc->mu);
+                svc->scan_processes_req = true;
+                LeaveCriticalSection(&svc->mu);
+                break;
             default:
                 break;
             }
@@ -2108,7 +2880,7 @@ static DWORD WINAPI worker_thread_proc(LPVOID param) {
             continue;
         }
         if (do_tasks) {
-            perform_scan_tasks(svc);
+            perform_scan_tasks(svc, &vc);
             continue;
         }
         if (do_processes) {
@@ -2132,6 +2904,7 @@ startup_service *startup_service_create(void) {
     if (!svc) return NULL;
     InitializeCriticalSection(&svc->mu);
     svc->is_admin = app_is_process_elevated();
+    query_system_affinity_info(&svc->system_affinity_mask, &svc->logical_cpu_count);
     startup_item_list_init(&svc->startups);
     sched_task_list_init(&svc->tasks);
     win_service_list_init(&svc->services);
@@ -2200,6 +2973,8 @@ void startup_service_get_status(startup_service *svc, startup_service_status *ou
     snprintf(out->processes_error, sizeof out->processes_error, "%s", svc->processes_error);
     out->total_cpu_percent = svc->total_cpu_percent;
     out->has_cpu_sample = svc->has_cpu_sample;
+    out->system_affinity_mask = svc->system_affinity_mask;
+    out->logical_cpu_count = svc->logical_cpu_count;
 
     out->action_busy = svc->action_busy;
     out->queued_actions = svc->action_count;
@@ -2472,6 +3247,44 @@ bool startup_service_terminate_process(startup_service *svc, uint32_t pid, const
     act.pid = pid;
     snprintf(act.name, sizeof act.name, "%s", (name && name[0]) ? name : "process");
     snprintf(act.label, sizeof act.label, "Ending %s (PID %u)", act.name, pid);
+    return enqueue_action(svc, &act);
+}
+
+bool startup_service_kill_process_tree(startup_service *svc, uint32_t pid, const char *name) {
+    if (!svc || pid <= 4) return false;
+    startup_action act;
+    memset(&act, 0, sizeof act);
+    act.kind = ACT_PROC_KILL_TREE;
+    act.pid = pid;
+    snprintf(act.name, sizeof act.name, "%s", (name && name[0]) ? name : "process");
+    snprintf(act.label, sizeof act.label, "Ending process tree %s (PID %u)", act.name, pid);
+    return enqueue_action(svc, &act);
+}
+
+bool startup_service_set_process_priority(startup_service *svc, uint32_t pid, const char *name,
+                                          uint32_t priority_class) {
+    if (!svc || pid <= 4 || !startup_priority_class_is_allowed(priority_class)) return false;
+    startup_action act;
+    memset(&act, 0, sizeof act);
+    act.kind = ACT_PROC_SET_PRIORITY;
+    act.pid = pid;
+    act.priority_class = priority_class;
+    snprintf(act.name, sizeof act.name, "%s", (name && name[0]) ? name : "process");
+    snprintf(act.label, sizeof act.label, "Setting %s priority to %s",
+             act.name, startup_priority_class_label(priority_class));
+    return enqueue_action(svc, &act);
+}
+
+bool startup_service_set_process_affinity(startup_service *svc, uint32_t pid, const char *name,
+                                          uint64_t affinity_mask) {
+    if (!svc || pid <= 4 || affinity_mask == 0) return false;
+    startup_action act;
+    memset(&act, 0, sizeof act);
+    act.kind = ACT_PROC_SET_AFFINITY;
+    act.pid = pid;
+    act.affinity_mask = affinity_mask;
+    snprintf(act.name, sizeof act.name, "%s", (name && name[0]) ? name : "process");
+    snprintf(act.label, sizeof act.label, "Updating CPU affinity for %s (PID %u)", act.name, pid);
     return enqueue_action(svc, &act);
 }
 

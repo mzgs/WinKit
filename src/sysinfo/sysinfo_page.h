@@ -18,6 +18,7 @@ typedef struct {
 
     bool live_monitoring;
     double last_sample_time;
+    bool oem_key_revealed;
 
     sysinfo_service_status status;
     uint64_t synced_generation;

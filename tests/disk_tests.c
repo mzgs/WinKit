@@ -1,5 +1,7 @@
 #include "disk_model.h"
 #include "disk_virus.h"
+#include "disk_smart.h"
+#include "disk_bench.h"
 #include "disk_service.h"
 #include "disk_page.h"
 #include "winkit_common.h"
@@ -565,6 +567,361 @@ static void test_live_disk_enumeration_readonly(void) {
     disk_inventory_free(&inv);
 }
 
+static void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void put_le48(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 6; ++i) p[i] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+}
+
+static void put_le64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[i] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+}
+
+static void put_ata_attr(uint8_t *tbl, size_t slot, uint8_t id, uint16_t flags,
+                         uint8_t cur, uint8_t worst, uint64_t raw) {
+    uint8_t *e = tbl + 2 + slot * 12;
+    e[0] = id;
+    put_le16(e + 1, flags);
+    e[3] = cur;
+    e[4] = worst;
+    put_le48(e + 5, raw);
+    e[11] = 0;
+}
+
+static void put_ata_thresh(uint8_t *tbl, size_t slot, uint8_t id, uint8_t thresh) {
+    uint8_t *e = tbl + 2 + slot * 12;
+    e[0] = id;
+    e[1] = thresh;
+}
+
+static void test_smart_nvme_parser_and_health(void) {
+    uint8_t log[512];
+    memset(log, 0, sizeof log);
+
+    disk_smart_info info;
+    memset(&info, 0, sizeof info);
+
+    /* Reject all-zero or truncated buffers */
+    CHECK(!disk_smart_parse_nvme_log(log, sizeof log, &info));
+    CHECK(!disk_smart_parse_nvme_log(log, 100, &info));
+
+    /* Build realistic healthy NVMe Log Page 0x02 */
+    log[0] = 0x00;                     /* Critical Warning: none */
+    put_le16(log + 1, 311u);           /* Composite Temp: 311 K = 38 C */
+    log[3] = 100u;                     /* Available Spare: 100% */
+    log[4] = 10u;                      /* Spare Threshold: 10% */
+    log[5] = 4u;                       /* Percentage Used: 4% -> 96% remaining */
+    put_le64(log + 32, 40000000ULL);   /* Data Units Read: 40M * 512000 = 20.48 TB */
+    put_le64(log + 48, 25000000ULL);   /* Data Units Written: 25M * 512000 = 12.80 TB */
+    put_le64(log + 112, 312ULL);       /* Power Cycles */
+    put_le64(log + 128, 1420ULL);      /* Power-On Hours */
+    put_le64(log + 144, 5ULL);         /* Unsafe Shutdowns */
+    put_le64(log + 160, 0ULL);         /* Media Errors */
+    put_le64(log + 176, 2ULL);         /* Error Log Entries */
+
+    info.disk_index = 0;
+    CHECK(disk_smart_parse_nvme_log(log, sizeof log, &info));
+    CHECK(info.supported);
+    CHECK(info.protocol == DISK_SMART_PROTO_NVME);
+    CHECK(info.status == DISK_SMART_HEALTHY);
+    CHECK(info.has_temp && info.temp_c == 38);
+    CHECK(info.has_spare && info.available_spare == 100);
+    CHECK(info.has_spare_threshold && info.spare_threshold == 10);
+    CHECK(info.has_wear && info.wear_percent == 4 && info.health_remaining == 96);
+    CHECK(info.bytes_read == 40000000ULL * 512000ULL);
+    CHECK(info.bytes_written == 25000000ULL * 512000ULL);
+    CHECK(info.power_cycles == 312ULL);
+    CHECK(info.power_on_hours == 1420ULL);
+    CHECK(info.unsafe_shutdowns == 5ULL);
+    CHECK(info.media_errors == 0ULL);
+
+    /* Caution: wear >= 80% */
+    log[5] = 84u;
+    CHECK(disk_smart_parse_nvme_log(log, sizeof log, &info));
+    CHECK(info.status == DISK_SMART_CAUTION);
+    CHECK(info.health_remaining == 16);
+
+    /* Caution: high temp >= 65C */
+    log[5] = 10u;
+    put_le16(log + 1, 340u); /* 67 C */
+    CHECK(disk_smart_parse_nvme_log(log, sizeof log, &info));
+    CHECK(info.status == DISK_SMART_CAUTION);
+    CHECK(info.temp_c == 67);
+
+    /* Caution: media errors > 0 */
+    put_le16(log + 1, 310u);
+    put_le64(log + 160, 3ULL);
+    CHECK(disk_smart_parse_nvme_log(log, sizeof log, &info));
+    CHECK(info.status == DISK_SMART_CAUTION);
+    put_le64(log + 160, 0ULL);
+
+    /* Critical: wear >= 95% */
+    log[5] = 96u;
+    CHECK(disk_smart_parse_nvme_log(log, sizeof log, &info));
+    CHECK(info.status == DISK_SMART_CRITICAL);
+    CHECK(info.health_remaining == 4);
+
+    /* Critical: critical warning flags */
+    log[5] = 10u;
+    log[0] = 0x05u; /* Spare below threshold + Reliability degraded */
+    CHECK(disk_smart_parse_nvme_log(log, sizeof log, &info));
+    CHECK(info.status == DISK_SMART_CRITICAL);
+    char warn_str[128];
+    disk_smart_format_nvme_warnings(0x05u, warn_str, sizeof warn_str);
+    CHECK(strstr(warn_str, "Spare") != NULL && strstr(warn_str, "Reliability") != NULL);
+}
+
+static void test_smart_ata_parser_and_health(void) {
+    uint8_t attrs[512];
+    uint8_t thresh[512];
+    memset(attrs, 0, sizeof attrs);
+    memset(thresh, 0, sizeof thresh);
+
+    disk_smart_info info;
+    memset(&info, 0, sizeof info);
+
+    /* Empty table with no failure prediction fails parsing */
+    CHECK(!disk_smart_parse_ata_attributes(attrs, sizeof attrs, thresh, sizeof thresh, false, &info));
+
+    /* Populate realistic healthy SATA SSD attribute table */
+    put_ata_attr(attrs, 0, 0x05, 0x0033, 100, 100, 0ULL);
+    put_ata_attr(attrs, 1, 0x09, 0x0032, 98,  98,  (0x1234ULL << 32) | 2150ULL); /* test upper 16-bit noise masking */
+    put_ata_attr(attrs, 2, 0x0C, 0x0032, 99,  99,  410ULL);
+    put_ata_attr(attrs, 3, 0xC2, 0x0022, 66,  55,  0x003200140022ULL); /* low byte = 0x22 = 34 C */
+    put_ata_attr(attrs, 4, 0xC5, 0x0012, 100, 100, 0ULL);
+    put_ata_attr(attrs, 5, 0xC6, 0x0010, 100, 100, 0ULL);
+    put_ata_attr(attrs, 6, 0xE7, 0x0013, 92,  92,  8ULL);             /* 92% life left -> 8% wear */
+    put_ata_attr(attrs, 7, 0xF1, 0x0032, 99,  99,  2000000000ULL);    /* 2B LBAs * 512 = ~1 TB */
+
+    put_ata_thresh(thresh, 0, 0x05, 10);
+    put_ata_thresh(thresh, 1, 0xE7, 10);
+
+    CHECK(disk_smart_parse_ata_attributes(attrs, sizeof attrs, thresh, sizeof thresh, false, &info));
+    CHECK(info.supported);
+    CHECK(info.protocol == DISK_SMART_PROTO_ATA);
+    CHECK(info.status == DISK_SMART_HEALTHY);
+    CHECK(info.attr_count == 8);
+    CHECK(info.has_reallocated && info.reallocated_sectors == 0);
+    CHECK(info.has_power_on_hours && info.power_on_hours == 2150ULL);
+    CHECK(info.has_power_cycles && info.power_cycles == 410ULL);
+    CHECK(info.has_temp && info.temp_c == 34);
+    CHECK(info.has_pending && info.pending_sectors == 0);
+    CHECK(info.has_uncorrectable && info.uncorrectable_sectors == 0);
+    CHECK(info.has_wear && info.health_remaining == 92 && info.wear_percent == 8);
+    CHECK(info.has_bytes_written && info.bytes_written == 2000000000ULL * 512ULL);
+
+    /* Caution: pending sectors > 0 */
+    put_ata_attr(attrs, 4, 0xC5, 0x0012, 100, 100, 4ULL);
+    CHECK(disk_smart_parse_ata_attributes(attrs, sizeof attrs, thresh, sizeof thresh, false, &info));
+    CHECK(info.status == DISK_SMART_CAUTION);
+    CHECK(info.pending_sectors == 4ULL);
+
+    /* Caution: reallocated sectors > 0 */
+    put_ata_attr(attrs, 4, 0xC5, 0x0012, 100, 100, 0ULL);
+    put_ata_attr(attrs, 0, 0x05, 0x0033, 99, 99, 12ULL);
+    CHECK(disk_smart_parse_ata_attributes(attrs, sizeof attrs, thresh, sizeof thresh, false, &info));
+    CHECK(info.status == DISK_SMART_CAUTION);
+    CHECK(info.reallocated_sectors == 12ULL);
+
+    /* Critical: PredictFailure == true */
+    put_ata_attr(attrs, 0, 0x05, 0x0033, 100, 100, 0ULL);
+    CHECK(disk_smart_parse_ata_attributes(attrs, sizeof attrs, thresh, sizeof thresh, true, &info));
+    CHECK(info.status == DISK_SMART_CRITICAL);
+
+    /* Critical: pre-fail attribute drops to threshold (0xE7 current=10 <= thresh=10) */
+    put_ata_attr(attrs, 6, 0xE7, 0x0013, 10, 10, 90ULL);
+    CHECK(disk_smart_parse_ata_attributes(attrs, sizeof attrs, thresh, sizeof thresh, false, &info));
+    CHECK(info.status == DISK_SMART_CRITICAL);
+
+    /* Unavailable classification when unsupported */
+    memset(&info, 0, sizeof info);
+    info.supported = false;
+    CHECK(disk_smart_classify_health(&info) == DISK_SMART_UNAVAILABLE);
+
+    /* Fallback 0xE8 Endurance Remaining with current=0 and raw=95 (Apple / OEM SMART style) */
+    memset(attrs, 0, sizeof attrs);
+    put_ata_attr(attrs, 0, 0xE8, 0x0000, 0, 0, 95ULL);
+    put_ata_attr(attrs, 1, 0xBE, 0x0000, 0, 0, 41ULL);
+    CHECK(disk_smart_parse_ata_attributes(attrs, sizeof attrs, NULL, 0, false, &info));
+    CHECK(info.status == DISK_SMART_HEALTHY);
+    CHECK(info.has_wear && info.health_remaining == 95 && info.wear_percent == 5);
+    CHECK(info.has_temp && info.temp_c == 41);
+}
+
+static int count_dir_entries(const char *dir) {
+    char pattern[544];
+    snprintf(pattern, sizeof pattern, "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE hf = FindFirstFileA(pattern, &fd);
+    int count = 0;
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+            count++;
+        } while (FindNextFileA(hf, &fd));
+        FindClose(hf);
+    }
+    return count;
+}
+
+static void test_benchmark_math_and_sandbox(void) {
+    /* Pure benchmark math checks */
+    CHECK(disk_bench_preset_bytes(DISK_BENCH_SIZE_64MB) == 64ULL * 1024ULL * 1024ULL);
+    CHECK(disk_bench_preset_bytes(DISK_BENCH_SIZE_128MB) == 128ULL * 1024ULL * 1024ULL);
+    CHECK(disk_bench_preset_bytes(DISK_BENCH_SIZE_256MB) == 256ULL * 1024ULL * 1024ULL);
+
+    double mbps = disk_bench_calc_mbps(128ULL * 1024ULL * 1024ULL, 0.5);
+    CHECK(mbps > 255.9 && mbps < 256.1);
+    CHECK(disk_bench_calc_mbps(1024, 0.0) == 0.0);
+    CHECK(disk_bench_calc_mbps(1024, -1.0) == 0.0);
+
+    double iops = disk_bench_calc_iops(2000, 0.25);
+    CHECK(iops > 7999.9 && iops < 8000.1);
+    CHECK(disk_bench_calc_iops(100, 0.0) == 0.0);
+
+    CHECK(strstr(disk_bench_classify_tier(4500.0, 20000.0), "Gen4") != NULL);
+    CHECK(strstr(disk_bench_classify_tier(520.0, 8000.0), "SATA") != NULL);
+    CHECK(strstr(disk_bench_classify_tier(20.0, 500.0), "USB 2.0") != NULL);
+
+    /* Sandbox end-to-end unbuffered benchmark on a small 256 KiB temp file */
+    char temp_base[MAX_PATH] = { 0 };
+    DWORD n = GetTempPathA(sizeof temp_base, temp_base);
+    CHECK(n > 0 && n < sizeof temp_base);
+
+    char sandbox[512];
+    snprintf(sandbox, sizeof sandbox, "%swinkit_bench_test_%d", temp_base, (int)_getpid());
+    CHECK(_mkdir(sandbox) == 0);
+
+    disk_bench_result res;
+    CHECK(disk_bench_run_in_dir(sandbox, 256ULL * 1024ULL, false, NULL, NULL, NULL, &res));
+    CHECK(res.completed && !res.cancelled);
+    CHECK(res.seq_write_mbps > 0.0);
+    CHECK(res.seq_read_mbps > 0.0);
+    CHECK(res.rand4k_read_iops > 0.0 && res.rand4k_read_mbps > 0.0);
+    CHECK(res.rand4k_write_iops > 0.0 && res.rand4k_write_mbps > 0.0);
+    CHECK(res.summary[0] != '\0');
+    CHECK(count_dir_entries(sandbox) == 0);
+
+    /* Cancellation cleans up temp file cleanly */
+    volatile bool cancel = true;
+    CHECK(!disk_bench_run_in_dir(sandbox, 256ULL * 1024ULL, false, &cancel, NULL, NULL, &res));
+    CHECK(res.cancelled && !res.completed);
+    CHECK(count_dir_entries(sandbox) == 0);
+
+    _rmdir(sandbox);
+}
+
+static void hook_corrupt_blackhole(const char *test_dir, void *user) {
+    (void)user;
+    char path[600];
+    snprintf(path, sizeof path, "%s\\chunk_00000.bin", test_dir);
+    FILE *f = fopen(path, "r+b");
+    if (f) {
+        uint8_t zeros[8192];
+        memset(zeros, 0, sizeof zeros);
+        fseek(f, 0, SEEK_SET);
+        fwrite(zeros, 1, sizeof zeros, f);
+        fflush(f);
+        fclose(f);
+    }
+}
+
+static void hook_simulate_wraparound(const char *test_dir, void *user) {
+    (void)user;
+    /* Copy the 4 KiB tagged page from chunk_00001.bin (offset 1 MiB) onto byte 0 of chunk_00000.bin */
+    char p0[600], p1[600];
+    snprintf(p0, sizeof p0, "%s\\chunk_00000.bin", test_dir);
+    snprintf(p1, sizeof p1, "%s\\chunk_00001.bin", test_dir);
+    FILE *f1 = fopen(p1, "rb");
+    if (!f1) return;
+    uint8_t page[4096];
+    size_t got = fread(page, 1, sizeof page, f1);
+    fclose(f1);
+    if (got != sizeof page) return;
+
+    FILE *f0 = fopen(p0, "r+b");
+    if (f0) {
+        fseek(f0, 0, SEEK_SET);
+        fwrite(page, 1, sizeof page, f0);
+        fflush(f0);
+        fclose(f0);
+    }
+}
+
+static void test_usb_capacity_tester_sandbox(void) {
+    /* 1. Pure block tagger & verifier unit tests */
+    uint8_t blk[4096];
+    uint64_t found_off = 0;
+    const uint64_t nlo = 0x1122334455667788ULL;
+    const uint64_t nhi = 0xAABBCCDDEEFF0011ULL;
+
+    disk_usb_fill_tagged_block(blk, sizeof blk, nlo, nhi, 4096ULL * 100ULL);
+    CHECK(disk_usb_verify_tagged_block(blk, sizeof blk, nlo, nhi, 4096ULL * 100ULL, &found_off) == DISK_USB_BLOCK_OK);
+
+    /* Wrap-around: valid tag + matching session nonce, but wrong logical offset */
+    CHECK(disk_usb_verify_tagged_block(blk, sizeof blk, nlo, nhi, 0ULL, &found_off) == DISK_USB_BLOCK_WRAPPED);
+    CHECK(found_off == 4096ULL * 100ULL);
+
+    /* Wrong nonce -> corrupted */
+    CHECK(disk_usb_verify_tagged_block(blk, sizeof blk, nlo ^ 1ULL, nhi, 4096ULL * 100ULL, &found_off) == DISK_USB_BLOCK_CORRUPTED);
+
+    /* Single-bit flip in payload -> corrupted */
+    blk[512] ^= 0x01u;
+    CHECK(disk_usb_verify_tagged_block(blk, sizeof blk, nlo, nhi, 4096ULL * 100ULL, &found_off) == DISK_USB_BLOCK_CORRUPTED);
+
+    /* 2. End-to-end bounded genuine capacity test */
+    char temp_base[MAX_PATH] = { 0 };
+    DWORD n = GetTempPathA(sizeof temp_base, temp_base);
+    CHECK(n > 0 && n < sizeof temp_base);
+
+    char sandbox[512];
+    snprintf(sandbox, sizeof sandbox, "%swinkit_usb_cap_test_%d", temp_base, (int)_getpid());
+    CHECK(_mkdir(sandbox) == 0);
+
+    const uint64_t test_bytes = 2ULL * 1024ULL * 1024ULL; /* 2 MiB (two 1 MiB Quick chunks) */
+    disk_usb_test_result res;
+    CHECK(disk_usb_capacity_test_bounded(sandbox, test_bytes, DISK_USB_TEST_FULL, NULL, NULL, NULL, &res));
+    CHECK(res.verdict == DISK_USB_VERDICT_GENUINE);
+    CHECK(res.verified_bytes == test_bytes);
+    CHECK(res.corrupted_bytes == 0);
+    CHECK(res.wrapped_bytes == 0);
+    CHECK(res.avg_write_mbps > 0.0 && res.avg_read_mbps > 0.0);
+    CHECK(count_dir_entries(sandbox) == 0);
+
+    /* 3. End-to-end simulated black-hole / corruption detection */
+    CHECK(disk_usb_capacity_test_bounded_ex(sandbox, test_bytes, DISK_USB_TEST_QUICK, false,
+                                            NULL, NULL, NULL,
+                                            hook_corrupt_blackhole, NULL, &res));
+    CHECK(res.verdict == DISK_USB_VERDICT_FAKE_OR_FAULTY);
+    CHECK(res.corrupted_bytes == 8192ULL);
+    CHECK(res.wrapped_bytes == 0);
+    CHECK(res.verified_bytes == test_bytes - 8192ULL);
+    CHECK(res.has_first_bad_offset && res.first_bad_offset == 0);
+    CHECK(count_dir_entries(sandbox) == 0);
+
+    /* 4. End-to-end simulated controller wrap-around counterfeit detection */
+    CHECK(disk_usb_capacity_test_bounded_ex(sandbox, test_bytes, DISK_USB_TEST_QUICK, false,
+                                            NULL, NULL, NULL,
+                                            hook_simulate_wraparound, NULL, &res));
+    CHECK(res.verdict == DISK_USB_VERDICT_FAKE_OR_FAULTY);
+    CHECK(res.wrapped_bytes == 4096ULL);
+    CHECK(res.corrupted_bytes == 0);
+    CHECK(res.has_first_bad_offset && res.first_bad_offset == 0);
+    CHECK(res.has_wrap_target_offset && res.wrap_target_offset == 1024ULL * 1024ULL);
+    CHECK(count_dir_entries(sandbox) == 0);
+
+    /* 5. Cancellation cleans up temp folder completely */
+    volatile bool cancel = true;
+    CHECK(!disk_usb_capacity_test_bounded(sandbox, test_bytes, DISK_USB_TEST_QUICK, &cancel, NULL, NULL, &res));
+    CHECK(res.verdict == DISK_USB_VERDICT_CANCELLED);
+    CHECK(count_dir_entries(sandbox) == 0);
+
+    _rmdir(sandbox);
+}
+
 static void test_disk_page_headless_render(void) {
     disk_page_state page;
     disk_page_init(&page, true);
@@ -664,6 +1021,48 @@ static void test_disk_page_headless_render(void) {
 
     page.wipe_selected_disk_index = 2;
     snprintf(page.wipe_selected_volume, sizeof page.wipe_selected_volume, "E:\\");
+    page.smart_selected_disk_index = 0;
+    snprintf(page.bench_selected_volume, sizeof page.bench_selected_volume, "C:\\");
+    snprintf(page.usb_test_selected_volume, sizeof page.usb_test_selected_volume, "E:\\");
+
+    /* Seed sample NVMe & ATA S.M.A.R.T. telemetry for headless rendering */
+    page.status.smart_loaded = true;
+    page.smart_count = 2;
+    memset(&page.smart_items[0], 0, sizeof page.smart_items[0]);
+    page.smart_items[0].disk_index = 0;
+    page.smart_items[0].supported = true;
+    page.smart_items[0].protocol = DISK_SMART_PROTO_NVME;
+    page.smart_items[0].has_temp = true;
+    page.smart_items[0].temp_c = 39;
+    page.smart_items[0].has_wear = true;
+    page.smart_items[0].wear_percent = 3;
+    page.smart_items[0].health_remaining = 97;
+    page.smart_items[0].has_spare = true;
+    page.smart_items[0].available_spare = 100;
+    page.smart_items[0].has_spare_threshold = true;
+    page.smart_items[0].spare_threshold = 10;
+    page.smart_items[0].has_bytes_written = true;
+    page.smart_items[0].bytes_written = 14ULL * 1000ULL * 1000ULL * 1000ULL * 1000ULL;
+    page.smart_items[0].has_bytes_read = true;
+    page.smart_items[0].bytes_read = 21ULL * 1000ULL * 1000ULL * 1000ULL * 1000ULL;
+    page.smart_items[0].has_power_on_hours = true;
+    page.smart_items[0].power_on_hours = 1420;
+    page.smart_items[0].has_power_cycles = true;
+    page.smart_items[0].power_cycles = 312;
+    page.smart_items[0].has_unsafe_shutdowns = true;
+    page.smart_items[0].unsafe_shutdowns = 4;
+    page.smart_items[0].has_media_errors = true;
+    page.smart_items[0].media_errors = 0;
+    disk_smart_classify_health(&page.smart_items[0]);
+
+    {
+        uint8_t ata_raw[512] = { 0 };
+        put_ata_attr(ata_raw, 0, 0x05, 0x0033, 100, 100, 2ULL);
+        put_ata_attr(ata_raw, 1, 0x09, 0x0032, 95, 95, 5120ULL);
+        put_ata_attr(ata_raw, 2, 0xC2, 0x0022, 60, 52, 41ULL);
+        page.smart_items[1].disk_index = 1;
+        disk_smart_parse_ata_attributes(ata_raw, sizeof ata_raw, NULL, 0, false, &page.smart_items[1]);
+    }
 
     cui_ctx *ui = cui_create(NULL);
     CHECK(ui != NULL);
@@ -768,6 +1167,85 @@ static void test_disk_page_headless_render(void) {
             disk_page_draw(&page, ui, NULL, narrow);
             cui_end_frame(ui);
             page.status.wipe_active = false;
+
+            /* Health & Tests tab: S.M.A.R.T. NVMe + ATA views */
+            page.active_tab = DISK_TAB_HEALTH;
+            page.health_subview = DISK_HEALTH_VIEW_SMART;
+            page.smart_selected_disk_index = 0;
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            disk_page_draw(&page, ui, NULL, narrow);
+            cui_end_frame(ui);
+
+            page.smart_selected_disk_index = 1;
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            disk_page_draw(&page, ui, NULL, narrow);
+            cui_end_frame(ui);
+
+            /* Health & Tests tab: Speed Benchmark running + completed result */
+            page.health_subview = DISK_HEALTH_VIEW_BENCH;
+            page.status.bench_active = true;
+            snprintf(page.status.bench_target, sizeof page.status.bench_target, "C:\\");
+            snprintf(page.status.bench_phase, sizeof page.status.bench_phase, "Sequential Read…");
+            page.status.bench_progress = 0.55f;
+            page.status.bench_live_mbps = 3420.5;
+            CHECK(disk_page_sidebar_badge(&page) != NULL);
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            disk_page_draw(&page, ui, NULL, narrow);
+            cui_end_frame(ui);
+            page.status.bench_active = false;
+
+            page.has_bench_result = true;
+            memset(&page.bench_result, 0, sizeof page.bench_result);
+            page.bench_result.completed = true;
+            page.bench_result.unbuffered = true;
+            snprintf(page.bench_result.volume_root, sizeof page.bench_result.volume_root, "C:\\");
+            page.bench_result.test_size_bytes = 128ULL * 1024ULL * 1024ULL;
+            page.bench_result.seq_read_mbps = 3510.2;
+            page.bench_result.seq_write_mbps = 2890.4;
+            page.bench_result.rand4k_read_mbps = 68.4;
+            page.bench_result.rand4k_read_iops = 17510.0;
+            page.bench_result.rand4k_write_mbps = 152.0;
+            page.bench_result.rand4k_write_iops = 38912.0;
+            page.bench_result.elapsed_seconds = 3.8;
+            snprintf(page.bench_result.tier_label, sizeof page.bench_result.tier_label, "NVMe PCIe Gen4/5 Class");
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            disk_page_draw(&page, ui, NULL, narrow);
+            cui_end_frame(ui);
+
+            /* Health & Tests tab: Fake USB Tester active + Fake verdict */
+            page.health_subview = DISK_HEALTH_VIEW_USB;
+            page.status.usb_test_active = true;
+            snprintf(page.status.usb_test_target, sizeof page.status.usb_test_target, "E:\\");
+            snprintf(page.status.usb_test_phase, sizeof page.status.usb_test_phase, "Phase 2/2: Verifying written data integrity…");
+            page.status.usb_test_progress = 0.72f;
+            page.status.usb_test_bytes_done = 180ULL * 1024ULL * 1024ULL;
+            page.status.usb_test_bytes_total = 256ULL * 1024ULL * 1024ULL;
+            page.status.usb_test_speed_bps = 95.0 * 1024.0 * 1024.0;
+            page.status.usb_test_eta_seconds = 4.0;
+            CHECK(disk_page_sidebar_badge(&page) != NULL);
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            disk_page_draw(&page, ui, NULL, narrow);
+            cui_end_frame(ui);
+            page.status.usb_test_active = false;
+
+            page.has_usb_test_result = true;
+            memset(&page.usb_test_result, 0, sizeof page.usb_test_result);
+            page.usb_test_result.verdict = DISK_USB_VERDICT_FAKE_OR_FAULTY;
+            page.usb_test_result.mode = DISK_USB_TEST_FULL;
+            snprintf(page.usb_test_result.volume_root, sizeof page.usb_test_result.volume_root, "E:\\");
+            page.usb_test_result.verified_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+            page.usb_test_result.wrapped_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+            page.usb_test_result.avg_write_mbps = 18.4;
+            page.usb_test_result.avg_read_mbps = 42.1;
+            page.usb_test_result.has_first_bad_offset = true;
+            page.usb_test_result.first_bad_offset = 0;
+            page.usb_test_result.has_wrap_target_offset = true;
+            page.usb_test_result.wrap_target_offset = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+            snprintf(page.usb_test_result.summary, sizeof page.usb_test_result.summary,
+                     "Counterfeit / Wrapped Storage Detected on E:\\!");
+            cui_begin_frame(ui, 1.0f / 60.0f);
+            disk_page_draw(&page, ui, NULL, narrow);
+            cui_end_frame(ui);
         }
     }
 
@@ -783,6 +1261,10 @@ int main(void) {
     test_sandbox_raw_overwrite_and_verify();
     test_sandbox_free_space_shred();
     test_usb_virus_rules_and_sandbox_clean();
+    test_smart_nvme_parser_and_health();
+    test_smart_ata_parser_and_health();
+    test_benchmark_math_and_sandbox();
+    test_usb_capacity_tester_sandbox();
     test_live_disk_enumeration_readonly();
     test_disk_page_headless_render();
 

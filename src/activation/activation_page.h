@@ -22,6 +22,7 @@ typedef struct {
 
     /* Genuine product key entry */
     bool key_panel_open;
+    bool oem_key_revealed;
     char product_key[40];
     char product_key_error[160];
 

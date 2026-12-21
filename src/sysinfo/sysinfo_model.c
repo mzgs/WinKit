@@ -264,6 +264,111 @@ const char *sysinfo_secure_boot_text(int state) {
     return "Unavailable";
 }
 
+void sysinfo_mask_product_key(const char *key, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!key || !key[0]) return;
+    size_t len = strlen(key);
+    if (len >= 5) {
+        snprintf(out, cap, "XXXXX-XXXXX-XXXXX-XXXXX-%s", key + (len - 5));
+    } else {
+        snprintf(out, cap, "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX");
+    }
+}
+
+void sysinfo_format_battery_chemistry(const char *raw_chem, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!raw_chem || !raw_chem[0]) return;
+
+    char clean[24];
+    size_t n = 0;
+    for (size_t i = 0; raw_chem[i] && n + 1 < sizeof clean; ++i) {
+        unsigned char c = (unsigned char)raw_chem[i];
+        if (c >= 0x20 && c <= 0x7E) clean[n++] = (char)c;
+    }
+    clean[n] = '\0';
+    sysinfo_trim_spaces(clean);
+    if (!clean[0]) return;
+
+    if (winkit_str_eq_ci(clean, "LION") || winkit_str_eq_ci(clean, "LI-I")) {
+        snprintf(out, cap, "Li-Ion");
+    } else if (winkit_str_eq_ci(clean, "LIPO") || winkit_str_eq_ci(clean, "LIP") ||
+               winkit_str_eq_ci(clean, "LI-P")) {
+        snprintf(out, cap, "Li-Po");
+    } else if (winkit_str_eq_ci(clean, "PBAC")) {
+        snprintf(out, cap, "Lead-Acid");
+    } else if (winkit_str_eq_ci(clean, "NICD")) {
+        snprintf(out, cap, "NiCd");
+    } else if (winkit_str_eq_ci(clean, "NIMH")) {
+        snprintf(out, cap, "NiMH");
+    } else if (winkit_str_eq_ci(clean, "NIZN")) {
+        snprintf(out, cap, "NiZn");
+    } else if (winkit_str_eq_ci(clean, "RAM")) {
+        snprintf(out, cap, "Alkaline");
+    } else {
+        snprintf(out, cap, "%s", clean);
+    }
+}
+
+void sysinfo_compute_battery_health(sysinfo_power *pwr) {
+    if (!pwr) return;
+    if (pwr->design_capacity_mwh == 0 || pwr->full_charge_capacity_mwh == 0) {
+        pwr->has_battery_health = false;
+        pwr->health_percent = 0.0f;
+        pwr->wear_percent = 0.0f;
+        return;
+    }
+    double health = (double)pwr->full_charge_capacity_mwh * 100.0 / (double)pwr->design_capacity_mwh;
+    if (health < 0.0) health = 0.0;
+    if (health > 100.0) health = 100.0;
+    pwr->health_percent = (float)health;
+    pwr->wear_percent = (float)(100.0 - health);
+    if (pwr->wear_percent < 0.0f) pwr->wear_percent = 0.0f;
+    pwr->has_battery_health = true;
+}
+
+static void format_u32_grouped(uint32_t v, char *out, size_t cap) {
+    char raw[16];
+    int n = snprintf(raw, sizeof raw, "%u", (unsigned)v);
+    if (n <= 0 || !out || cap == 0) {
+        if (out && cap > 0) out[0] = '\0';
+        return;
+    }
+    size_t len = (size_t)n;
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 1 < cap; ++i) {
+        if (i > 0 && ((len - i) % 3) == 0 && o + 2 < cap) {
+            out[o++] = ',';
+        }
+        out[o++] = raw[i];
+    }
+    out[o] = '\0';
+}
+
+void sysinfo_format_battery_capacity_mwh(uint32_t mwh, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (mwh == 0) {
+        snprintf(out, cap, "—");
+    } else if (mwh >= 1000u) {
+        char grouped[20];
+        format_u32_grouped(mwh, grouped, sizeof grouped);
+        snprintf(out, cap, "%.1f Wh (%s mWh)", (double)mwh / 1000.0, grouped);
+    } else {
+        snprintf(out, cap, "%u mWh", (unsigned)mwh);
+    }
+}
+
+void sysinfo_format_battery_health_text(const sysinfo_power *pwr, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!pwr || !pwr->has_battery_health) {
+        snprintf(out, cap, "—");
+        return;
+    }
+    snprintf(out, cap, "%.1f%% health (%.1f%% wear)",
+             (double)pwr->health_percent, (double)pwr->wear_percent);
+}
+
 bool sysinfo_is_valid_temp_c(float temp_c) {
     return temp_c >= 5.0f && temp_c <= 130.0f;
 }
@@ -692,6 +797,59 @@ static const char *or_dash(const char *s) {
     return (s && s[0]) ? s : "—";
 }
 
+static void sb_append_raw(str_builder *sb, const char *s, size_t len) {
+    if (sb->oom || !s || len == 0) return;
+    size_t req = sb->len + len + 1;
+    if (req > sb->cap) {
+        size_t next = sb->cap ? sb->cap * 2 : 2048;
+        while (next < req) next *= 2;
+        char *grown = realloc(sb->data, next);
+        if (!grown) {
+            sb->oom = true;
+            return;
+        }
+        sb->data = grown;
+        sb->cap = next;
+    }
+    memcpy(sb->data + sb->len, s, len);
+    sb->len += len;
+    sb->data[sb->len] = '\0';
+}
+
+static void sb_append_md_cell(str_builder *sb, const char *s) {
+    if (!s || !s[0]) {
+        sb_append_raw(sb, "—", strlen("—"));
+        return;
+    }
+    for (const char *p = s; *p; ++p) {
+        if (*p == '|') {
+            sb_append_raw(sb, "\\|", 2);
+        } else if (*p == '\r' || *p == '\n') {
+            sb_append_raw(sb, " ", 1);
+        } else {
+            sb_append_raw(sb, p, 1);
+        }
+    }
+}
+
+static void sb_append_html(str_builder *sb, const char *s) {
+    if (!s || !s[0]) return;
+    for (const char *p = s; *p; ++p) {
+        switch (*p) {
+        case '&':  sb_append_raw(sb, "&amp;", 5);  break;
+        case '<':  sb_append_raw(sb, "&lt;", 4);   break;
+        case '>':  sb_append_raw(sb, "&gt;", 4);   break;
+        case '"':  sb_append_raw(sb, "&quot;", 6); break;
+        case '\'': sb_append_raw(sb, "&#39;", 5);  break;
+        default:   sb_append_raw(sb, p, 1);        break;
+        }
+    }
+}
+
+static void sb_append_html_or_dash(str_builder *sb, const char *s) {
+    sb_append_html(sb, or_dash(s));
+}
+
 char *sysinfo_format_summary_text(const sysinfo_snapshot *snap, const sysinfo_telemetry *tel) {
     if (!snap) return NULL;
     str_builder sb = { 0 };
@@ -807,6 +965,11 @@ char *sysinfo_format_full_report_text(const sysinfo_snapshot *snap, const sysinf
     sb_appendf(&sb, "  Firmware:       %s\n", or_dash(snap->os.firmware_type));
     sb_appendf(&sb, "  Secure Boot:    %s\n", sysinfo_secure_boot_text(snap->os.secure_boot_state));
     sb_appendf(&sb, "  TPM:            %s\n", or_dash(snap->os.tpm_version));
+    if (snap->os.has_oem_key && snap->os.oem_product_key[0]) {
+        char masked_key[36];
+        sysinfo_mask_product_key(snap->os.oem_product_key, masked_key, sizeof masked_key);
+        sb_appendf(&sb, "  OEM Key (ACPI): %s\n", masked_key);
+    }
     uint64_t up = (tel && tel->valid) ? tel->uptime_seconds : snap->os.uptime_seconds;
     sysinfo_format_uptime(up, buf1, sizeof buf1);
     sb_appendf(&sb, "  Uptime:         %s\n", buf1);
@@ -942,7 +1105,25 @@ char *sysinfo_format_full_report_text(const sysinfo_snapshot *snap, const sysinf
     sb_appendf(&sb, "  Power Plan:     %s\n", or_dash(snap->power.power_plan));
     sb_appendf(&sb, "  Power Source:   %s\n", snap->power.on_ac_power ? "AC Power" : "Battery");
     if (snap->power.has_battery && snap->power.battery_percent >= 0) {
-        sb_appendf(&sb, "  Battery:        %d%% (%s)\n", snap->power.battery_percent, or_dash(snap->power.status_text));
+        int bp = (tel && tel->valid && tel->battery_percent >= 0) ? tel->battery_percent : snap->power.battery_percent;
+        sb_appendf(&sb, "  Battery:        %d%% (%s)\n", bp, or_dash(snap->power.status_text));
+    }
+    if (snap->power.has_battery_health) {
+        if (snap->power.battery_name[0]) {
+            sb_appendf(&sb, "  Battery Name:   %s\n", snap->power.battery_name);
+        }
+        if (snap->power.battery_chemistry[0]) {
+            sb_appendf(&sb, "  Chemistry:      %s\n", snap->power.battery_chemistry);
+        }
+        sysinfo_format_battery_capacity_mwh(snap->power.design_capacity_mwh, buf1, sizeof buf1);
+        sysinfo_format_battery_capacity_mwh(snap->power.full_charge_capacity_mwh, buf2, sizeof buf2);
+        sb_appendf(&sb, "  Design Cap:     %s\n", buf1);
+        sb_appendf(&sb, "  Full Charge:    %s\n", buf2);
+        sb_appendf(&sb, "  Battery Health: %.1f%% (%.1f%% wear)\n",
+                   (double)snap->power.health_percent, (double)snap->power.wear_percent);
+        if (snap->power.cycle_count > 0) {
+            sb_appendf(&sb, "  Cycle Count:    %u\n", (unsigned)snap->power.cycle_count);
+        }
     }
 
     if (sb.oom) {
@@ -968,6 +1149,11 @@ char *sysinfo_format_full_report_markdown(const sysinfo_snapshot *snap, const sy
     sb_appendf(&sb, "| Boot & Security | %s · Secure Boot: %s · TPM: %s |\n",
                or_dash(snap->os.firmware_type), sysinfo_secure_boot_text(snap->os.secure_boot_state),
                or_dash(snap->os.tpm_version));
+    if (snap->os.has_oem_key && snap->os.oem_product_key[0]) {
+        char masked_key[36];
+        sysinfo_mask_product_key(snap->os.oem_product_key, masked_key, sizeof masked_key);
+        sb_appendf(&sb, "| OEM Key (ACPI) | `%s` |\n", masked_key);
+    }
     uint64_t up = (tel && tel->valid) ? tel->uptime_seconds : snap->os.uptime_seconds;
     sysinfo_format_uptime(up, buf1, sizeof buf1);
     sb_appendf(&sb, "| Uptime | %s |\n\n", buf1);
@@ -1022,6 +1208,211 @@ char *sysinfo_format_full_report_markdown(const sysinfo_snapshot *snap, const sy
         sb_appendf(&sb, "\n");
     }
 
+    sb_appendf(&sb, "## Power & Battery\n\n| Property | Value |\n|---|---|\n");
+    sb_appendf(&sb, "| Power Plan | %s |\n", or_dash(snap->power.power_plan));
+    sb_appendf(&sb, "| Power Source | %s |\n", snap->power.on_ac_power ? "AC Power" : "Battery");
+    if (snap->power.has_battery && snap->power.battery_percent >= 0) {
+        int bp = (tel && tel->valid && tel->battery_percent >= 0) ? tel->battery_percent : snap->power.battery_percent;
+        sb_appendf(&sb, "| Battery | %d%% (%s) |\n", bp, or_dash(snap->power.status_text));
+    }
+    if (snap->power.has_battery_health) {
+        if (snap->power.battery_name[0]) {
+            sb_appendf(&sb, "| Battery Name | %s |\n", snap->power.battery_name);
+        }
+        if (snap->power.battery_chemistry[0]) {
+            sb_appendf(&sb, "| Chemistry | %s |\n", snap->power.battery_chemistry);
+        }
+        sysinfo_format_battery_capacity_mwh(snap->power.design_capacity_mwh, buf1, sizeof buf1);
+        sysinfo_format_battery_capacity_mwh(snap->power.full_charge_capacity_mwh, buf2, sizeof buf2);
+        sb_appendf(&sb, "| Design Capacity | %s |\n", buf1);
+        sb_appendf(&sb, "| Full Charge Capacity | %s |\n", buf2);
+        sb_appendf(&sb, "| Battery Health | %.1f%% (%.1f%% wear) |\n",
+                   (double)snap->power.health_percent, (double)snap->power.wear_percent);
+        if (snap->power.cycle_count > 0) {
+            sb_appendf(&sb, "| Cycle Count | %u |\n", (unsigned)snap->power.cycle_count);
+        }
+    }
+    sb_appendf(&sb, "\n");
+
+    if (sb.oom) {
+        free(sb.data);
+        return NULL;
+    }
+    return sb.data;
+}
+
+char *sysinfo_format_specs_markdown(const sysinfo_snapshot *snap, const sysinfo_telemetry *tel) {
+    if (!snap) return NULL;
+    str_builder sb = { 0 };
+    char buf1[96], buf2[96], line[320];
+
+    sb_appendf(&sb, "| Component | Specification |\n|---|---|\n");
+
+    /* OS */
+    snprintf(line, sizeof line, "%s%s%s%s%s%s%s%s",
+             or_dash(snap->os.product_name),
+             snap->os.display_version[0] ? " " : "",
+             snap->os.display_version,
+             snap->os.build_number[0] ? " (Build " : "",
+             snap->os.build_number,
+             snap->os.build_number[0] ? ")" : "",
+             snap->os.arch[0] ? " · " : "",
+             snap->os.arch);
+    sb_appendf(&sb, "| **OS** | ");
+    sb_append_md_cell(&sb, line);
+    sb_appendf(&sb, " |\n");
+
+    /* CPU */
+    sysinfo_format_freq_mhz(snap->cpu.max_mhz ? snap->cpu.max_mhz : snap->cpu.base_mhz, buf1, sizeof buf1);
+    {
+        float ct = 0.0f;
+        if (sysinfo_resolve_cpu_temp(snap, tel, &ct)) {
+            sysinfo_format_temp_c(ct, true, buf2, sizeof buf2);
+            snprintf(line, sizeof line, "%s (%uC / %uT @ %s, %s)",
+                     or_dash(snap->cpu.name),
+                     (unsigned)snap->cpu.physical_cores,
+                     (unsigned)snap->cpu.logical_processors,
+                     buf1, buf2);
+        } else {
+            snprintf(line, sizeof line, "%s (%uC / %uT @ %s)",
+                     or_dash(snap->cpu.name),
+                     (unsigned)snap->cpu.physical_cores,
+                     (unsigned)snap->cpu.logical_processors,
+                     buf1);
+        }
+    }
+    sb_appendf(&sb, "| **CPU** | ");
+    sb_append_md_cell(&sb, line);
+    sb_appendf(&sb, " |\n");
+
+    /* RAM */
+    uint64_t ram_total = snap->memory.installed_bytes ? snap->memory.installed_bytes : snap->memory.total_usable_bytes;
+    sysinfo_format_bytes(ram_total, buf1, sizeof buf1);
+    if (snap->memory.primary_type[0] && snap->memory.primary_speed_mts > 0) {
+        snprintf(line, sizeof line, "%s %s @ %u MT/s",
+                 buf1, snap->memory.primary_type, (unsigned)snap->memory.primary_speed_mts);
+    } else if (snap->memory.primary_type[0]) {
+        snprintf(line, sizeof line, "%s %s", buf1, snap->memory.primary_type);
+    } else {
+        snprintf(line, sizeof line, "%s", buf1);
+    }
+    if (snap->memory.total_slots > 0) {
+        size_t cur = strlen(line);
+        snprintf(line + cur, sizeof line - cur, " (%u/%u slots)",
+                 (unsigned)snap->memory.used_slots, (unsigned)snap->memory.total_slots);
+    }
+    sb_appendf(&sb, "| **RAM** | ");
+    sb_append_md_cell(&sb, line);
+    sb_appendf(&sb, " |\n");
+
+    /* Motherboard */
+    if (snap->board.board_manufacturer[0] && snap->board.board_product[0]) {
+        snprintf(line, sizeof line, "%s %s", snap->board.board_manufacturer, snap->board.board_product);
+    } else if (snap->board.board_product[0]) {
+        snprintf(line, sizeof line, "%s", snap->board.board_product);
+    } else if (snap->board.system_manufacturer[0] && snap->board.system_product[0]) {
+        snprintf(line, sizeof line, "%s %s", snap->board.system_manufacturer, snap->board.system_product);
+    } else if (snap->board.system_product[0]) {
+        snprintf(line, sizeof line, "%s", snap->board.system_product);
+    } else {
+        snprintf(line, sizeof line, "—");
+    }
+    if (snap->board.bios_version[0]) {
+        size_t cur = strlen(line);
+        snprintf(line + cur, sizeof line - cur, " (BIOS %s)", snap->board.bios_version);
+    }
+    sb_appendf(&sb, "| **Motherboard** | ");
+    sb_append_md_cell(&sb, line);
+    sb_appendf(&sb, " |\n");
+
+    /* GPU(s) */
+    if (snap->gpu_count > 0) {
+        sb_appendf(&sb, "| **GPU** | ");
+        bool first_gpu = true;
+        for (size_t i = 0; i < snap->gpu_count; ++i) {
+            const sysinfo_gpu *g = &snap->gpus[i];
+            if (g->is_software && snap->gpu_count > 1) continue;
+            if (!first_gpu) sb_appendf(&sb, "; ");
+            first_gpu = false;
+            sysinfo_format_bytes(g->dedicated_vram_bytes, buf1, sizeof buf1);
+            if (g->dedicated_vram_bytes > 0) {
+                snprintf(line, sizeof line, "%s (%s VRAM)", or_dash(g->name), buf1);
+            } else {
+                snprintf(line, sizeof line, "%s", or_dash(g->name));
+            }
+            sb_append_md_cell(&sb, line);
+        }
+        sb_appendf(&sb, " |\n");
+    }
+
+    /* Displays */
+    if (snap->display_count > 0) {
+        sb_appendf(&sb, "| **Displays** | ");
+        for (size_t i = 0; i < snap->display_count; ++i) {
+            const sysinfo_display *d = &snap->displays[i];
+            if (i > 0) sb_appendf(&sb, "; ");
+            snprintf(line, sizeof line, "%s (%ux%u @ %u Hz)",
+                     or_dash(d->name), (unsigned)d->width, (unsigned)d->height, (unsigned)d->refresh_hz);
+            sb_append_md_cell(&sb, line);
+        }
+        sb_appendf(&sb, " |\n");
+    }
+
+    /* Storage */
+    if (snap->disk_count > 0) {
+        sb_appendf(&sb, "| **Storage** | ");
+        for (size_t i = 0; i < snap->disk_count; ++i) {
+            const sysinfo_disk *d = &snap->disks[i];
+            if (i > 0) sb_appendf(&sb, "; ");
+            sysinfo_format_bytes_decimal(d->size_bytes, buf1, sizeof buf1);
+            snprintf(line, sizeof line, "%s (%s, %s)",
+                     or_dash(d->model), buf1, or_dash(d->media_type));
+            sb_append_md_cell(&sb, line);
+        }
+        sb_appendf(&sb, " |\n");
+    } else if (snap->volume_count > 0) {
+        sb_appendf(&sb, "| **Storage** | ");
+        for (size_t i = 0; i < snap->volume_count; ++i) {
+            const sysinfo_volume *v = &snap->volumes[i];
+            if (i > 0) sb_appendf(&sb, "; ");
+            sysinfo_format_bytes(v->total_bytes, buf1, sizeof buf1);
+            sysinfo_format_bytes(v->free_bytes, buf2, sizeof buf2);
+            snprintf(line, sizeof line, "%s %s (%s free)", v->root_path, buf1, buf2);
+            sb_append_md_cell(&sb, line);
+        }
+        sb_appendf(&sb, " |\n");
+    }
+
+    /* Battery / Power */
+    if (snap->power.has_battery || snap->power.has_battery_health) {
+        int bp = (tel && tel->valid && tel->battery_percent >= 0) ? tel->battery_percent : snap->power.battery_percent;
+        line[0] = '\0';
+        if (bp >= 0) {
+            snprintf(line, sizeof line, "%d%% (%s)", bp, or_dash(snap->power.status_text));
+        } else {
+            snprintf(line, sizeof line, "%s", or_dash(snap->power.status_text));
+        }
+        if (snap->power.has_battery_health) {
+            size_t cur = strlen(line);
+            snprintf(line + cur, sizeof line - cur, " · %.1f%% Health (%.1f / %.1f Wh)",
+                     (double)snap->power.health_percent,
+                     (double)snap->power.full_charge_capacity_mwh / 1000.0,
+                     (double)snap->power.design_capacity_mwh / 1000.0);
+            if (snap->power.cycle_count > 0) {
+                cur = strlen(line);
+                snprintf(line + cur, sizeof line - cur, ", %u cycles", (unsigned)snap->power.cycle_count);
+            }
+        }
+        sb_appendf(&sb, "| **Battery** | ");
+        sb_append_md_cell(&sb, line);
+        sb_appendf(&sb, " |\n");
+    } else if (snap->power.power_plan[0]) {
+        snprintf(line, sizeof line, "%s (AC Power)", snap->power.power_plan);
+        sb_appendf(&sb, "| **Power** | ");
+        sb_append_md_cell(&sb, line);
+        sb_appendf(&sb, " |\n");
+    }
+
     if (sb.oom) {
         free(sb.data);
         return NULL;
@@ -1053,6 +1444,11 @@ char *sysinfo_format_full_report_json(const sysinfo_snapshot *snap, const sysinf
     yyjson_mut_obj_add_str(doc, os, "tpm_version", snap->os.tpm_version);
     yyjson_mut_obj_add_str(doc, os, "locale", snap->os.locale);
     yyjson_mut_obj_add_str(doc, os, "timezone", snap->os.timezone);
+    if (snap->os.has_oem_key && snap->os.oem_product_key[0]) {
+        char masked_key[36];
+        sysinfo_mask_product_key(snap->os.oem_product_key, masked_key, sizeof masked_key);
+        yyjson_mut_obj_add_strcpy(doc, os, "oem_product_key_masked", masked_key);
+    }
     yyjson_mut_obj_add_uint(doc, os, "uptime_seconds",
                             (tel && tel->valid) ? tel->uptime_seconds : snap->os.uptime_seconds);
 
@@ -1187,7 +1583,399 @@ char *sysinfo_format_full_report_json(const sysinfo_snapshot *snap, const sysinf
         yyjson_mut_obj_add_str(doc, no, "mac_address", a->mac_address);
     }
 
+    /* Power & Battery */
+    yyjson_mut_val *pwr = yyjson_mut_obj_add_obj(doc, root, "power");
+    yyjson_mut_obj_add_str(doc, pwr, "power_plan", snap->power.power_plan);
+    yyjson_mut_obj_add_bool(doc, pwr, "has_battery", snap->power.has_battery);
+    yyjson_mut_obj_add_bool(doc, pwr, "on_ac_power", snap->power.on_ac_power);
+    yyjson_mut_obj_add_bool(doc, pwr, "is_charging", snap->power.is_charging);
+    int bp = (tel && tel->valid && tel->battery_percent >= 0) ? tel->battery_percent : snap->power.battery_percent;
+    if (bp >= 0) {
+        yyjson_mut_obj_add_int(doc, pwr, "battery_percent", bp);
+    }
+    yyjson_mut_obj_add_str(doc, pwr, "status_text", snap->power.status_text);
+    yyjson_mut_obj_add_bool(doc, pwr, "has_battery_health", snap->power.has_battery_health);
+    if (snap->power.has_battery_health) {
+        yyjson_mut_obj_add_str(doc, pwr, "battery_name", snap->power.battery_name);
+        yyjson_mut_obj_add_str(doc, pwr, "battery_chemistry", snap->power.battery_chemistry);
+        yyjson_mut_obj_add_uint(doc, pwr, "design_capacity_mwh", snap->power.design_capacity_mwh);
+        yyjson_mut_obj_add_uint(doc, pwr, "full_charge_capacity_mwh", snap->power.full_charge_capacity_mwh);
+        yyjson_mut_obj_add_real(doc, pwr, "health_percent", (double)((int)(snap->power.health_percent * 10.0f + 0.5f)) / 10.0);
+        yyjson_mut_obj_add_real(doc, pwr, "wear_percent", (double)((int)(snap->power.wear_percent * 10.0f + 0.5f)) / 10.0);
+        yyjson_mut_obj_add_uint(doc, pwr, "cycle_count", snap->power.cycle_count);
+    }
+
     char *json = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL);
     yyjson_mut_doc_free(doc);
     return json;
+}
+
+static void html_kv_row(str_builder *sb, const char *label, const char *value, bool mono) {
+    sb_appendf(sb, "<tr><th>");
+    sb_append_html(sb, label);
+    sb_appendf(sb, "</th><td%s>", mono ? " class=\"mono\"" : "");
+    sb_append_html_or_dash(sb, value);
+    sb_appendf(sb, "</td></tr>\n");
+}
+
+char *sysinfo_format_full_report_html(const sysinfo_snapshot *snap, const sysinfo_telemetry *tel) {
+    if (!snap) return NULL;
+    str_builder sb = { 0 };
+    char buf1[128], buf2[128];
+
+    sb_appendf(&sb,
+        "<!DOCTYPE html>\n"
+        "<html lang=\"en\">\n"
+        "<head>\n"
+        "<meta charset=\"utf-8\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        "<title>WinKit System Report");
+    if (snap->os.computer_name[0]) {
+        sb_appendf(&sb, " — ");
+        sb_append_html(&sb, snap->os.computer_name);
+    }
+    sb_appendf(&sb,
+        "</title>\n"
+        "<style>\n"
+        ":root{--bg:#f8fafc;--card:#ffffff;--muted:#64748b;--fg:#0f172a;--border:#e2e8f0;--accent:#2563eb;--ok:#16a34a;--warn:#d97706;--bad:#dc2626;--bar-bg:#e2e8f0;}\n"
+        "@media (prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#111827;--muted:#94a3b8;--fg:#f1f5f9;--border:#1f2937;--accent:#60a5fa;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--bar-bg:#1e293b;}}\n"
+        "*{box-sizing:border-box;}\n"
+        "body{margin:0;padding:24px;background:var(--bg);color:var(--fg);font:14px/1.55 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}\n"
+        ".wrap{max-width:1040px;margin:0 auto;}\n"
+        "header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:20px;padding-bottom:12px;border-bottom:1px solid var(--border);}\n"
+        "h1{margin:0;font-size:22px;font-weight:650;}\n"
+        ".meta{color:var(--muted);font-size:12.5px;}\n"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin-bottom:16px;}\n"
+        ".card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px;margin-bottom:16px;}\n"
+        ".grid .card{margin-bottom:0;}\n"
+        "h2{margin:0 0 10px 0;font-size:14px;font-weight:650;text-transform:uppercase;letter-spacing:.04em;color:var(--accent);}\n"
+        "table{width:100%%;border-collapse:collapse;}\n"
+        "th,td{padding:6px 8px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top;}\n"
+        "tr:last-child th,tr:last-child td{border-bottom:0;}\n"
+        "th{color:var(--muted);font-weight:500;width:36%%;white-space:nowrap;}\n"
+        ".tbl th{width:auto;font-size:12px;text-transform:uppercase;letter-spacing:.03em;}\n"
+        ".mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;}\n"
+        ".bar{height:7px;background:var(--bar-bg);border-radius:999px;overflow:hidden;margin-top:4px;}\n"
+        ".bar>span{display:block;height:100%%;background:var(--accent);border-radius:999px;}\n"
+        ".bar.ok>span{background:var(--ok);}.bar.warn>span{background:var(--warn);}.bar.bad>span{background:var(--bad);}\n"
+        "@media print{body{padding:0;background:#fff;color:#000;}.card{break-inside:avoid;border-color:#ccc;}}\n"
+        "</style>\n"
+        "</head>\n"
+        "<body>\n<div class=\"wrap\">\n"
+        "<header><h1>WinKit System Information Report</h1><div class=\"meta\">");
+    if (snap->os.computer_name[0]) {
+        sb_append_html(&sb, snap->os.computer_name);
+        if (snap->collected_at[0]) sb_appendf(&sb, " &middot; ");
+    }
+    if (snap->collected_at[0]) {
+        sb_appendf(&sb, "Collected ");
+        sb_append_html(&sb, snap->collected_at);
+    }
+    sb_appendf(&sb, "</div></header>\n<div class=\"grid\">\n");
+
+    /* Operating System */
+    sb_appendf(&sb, "<section class=\"card\"><h2>Operating System</h2><table>\n");
+    snprintf(buf1, sizeof buf1, "%s%s%s",
+             or_dash(snap->os.product_name),
+             snap->os.display_version[0] ? " " : "",
+             snap->os.display_version);
+    html_kv_row(&sb, "Edition", buf1, false);
+    html_kv_row(&sb, "Build", snap->os.build_number, true);
+    html_kv_row(&sb, "Architecture", snap->os.arch, false);
+    html_kv_row(&sb, "Computer Name", snap->os.computer_name, true);
+    snprintf(buf1, sizeof buf1, "%s (%s)", or_dash(snap->os.user_name),
+             snap->os.is_admin ? "Administrator" : "Standard User");
+    html_kv_row(&sb, "User", buf1, false);
+    if (snap->os.domain_or_workgroup[0]) {
+        html_kv_row(&sb, snap->os.is_domain_joined ? "Domain" : "Workgroup",
+                    snap->os.domain_or_workgroup, false);
+    }
+    html_kv_row(&sb, "Install Date", snap->os.install_date, true);
+    html_kv_row(&sb, "Firmware", snap->os.firmware_type, false);
+    html_kv_row(&sb, "Secure Boot", sysinfo_secure_boot_text(snap->os.secure_boot_state), false);
+    html_kv_row(&sb, "TPM", snap->os.tpm_version, false);
+    if (snap->os.has_oem_key && snap->os.oem_product_key[0]) {
+        char masked_key[36];
+        sysinfo_mask_product_key(snap->os.oem_product_key, masked_key, sizeof masked_key);
+        html_kv_row(&sb, "OEM Key (ACPI)", masked_key, true);
+    }
+    uint64_t up = (tel && tel->valid) ? tel->uptime_seconds : snap->os.uptime_seconds;
+    sysinfo_format_uptime(up, buf1, sizeof buf1);
+    html_kv_row(&sb, "Uptime", buf1, true);
+    sb_appendf(&sb, "</table></section>\n");
+
+    /* Processor */
+    sb_appendf(&sb, "<section class=\"card\"><h2>Processor</h2><table>\n");
+    html_kv_row(&sb, "Model", snap->cpu.name, false);
+    html_kv_row(&sb, "Vendor", snap->cpu.vendor_friendly[0] ? snap->cpu.vendor_friendly : snap->cpu.vendor, false);
+    if (snap->cpu.p_cores > 0 && snap->cpu.e_cores > 0) {
+        snprintf(buf1, sizeof buf1, "%u physical (%uP + %uE) / %u logical",
+                 (unsigned)snap->cpu.physical_cores, (unsigned)snap->cpu.p_cores,
+                 (unsigned)snap->cpu.e_cores, (unsigned)snap->cpu.logical_processors);
+    } else {
+        snprintf(buf1, sizeof buf1, "%u physical / %u logical",
+                 (unsigned)snap->cpu.physical_cores, (unsigned)snap->cpu.logical_processors);
+    }
+    html_kv_row(&sb, "Cores / Threads", buf1, false);
+    sysinfo_format_freq_mhz(snap->cpu.max_mhz ? snap->cpu.max_mhz : snap->cpu.base_mhz, buf1, sizeof buf1);
+    html_kv_row(&sb, "Base / Max Clock", buf1, true);
+    if (snap->cpu.l2_bytes > 0) {
+        sysinfo_format_bytes(snap->cpu.l2_bytes, buf1, sizeof buf1);
+        html_kv_row(&sb, "L2 Cache", buf1, true);
+    }
+    if (snap->cpu.l3_bytes > 0) {
+        sysinfo_format_bytes(snap->cpu.l3_bytes, buf1, sizeof buf1);
+        html_kv_row(&sb, "L3 Cache", buf1, true);
+    }
+    {
+        float ct = 0.0f;
+        if (sysinfo_resolve_cpu_temp(snap, tel, &ct)) {
+            sysinfo_format_temp_c(ct, true, buf1, sizeof buf1);
+            html_kv_row(&sb, "Temperature", buf1, true);
+        }
+    }
+    if (snap->cpu.features[0]) {
+        html_kv_row(&sb, "Features", snap->cpu.features, true);
+    }
+    sb_appendf(&sb, "</table></section>\n");
+
+    /* Motherboard & BIOS */
+    sb_appendf(&sb, "<section class=\"card\"><h2>Motherboard &amp; BIOS</h2><table>\n");
+    snprintf(buf1, sizeof buf1, "%s%s%s",
+             snap->board.system_manufacturer,
+             (snap->board.system_manufacturer[0] && snap->board.system_product[0]) ? " " : "",
+             snap->board.system_product);
+    html_kv_row(&sb, "System", buf1, false);
+    snprintf(buf1, sizeof buf1, "%s%s%s",
+             snap->board.board_manufacturer,
+             (snap->board.board_manufacturer[0] && snap->board.board_product[0]) ? " " : "",
+             snap->board.board_product);
+    html_kv_row(&sb, "Motherboard", buf1, false);
+    html_kv_row(&sb, "Chassis", snap->board.chassis_type, false);
+    snprintf(buf1, sizeof buf1, "%s%s%s%s%s%s",
+             or_dash(snap->board.bios_vendor),
+             snap->board.bios_version[0] ? " " : "",
+             snap->board.bios_version,
+             snap->board.bios_date[0] ? " (" : "",
+             snap->board.bios_date,
+             snap->board.bios_date[0] ? ")" : "");
+    html_kv_row(&sb, "BIOS", buf1, true);
+    if (snap->board.smbios_version[0]) {
+        html_kv_row(&sb, "SMBIOS", snap->board.smbios_version, true);
+    }
+    sb_appendf(&sb, "</table></section>\n");
+
+    /* Power & Battery */
+    sb_appendf(&sb, "<section class=\"card\"><h2>Power &amp; Battery</h2><table>\n");
+    html_kv_row(&sb, "Power Plan", snap->power.power_plan, false);
+    html_kv_row(&sb, "Power Source", snap->power.on_ac_power ? "AC Power" : "Battery", false);
+    {
+        int bp = (tel && tel->valid && tel->battery_percent >= 0)
+            ? tel->battery_percent : snap->power.battery_percent;
+        if (snap->power.has_battery && bp >= 0) {
+            snprintf(buf1, sizeof buf1, "%d%% (%s)", bp, or_dash(snap->power.status_text));
+            html_kv_row(&sb, "Charge", buf1, false);
+        }
+    }
+    if (snap->power.has_battery_health) {
+        if (snap->power.battery_name[0]) {
+            html_kv_row(&sb, "Battery", snap->power.battery_name, false);
+        }
+        if (snap->power.battery_chemistry[0]) {
+            html_kv_row(&sb, "Chemistry", snap->power.battery_chemistry, false);
+        }
+        sysinfo_format_battery_capacity_mwh(snap->power.design_capacity_mwh, buf1, sizeof buf1);
+        html_kv_row(&sb, "Design Capacity", buf1, true);
+        sysinfo_format_battery_capacity_mwh(snap->power.full_charge_capacity_mwh, buf1, sizeof buf1);
+        html_kv_row(&sb, "Full Charge Capacity", buf1, true);
+        {
+            const char *bcls = snap->power.health_percent >= 80.0f ? "ok"
+                             : (snap->power.health_percent >= 60.0f ? "warn" : "bad");
+            sb_appendf(&sb, "<tr><th>Battery Health</th><td>%.1f%% (%.1f%% wear)"
+                       "<div class=\"bar %s\"><span style=\"width:%.1f%%\"></span></div></td></tr>\n",
+                       (double)snap->power.health_percent, (double)snap->power.wear_percent,
+                       bcls, (double)snap->power.health_percent);
+        }
+        if (snap->power.cycle_count > 0) {
+            snprintf(buf1, sizeof buf1, "%u", (unsigned)snap->power.cycle_count);
+            html_kv_row(&sb, "Cycle Count", buf1, true);
+        }
+    }
+    sb_appendf(&sb, "</table></section>\n");
+    sb_appendf(&sb, "</div>\n");
+
+    /* Memory */
+    sb_appendf(&sb, "<section class=\"card\"><h2>Memory</h2><table>\n");
+    sysinfo_format_bytes(snap->memory.installed_bytes ? snap->memory.installed_bytes : snap->memory.total_usable_bytes,
+                         buf1, sizeof buf1);
+    sysinfo_format_bytes(snap->memory.total_usable_bytes, buf2, sizeof buf2);
+    {
+        char mline[160];
+        snprintf(mline, sizeof mline, "%s installed (%s usable)", buf1, buf2);
+        html_kv_row(&sb, "Capacity", mline, false);
+    }
+    if (snap->memory.primary_type[0] || snap->memory.primary_speed_mts > 0) {
+        snprintf(buf1, sizeof buf1, "%s%s%u MT/s",
+                 snap->memory.primary_type,
+                 snap->memory.primary_type[0] ? " @ " : "",
+                 (unsigned)snap->memory.primary_speed_mts);
+        html_kv_row(&sb, "Type & Speed", buf1, false);
+    }
+    if (snap->memory.total_slots > 0) {
+        snprintf(buf1, sizeof buf1, "%u / %u",
+                 (unsigned)snap->memory.used_slots, (unsigned)snap->memory.total_slots);
+        html_kv_row(&sb, "Slots Used", buf1, true);
+    }
+    sb_appendf(&sb, "</table>\n");
+    if (snap->memory.slot_count > 0) {
+        sb_appendf(&sb, "<table class=\"tbl\" style=\"margin-top:10px\"><tr><th>Slot</th><th>Size</th><th>Type</th><th>Speed</th><th>Manufacturer</th><th>Part Number</th></tr>\n");
+        for (size_t i = 0; i < snap->memory.slot_count; ++i) {
+            const sysinfo_ram_slot *sl = &snap->memory.slots[i];
+            if (!sl->populated) continue;
+            sysinfo_format_bytes(sl->size_bytes, buf1, sizeof buf1);
+            uint32_t spd = sl->configured_speed_mts ? sl->configured_speed_mts : sl->speed_mts;
+            snprintf(buf2, sizeof buf2, "%u MT/s", (unsigned)spd);
+            sb_appendf(&sb, "<tr><td class=\"mono\">");
+            sb_append_html_or_dash(&sb, sl->device_locator);
+            sb_appendf(&sb, "</td><td class=\"mono\">");
+            sb_append_html(&sb, buf1);
+            sb_appendf(&sb, "</td><td>");
+            sb_append_html_or_dash(&sb, sl->memory_type);
+            sb_appendf(&sb, "</td><td class=\"mono\">");
+            sb_append_html(&sb, spd ? buf2 : "—");
+            sb_appendf(&sb, "</td><td>");
+            sb_append_html_or_dash(&sb, sl->manufacturer);
+            sb_appendf(&sb, "</td><td class=\"mono\">");
+            sb_append_html_or_dash(&sb, sl->part_number);
+            sb_appendf(&sb, "</td></tr>\n");
+        }
+        sb_appendf(&sb, "</table>\n");
+    }
+    sb_appendf(&sb, "</section>\n");
+
+    /* Graphics & Displays */
+    if (snap->gpu_count > 0 || snap->display_count > 0) {
+        sb_appendf(&sb, "<section class=\"card\"><h2>Graphics &amp; Displays</h2>\n");
+        if (snap->gpu_count > 0) {
+            sb_appendf(&sb, "<table class=\"tbl\"><tr><th>Adapter</th><th>Vendor</th><th>VRAM</th><th>Driver</th><th>Temp</th></tr>\n");
+            for (size_t i = 0; i < snap->gpu_count; ++i) {
+                const sysinfo_gpu *g = &snap->gpus[i];
+                sysinfo_format_bytes(g->dedicated_vram_bytes, buf1, sizeof buf1);
+                float gt = 0.0f;
+                bool has_gt = sysinfo_resolve_gpu_temp(snap, tel, i, &gt);
+                sysinfo_format_temp_c(gt, has_gt, buf2, sizeof buf2);
+                sb_appendf(&sb, "<tr><td>");
+                sb_append_html_or_dash(&sb, g->name);
+                sb_appendf(&sb, "</td><td>");
+                sb_append_html_or_dash(&sb, g->vendor);
+                sb_appendf(&sb, "</td><td class=\"mono\">");
+                sb_append_html(&sb, g->dedicated_vram_bytes ? buf1 : "—");
+                sb_appendf(&sb, "</td><td class=\"mono\">");
+                sb_append_html_or_dash(&sb, g->driver_version);
+                sb_appendf(&sb, "</td><td class=\"mono\">");
+                sb_append_html(&sb, buf2);
+                sb_appendf(&sb, "</td></tr>\n");
+            }
+            sb_appendf(&sb, "</table>\n");
+        }
+        if (snap->display_count > 0) {
+            sb_appendf(&sb, "<table class=\"tbl\" style=\"margin-top:10px\"><tr><th>Display</th><th>Resolution</th><th>Refresh</th><th>Scale</th></tr>\n");
+            for (size_t i = 0; i < snap->display_count; ++i) {
+                const sysinfo_display *d = &snap->displays[i];
+                sb_appendf(&sb, "<tr><td>");
+                sb_append_html_or_dash(&sb, d->name);
+                if (d->is_primary) sb_appendf(&sb, " (Primary)");
+                sb_appendf(&sb, "</td><td class=\"mono\">%ux%u</td><td class=\"mono\">%u Hz</td><td class=\"mono\">%u%%</td></tr>\n",
+                           (unsigned)d->width, (unsigned)d->height,
+                           (unsigned)d->refresh_hz, (unsigned)d->scale_percent);
+            }
+            sb_appendf(&sb, "</table>\n");
+        }
+        sb_appendf(&sb, "</section>\n");
+    }
+
+    /* Storage */
+    if (snap->disk_count > 0 || snap->volume_count > 0) {
+        sb_appendf(&sb, "<section class=\"card\"><h2>Storage</h2>\n");
+        if (snap->disk_count > 0) {
+            sb_appendf(&sb, "<table class=\"tbl\"><tr><th>Disk</th><th>Model</th><th>Type</th><th>Bus</th><th>Capacity</th><th>Temp</th></tr>\n");
+            for (size_t i = 0; i < snap->disk_count; ++i) {
+                const sysinfo_disk *d = &snap->disks[i];
+                sysinfo_format_bytes_decimal(d->size_bytes, buf1, sizeof buf1);
+                float dt = 0.0f;
+                bool has_dt = sysinfo_resolve_disk_temp(snap, tel, d->disk_index, &dt);
+                sysinfo_format_temp_c(dt, has_dt, buf2, sizeof buf2);
+                sb_appendf(&sb, "<tr><td class=\"mono\">#%d</td><td>", d->disk_index);
+                sb_append_html_or_dash(&sb, d->model);
+                sb_appendf(&sb, "</td><td>");
+                sb_append_html_or_dash(&sb, d->media_type);
+                sb_appendf(&sb, "</td><td>");
+                sb_append_html_or_dash(&sb, d->bus_type);
+                sb_appendf(&sb, "</td><td class=\"mono\">");
+                sb_append_html(&sb, buf1);
+                sb_appendf(&sb, "</td><td class=\"mono\">");
+                sb_append_html(&sb, buf2);
+                sb_appendf(&sb, "</td></tr>\n");
+            }
+            sb_appendf(&sb, "</table>\n");
+        }
+        if (snap->volume_count > 0) {
+            sb_appendf(&sb, "<table class=\"tbl\" style=\"margin-top:10px\"><tr><th>Volume</th><th>Label</th><th>FS</th><th>Usage</th></tr>\n");
+            for (size_t i = 0; i < snap->volume_count; ++i) {
+                const sysinfo_volume *v = &snap->volumes[i];
+                sysinfo_format_bytes(v->used_bytes, buf1, sizeof buf1);
+                sysinfo_format_bytes(v->total_bytes, buf2, sizeof buf2);
+                const char *vcls = v->used_percent >= 90.0f ? "bad"
+                                 : (v->used_percent >= 75.0f ? "warn" : "");
+                sb_appendf(&sb, "<tr><td class=\"mono\">");
+                sb_append_html(&sb, v->root_path);
+                sb_appendf(&sb, "</td><td>");
+                sb_append_html(&sb, v->label[0] ? v->label : "Local Disk");
+                sb_appendf(&sb, "</td><td class=\"mono\">");
+                sb_append_html_or_dash(&sb, v->filesystem);
+                sb_appendf(&sb, "</td><td>");
+                sb_append_html(&sb, buf1);
+                sb_appendf(&sb, " / ");
+                sb_append_html(&sb, buf2);
+                sb_appendf(&sb, " (%.0f%%)<div class=\"bar %s\"><span style=\"width:%.1f%%\"></span></div></td></tr>\n",
+                           (double)v->used_percent, vcls,
+                           (double)(v->used_percent > 100.0f ? 100.0f : (v->used_percent < 0.0f ? 0.0f : v->used_percent)));
+            }
+            sb_appendf(&sb, "</table>\n");
+        }
+        sb_appendf(&sb, "</section>\n");
+    }
+
+    /* Network Adapters */
+    if (snap->adapter_count > 0) {
+        sb_appendf(&sb, "<section class=\"card\"><h2>Network Adapters</h2>\n");
+        sb_appendf(&sb, "<table class=\"tbl\"><tr><th>Adapter</th><th>Type</th><th>Status</th><th>Speed</th><th>IPv4</th><th>MAC</th></tr>\n");
+        for (size_t i = 0; i < snap->adapter_count; ++i) {
+            const sysinfo_net_adapter *a = &snap->adapters[i];
+            if (a->is_virtual && !a->is_up) continue;
+            sysinfo_format_link_speed(a->link_speed_bps, buf1, sizeof buf1);
+            sb_appendf(&sb, "<tr><td>");
+            sb_append_html_or_dash(&sb, a->friendly_name);
+            sb_appendf(&sb, "</td><td>");
+            sb_append_html_or_dash(&sb, a->adapter_type);
+            sb_appendf(&sb, "</td><td>");
+            sb_append_html_or_dash(&sb, a->status);
+            sb_appendf(&sb, "</td><td class=\"mono\">");
+            sb_append_html(&sb, buf1);
+            sb_appendf(&sb, "</td><td class=\"mono\">");
+            sb_append_html_or_dash(&sb, a->ipv4);
+            sb_appendf(&sb, "</td><td class=\"mono\">");
+            sb_append_html_or_dash(&sb, a->mac_address);
+            sb_appendf(&sb, "</td></tr>\n");
+        }
+        sb_appendf(&sb, "</table></section>\n");
+    }
+
+    sb_appendf(&sb, "</div>\n</body>\n</html>\n");
+
+    if (sb.oom) {
+        free(sb.data);
+        return NULL;
+    }
+    return sb.data;
 }

@@ -15,6 +15,7 @@
 #include "app_log.h"
 #include "platform.h"
 #include "winkit_common.h"
+#include "winkit_history.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -208,6 +209,8 @@ static void push_event(ctxmenu_service *svc, ctxmenu_event_level level, const ch
     snprintf(svc->events[idx].message, sizeof svc->events[idx].message, "%s", msg);
     svc->event_count++;
     LeaveCriticalSection(&svc->mu);
+    winkit_history_record("Context Menu", "context-menu", msg, "", "",
+                          level != CTXMENU_EVENT_ERROR);
 }
 
 static HKEY hive_to_hkey(ctxmenu_hive hive) {

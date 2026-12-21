@@ -30,10 +30,15 @@ typedef struct {
     /* User's configured Fresh Install plan */
     fresh_plan plan;
 
-    /* App filter state in Step 5 */
+    /* App filter & custom package ID state in Step 5 */
     char app_search[128];
+    char custom_app_id[WINGET_ID_MAX];
     int app_filter_mode; /* -2 = All, -1 = Selected Only, 0..APPS_POPULAR_CAT_COUNT-1 = Category */
     bool focus_search_pending;
+
+    /* Capture This PC workflow */
+    bool pending_capture_pc;
+    bool last_captured_pc;
 
     /* UI chrome & drawer state */
     bool auto_open_log;
@@ -74,6 +79,7 @@ void fresh_page_draw(fresh_page_state *page, cui_ctx *ui, app_chrome *chrome, bo
 void fresh_page_tick_background(fresh_page_state *page, cui_ctx *ui, app_chrome *chrome);
 void fresh_page_focus_search(fresh_page_state *page);
 void fresh_page_trigger_export(fresh_page_state *page, cui_ctx *ui, app_chrome *chrome);
+void fresh_page_trigger_capture(fresh_page_state *page, cui_ctx *ui, app_chrome *chrome);
 bool fresh_page_consume_changes(fresh_page_state *page,
                                 bool *bloat_out, bool *tweaks_out, bool *apps_out);
 const char *fresh_page_sidebar_badge(fresh_page_state *page);
