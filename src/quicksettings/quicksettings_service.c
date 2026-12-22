@@ -78,6 +78,16 @@ static const GUID k_guid_standby_timeout = {
     { 0x9fu, 0xdbu, 0xf2u, 0xb6u, 0x7bu, 0x1fu, 0x44u, 0xdau }
 };
 
+static const CLSID k_clsid_netfw_rule = {
+    0x2c5bc43eu, 0x3369u, 0x4c33u,
+    { 0xabu, 0x0cu, 0xbeu, 0x94u, 0x69u, 0x67u, 0x7au, 0xf4u }
+};
+
+static const IID k_iid_netfw_rule = {
+    0xaf230d27u, 0xbabau, 0x4e42u,
+    { 0xacu, 0xedu, 0xf5u, 0x24u, 0xf2u, 0x2cu, 0xfcu, 0xe2u }
+};
+
 /* ---------------- Internal Service Structures ---------------- */
 
 enum {
@@ -123,6 +133,9 @@ typedef enum {
     QS_CMD_SET_STORAGE_SENSE,
     QS_CMD_SET_DEV_MODE,
     QS_CMD_SET_RDP,
+    QS_CMD_SET_RDP_NLA,
+    QS_CMD_SET_RDP_PORT,
+    QS_CMD_SET_ANTIVIRUS,
     QS_CMD_SET_LONG_PATHS,
     QS_CMD_RUN_ACTION,
 } qs_cmd_kind;
@@ -331,6 +344,16 @@ static bool reg_write_sz(HKEY root, const wchar_t *subkey, const wchar_t *name,
     return r == ERROR_SUCCESS;
 }
 
+static bool reg_delete_value(HKEY root, const wchar_t *subkey, const wchar_t *name) {
+    if (!subkey || !name) return false;
+    HKEY h = NULL;
+    LONG r = RegOpenKeyExW(root, subkey, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &h);
+    if (r != ERROR_SUCCESS) return false;
+    r = RegDeleteValueW(h, name);
+    RegCloseKey(h);
+    return r == ERROR_SUCCESS;
+}
+
 /* ---------------- Broadcast & Shell Refresh Helpers ---------------- */
 
 static void broadcast_setting_change(const wchar_t *area) {
@@ -508,15 +531,15 @@ static bool write_audio_mute(EDataFlow flow, bool muted) {
 
 /* ---------------- Display Brightness (WMI Internal Panel + DDC/CI) ---------------- */
 
-static bool connect_wmi_root(IWbemServices **svc_out) {
-    if (!svc_out) return false;
+static bool connect_wmi_ns(const wchar_t *ns_path, IWbemServices **svc_out) {
+    if (!ns_path || !svc_out) return false;
     *svc_out = NULL;
     IWbemLocator *loc = NULL;
     HRESULT hr = CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER,
                                   &IID_IWbemLocator, (void **)&loc);
     if (FAILED(hr) || !loc) return false;
 
-    BSTR ns = SysAllocString(L"ROOT\\WMI");
+    BSTR ns = SysAllocString(ns_path);
     if (!ns) {
         IWbemLocator_Release(loc);
         return false;
@@ -532,6 +555,52 @@ static bool connect_wmi_root(IWbemServices **svc_out) {
                             NULL, EOAC_NONE);
     *svc_out = svc;
     return true;
+}
+
+static bool connect_wmi_root(IWbemServices **svc_out) {
+    return connect_wmi_ns(L"ROOT\\WMI", svc_out);
+}
+
+static bool wbem_get_bool(IWbemClassObject *obj, const wchar_t *prop, bool *out) {
+    if (!obj || !prop || !out) return false;
+    VARIANT vt;
+    VariantInit(&vt);
+    bool ok = false;
+    if (SUCCEEDED(IWbemClassObject_Get(obj, prop, 0, &vt, NULL, NULL))) {
+        if (vt.vt == VT_BOOL) {
+            *out = (vt.boolVal != VARIANT_FALSE);
+            ok = true;
+        }
+    }
+    VariantClear(&vt);
+    return ok;
+}
+
+static bool wbem_get_u32(IWbemClassObject *obj, const wchar_t *prop, uint32_t *out) {
+    if (!obj || !prop || !out) return false;
+    VARIANT vt;
+    VariantInit(&vt);
+    bool ok = false;
+    if (SUCCEEDED(IWbemClassObject_Get(obj, prop, 0, &vt, NULL, NULL))) {
+        if (vt.vt == VT_UI4) {
+            *out = (uint32_t)vt.ulVal;
+            ok = true;
+        } else if (vt.vt == VT_I4) {
+            *out = (uint32_t)vt.lVal;
+            ok = true;
+        } else if (vt.vt == VT_UI2) {
+            *out = (uint32_t)vt.uiVal;
+            ok = true;
+        } else if (vt.vt == VT_I2) {
+            *out = (uint32_t)vt.iVal;
+            ok = true;
+        } else if (vt.vt == VT_UI1) {
+            *out = (uint32_t)vt.bVal;
+            ok = true;
+        }
+    }
+    VariantClear(&vt);
+    return ok;
 }
 
 static bool wmi_read_brightness(int *level_out) {
@@ -856,22 +925,555 @@ static bool write_power_timeout(const GUID *subgroup, const GUID *setting,
     return r == ERROR_SUCCESS;
 }
 
-/* ---------------- Firewall Rule Group Helper (for RDP) ---------------- */
+/* ---------------- SCM, Remote Desktop & Microsoft Defender Helpers ---------------- */
+
+static void query_service_state(const wchar_t *svc_name, bool *installed_out, bool *running_out) {
+    if (installed_out) *installed_out = false;
+    if (running_out) *running_out = false;
+    if (!svc_name || !svc_name[0]) return;
+
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, svc_name, SERVICE_QUERY_STATUS);
+    if (svc) {
+        if (installed_out) *installed_out = true;
+        SERVICE_STATUS ss;
+        memset(&ss, 0, sizeof ss);
+        if (QueryServiceStatus(svc, &ss)) {
+            if (running_out) {
+                *running_out = (ss.dwCurrentState == SERVICE_RUNNING ||
+                                ss.dwCurrentState == SERVICE_START_PENDING);
+            }
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
+static bool ensure_service_started(const wchar_t *svc_name, bool allow_enable_disabled) {
+    if (!svc_name || !svc_name[0]) return false;
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+
+    DWORD access = SERVICE_QUERY_STATUS | SERVICE_START |
+                   (allow_enable_disabled ? (SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG) : 0);
+    SC_HANDLE svc = OpenServiceW(scm, svc_name, access);
+    if (!svc) svc = OpenServiceW(scm, svc_name, SERVICE_QUERY_STATUS | SERVICE_START);
+    if (!svc) {
+        CloseServiceHandle(scm);
+        return false;
+    }
+
+    if (allow_enable_disabled) {
+        DWORD needed = 0;
+        QueryServiceConfigW(svc, NULL, 0, &needed);
+        if (needed >= sizeof(QUERY_SERVICE_CONFIGW) && needed < 65536) {
+            QUERY_SERVICE_CONFIGW *cfg = malloc(needed);
+            if (cfg) {
+                if (QueryServiceConfigW(svc, cfg, needed, &needed) &&
+                    cfg->dwStartType == SERVICE_DISABLED) {
+                    (void)ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_DEMAND_START,
+                                               SERVICE_NO_CHANGE, NULL, NULL, NULL,
+                                               NULL, NULL, NULL, NULL);
+                }
+                free(cfg);
+            }
+        }
+    }
+
+    bool running = false;
+    SERVICE_STATUS ss;
+    memset(&ss, 0, sizeof ss);
+    if (QueryServiceStatus(svc, &ss)) {
+        if (ss.dwCurrentState == SERVICE_RUNNING) {
+            running = true;
+        } else {
+            if (StartServiceW(svc, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+                for (int i = 0; i < 10; ++i) {
+                    memset(&ss, 0, sizeof ss);
+                    if (QueryServiceStatus(svc, &ss)) {
+                        if (ss.dwCurrentState == SERVICE_RUNNING) {
+                            running = true;
+                            break;
+                        }
+                        if (ss.dwCurrentState != SERVICE_START_PENDING) break;
+                    }
+                    Sleep(150);
+                }
+            }
+        }
+    }
+
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return running;
+}
 
 static bool rdp_set_firewall_group(bool enable) {
     INetFwPolicy2 *policy = NULL;
     HRESULT hr = CoCreateInstance(&CLSID_NetFwPolicy2, NULL, CLSCTX_INPROC_SERVER,
                                   &IID_INetFwPolicy2, (void **)&policy);
     if (FAILED(hr) || !policy) return false;
-    BSTR grp = SysAllocString(L"@FirewallAPI.dll,-28752");
     bool ok = false;
-    if (grp) {
+    static const wchar_t *const k_groups[] = {
+        L"@FirewallAPI.dll,-28752",
+        L"Remote Desktop",
+    };
+    for (size_t i = 0; i < sizeof k_groups / sizeof k_groups[0]; ++i) {
+        BSTR grp = SysAllocString(k_groups[i]);
+        if (!grp) continue;
         hr = INetFwPolicy2_EnableRuleGroup(policy, NET_FW_PROFILE2_ALL, grp,
                                            enable ? VARIANT_TRUE : VARIANT_FALSE);
-        ok = SUCCEEDED(hr);
         SysFreeString(grp);
+        if (SUCCEEDED(hr)) {
+            ok = true;
+            break;
+        }
     }
     INetFwPolicy2_Release(policy);
+    return ok;
+}
+
+static bool rdp_add_custom_port_rule(INetFwRules *rules, const wchar_t *name,
+                                     const wchar_t *port_str, long protocol) {
+    if (!rules || !name || !port_str) return false;
+    INetFwRule *rule = NULL;
+    HRESULT hr = CoCreateInstance(&k_clsid_netfw_rule, NULL, CLSCTX_INPROC_SERVER,
+                                  &k_iid_netfw_rule, (void **)&rule);
+    if (FAILED(hr) || !rule) return false;
+
+    BSTR bname = SysAllocString(name);
+    BSTR bports = SysAllocString(port_str);
+    BSTR bdesc = SysAllocString(L"Allows inbound Remote Desktop traffic on the custom port configured in WinKit.");
+    BSTR bgrp = SysAllocString(L"WinKit");
+    bool ok = false;
+
+    if (bname && bports) {
+        INetFwRule_put_Name(rule, bname);
+        if (bdesc) INetFwRule_put_Description(rule, bdesc);
+        if (bgrp)  INetFwRule_put_Grouping(rule, bgrp);
+        /* Protocol must be set before LocalPorts in Windows Firewall COM. */
+        if (SUCCEEDED(INetFwRule_put_Protocol(rule, protocol)) &&
+            SUCCEEDED(INetFwRule_put_LocalPorts(rule, bports))) {
+            INetFwRule_put_Direction(rule, NET_FW_RULE_DIR_IN);
+            INetFwRule_put_Action(rule, NET_FW_ACTION_ALLOW);
+            INetFwRule_put_Profiles(rule, NET_FW_PROFILE2_ALL);
+            INetFwRule_put_Enabled(rule, VARIANT_TRUE);
+            ok = SUCCEEDED(INetFwRules_Add(rules, rule));
+        }
+    }
+
+    if (bname)  SysFreeString(bname);
+    if (bports) SysFreeString(bports);
+    if (bdesc)  SysFreeString(bdesc);
+    if (bgrp)   SysFreeString(bgrp);
+    INetFwRule_Release(rule);
+    return ok;
+}
+
+/* Synchronize WinKit custom RDP port inbound TCP/UDP Firewall rules.
+ * Removes stale custom rules whenever RDP is off or using the default port 3389. */
+static bool rdp_sync_custom_port_firewall(uint32_t port, bool allow_open) {
+    static const wchar_t k_tcp_rule[] = L"WinKit - Remote Desktop Custom Port (TCP-In)";
+    static const wchar_t k_udp_rule[] = L"WinKit - Remote Desktop Custom Port (UDP-In)";
+
+    INetFwPolicy2 *policy = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_NetFwPolicy2, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_INetFwPolicy2, (void **)&policy);
+    if (FAILED(hr) || !policy) return false;
+
+    INetFwRules *rules = NULL;
+    hr = INetFwPolicy2_get_Rules(policy, &rules);
+    if (FAILED(hr) || !rules) {
+        INetFwPolicy2_Release(policy);
+        return false;
+    }
+
+    BSTR btcp = SysAllocString(k_tcp_rule);
+    BSTR budp = SysAllocString(k_udp_rule);
+    if (btcp) { INetFwRules_Remove(rules, btcp); SysFreeString(btcp); }
+    if (budp) { INetFwRules_Remove(rules, budp); SysFreeString(budp); }
+
+    bool ok = true;
+    if (allow_open && port != (uint32_t)QS_RDP_DEFAULT_PORT &&
+        port >= (uint32_t)QS_RDP_MIN_PORT && port <= (uint32_t)QS_RDP_MAX_PORT) {
+        wchar_t wport[16];
+        _snwprintf(wport, (sizeof wport / sizeof wport[0]) - 1, L"%u", (unsigned)port);
+        wport[(sizeof wport / sizeof wport[0]) - 1] = L'\0';
+        bool tcp_ok = rdp_add_custom_port_rule(rules, k_tcp_rule, wport, NET_FW_IP_PROTOCOL_TCP);
+        bool udp_ok = rdp_add_custom_port_rule(rules, k_udp_rule, wport, NET_FW_IP_PROTOCOL_UDP);
+        ok = tcp_ok && udp_ok;
+    }
+
+    INetFwRules_Release(rules);
+    INetFwPolicy2_Release(policy);
+    return ok;
+}
+
+static bool stop_service_wait(SC_HANDLE svc, int timeout_ms) {
+    SERVICE_STATUS ss;
+    memset(&ss, 0, sizeof ss);
+    if (!QueryServiceStatus(svc, &ss)) return false;
+    if (ss.dwCurrentState == SERVICE_STOPPED) return true;
+    if (ss.dwCurrentState != SERVICE_STOP_PENDING) {
+        if (!ControlService(svc, SERVICE_CONTROL_STOP, &ss) &&
+            GetLastError() != ERROR_SERVICE_NOT_ACTIVE) {
+            return false;
+        }
+    }
+    int elapsed = 0;
+    while (elapsed < timeout_ms) {
+        Sleep(150);
+        elapsed += 150;
+        memset(&ss, 0, sizeof ss);
+        if (QueryServiceStatus(svc, &ss)) {
+            if (ss.dwCurrentState == SERVICE_STOPPED) return true;
+            if (ss.dwCurrentState != SERVICE_STOP_PENDING) return false;
+        }
+    }
+    return false;
+}
+
+/* Restart TermService (and any active dependent services like UmRdpService) so a
+ * newly saved RDP port starts listening immediately without a full reboot. */
+static bool restart_term_service(void) {
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+
+    SC_HANDLE svc = OpenServiceW(scm, L"TermService",
+                                 SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_START |
+                                 SERVICE_ENUMERATE_DEPENDENTS);
+    if (!svc) {
+        CloseServiceHandle(scm);
+        return false;
+    }
+
+    SERVICE_STATUS ss;
+    memset(&ss, 0, sizeof ss);
+    if (!QueryServiceStatus(svc, &ss)) {
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return false;
+    }
+    if (ss.dwCurrentState == SERVICE_STOPPED) {
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return ensure_service_started(L"TermService", false);
+    }
+
+    /* Stop any running dependent services (e.g., UmRdpService) first. */
+    DWORD dep_bytes = 0, dep_count = 0;
+    LPENUM_SERVICE_STATUSW deps = NULL;
+    if (!EnumDependentServicesW(svc, SERVICE_ACTIVE, NULL, 0, &dep_bytes, &dep_count) &&
+        GetLastError() == ERROR_MORE_DATA && dep_bytes > 0 && dep_bytes < 65536) {
+        deps = malloc(dep_bytes);
+        if (deps && EnumDependentServicesW(svc, SERVICE_ACTIVE, deps, dep_bytes,
+                                           &dep_bytes, &dep_count)) {
+            for (DWORD i = 0; i < dep_count; ++i) {
+                SC_HANDLE dsvc = OpenServiceW(scm, deps[i].lpServiceName,
+                                              SERVICE_QUERY_STATUS | SERVICE_STOP);
+                if (dsvc) {
+                    (void)stop_service_wait(dsvc, 4000);
+                    CloseServiceHandle(dsvc);
+                }
+            }
+        } else {
+            free(deps);
+            deps = NULL;
+            dep_count = 0;
+        }
+    }
+
+    bool stopped = stop_service_wait(svc, 5000);
+    bool restarted = false;
+    if (stopped) {
+        if (StartServiceW(svc, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+            for (int i = 0; i < 30; ++i) {
+                memset(&ss, 0, sizeof ss);
+                if (QueryServiceStatus(svc, &ss)) {
+                    if (ss.dwCurrentState == SERVICE_RUNNING) {
+                        restarted = true;
+                        break;
+                    }
+                    if (ss.dwCurrentState != SERVICE_START_PENDING) break;
+                }
+                Sleep(150);
+            }
+        }
+    }
+
+    if (deps) {
+        if (restarted) {
+            for (DWORD i = 0; i < dep_count; ++i) {
+                (void)ensure_service_started(deps[i].lpServiceName, false);
+            }
+        }
+        free(deps);
+    }
+
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return restarted;
+}
+
+static void read_rdp_state(qs_snapshot *out) {
+    if (!out) return;
+    DWORD dw = 0;
+    out->rdp_enabled =
+        reg_read_dword(HKEY_LOCAL_MACHINE,
+                       L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server",
+                       L"fDenyTSConnections", &dw) && (dw == 0);
+    if (reg_read_dword(HKEY_LOCAL_MACHINE,
+                       L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+                       L"UserAuthentication", &dw)) {
+        out->rdp_nla_enabled = (dw != 0);
+    } else {
+        out->rdp_nla_enabled = true;
+    }
+    if (reg_read_dword(HKEY_LOCAL_MACHINE,
+                       L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+                       L"PortNumber", &dw) && dw >= 1 && dw <= 65535) {
+        out->rdp_port = dw;
+    } else {
+        out->rdp_port = 3389;
+    }
+
+    char edition[64] = { 0 };
+    if (reg_read_sz(HKEY_LOCAL_MACHINE,
+                    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                    L"EditionID", edition, sizeof edition)) {
+        out->rdp_home_edition = qs_is_windows_home_edition(edition);
+    } else {
+        out->rdp_home_edition = false;
+    }
+
+    query_service_state(L"TermService", &out->rdp_service_installed, &out->rdp_service_running);
+}
+
+static bool defender_policy_disables_realtime(void) {
+    DWORD dw = 0;
+    if (reg_read_dword(HKEY_LOCAL_MACHINE,
+                       L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
+                       L"DisableRealtimeMonitoring", &dw) && dw != 0) {
+        return true;
+    }
+    if (reg_read_dword(HKEY_LOCAL_MACHINE,
+                       L"SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+                       L"DisableRealtimeMonitoring", &dw) && dw != 0) {
+        return true;
+    }
+    if (reg_read_dword(HKEY_LOCAL_MACHINE,
+                       L"SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+                       L"DisableAntiSpyware", &dw) && dw != 0) {
+        return true;
+    }
+    return false;
+}
+
+static bool clear_defender_realtime_policy(void) {
+    bool cleared = false;
+    DWORD dw = 0;
+    if (reg_read_dword(HKEY_LOCAL_MACHINE,
+                       L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
+                       L"DisableRealtimeMonitoring", &dw) && dw != 0) {
+        if (reg_delete_value(HKEY_LOCAL_MACHINE,
+                             L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
+                             L"DisableRealtimeMonitoring")) {
+            cleared = true;
+        }
+    }
+    if (reg_read_dword(HKEY_LOCAL_MACHINE,
+                       L"SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+                       L"DisableRealtimeMonitoring", &dw) && dw != 0) {
+        if (reg_delete_value(HKEY_LOCAL_MACHINE,
+                             L"SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+                             L"DisableRealtimeMonitoring")) {
+            cleared = true;
+        }
+    }
+    if (reg_read_dword(HKEY_LOCAL_MACHINE,
+                       L"SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+                       L"DisableAntiSpyware", &dw) && dw != 0) {
+        if (reg_delete_value(HKEY_LOCAL_MACHINE,
+                             L"SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+                             L"DisableAntiSpyware")) {
+            cleared = true;
+        }
+    }
+    return cleared;
+}
+
+static void read_antivirus_state(qs_snapshot *out) {
+    if (!out) return;
+    out->antivirus_available = false;
+    out->antivirus_enabled = false;
+    out->antivirus_service_enabled = false;
+    out->antivirus_tamper_protected = false;
+    out->antivirus_policy_disabled = defender_policy_disables_realtime();
+    out->antivirus_third_party = false;
+    out->antivirus_product[0] = '\0';
+
+    /* 1. Primary authoritative query: ROOT\Microsoft\Windows\Defender\MSFT_MpComputerStatus */
+    IWbemServices *def_svc = NULL;
+    if (connect_wmi_ns(L"ROOT\\Microsoft\\Windows\\Defender", &def_svc)) {
+        BSTR lang = SysAllocString(L"WQL");
+        BSTR query = SysAllocString(
+            L"SELECT AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, IsTamperProtected "
+            L"FROM MSFT_MpComputerStatus");
+        if (lang && query) {
+            IEnumWbemClassObject *en = NULL;
+            if (SUCCEEDED(IWbemServices_ExecQuery(
+                    def_svc, lang, query,
+                    WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                    NULL, &en)) && en) {
+                IWbemClassObject *obj = NULL;
+                ULONG got = 0;
+                if (SUCCEEDED(IEnumWbemClassObject_Next(en, 2000, 1, &obj, &got)) &&
+                    got == 1 && obj) {
+                    out->antivirus_available = true;
+                    bool av_en = false;
+                    (void)wbem_get_bool(obj, L"AMServiceEnabled", &out->antivirus_service_enabled);
+                    (void)wbem_get_bool(obj, L"AntivirusEnabled", &av_en);
+                    (void)wbem_get_bool(obj, L"RealTimeProtectionEnabled", &out->antivirus_enabled);
+                    (void)wbem_get_bool(obj, L"IsTamperProtected", &out->antivirus_tamper_protected);
+                    if (av_en || out->antivirus_service_enabled) {
+                        snprintf(out->antivirus_product, sizeof out->antivirus_product,
+                                 "Microsoft Defender");
+                    }
+                    IWbemClassObject_Release(obj);
+                }
+                IEnumWbemClassObject_Release(en);
+            }
+        }
+        SysFreeString(lang);
+        SysFreeString(query);
+        IWbemServices_Release(def_svc);
+    }
+
+    /* 2. Fallback if Defender WMI did not respond (e.g., WinDefend stopped or unavailable) */
+    if (!out->antivirus_available) {
+        bool svc_inst = false, svc_run = false;
+        query_service_state(L"WinDefend", &svc_inst, &svc_run);
+        if (svc_inst) {
+            out->antivirus_available = true;
+            out->antivirus_service_enabled = svc_run;
+            DWORD tp = 0;
+            if (reg_read_dword(HKEY_LOCAL_MACHINE,
+                               L"SOFTWARE\\Microsoft\\Windows Defender\\Features",
+                               L"TamperProtection", &tp)) {
+                out->antivirus_tamper_protected = ((tp & 1u) != 0);
+            }
+            if (svc_run && !out->antivirus_policy_disabled) {
+                DWORD dis = 0;
+                bool rtp_off = reg_read_dword(
+                    HKEY_LOCAL_MACHINE,
+                    L"SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection",
+                    L"DisableRealtimeMonitoring", &dis) && (dis != 0);
+                out->antivirus_enabled = !rtp_off;
+            }
+            snprintf(out->antivirus_product, sizeof out->antivirus_product, "Microsoft Defender");
+        }
+    }
+
+    /* 3. Supplementary SecurityCenter2 query to detect active third-party antivirus products */
+    IWbemServices *sc_svc = NULL;
+    if (connect_wmi_ns(L"ROOT\\SecurityCenter2", &sc_svc)) {
+        BSTR lang = SysAllocString(L"WQL");
+        BSTR query = SysAllocString(L"SELECT displayName, productState FROM AntiVirusProduct");
+        if (lang && query) {
+            IEnumWbemClassObject *en = NULL;
+            if (SUCCEEDED(IWbemServices_ExecQuery(
+                    sc_svc, lang, query,
+                    WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                    NULL, &en)) && en) {
+                IWbemClassObject *obj = NULL;
+                ULONG got = 0;
+                while (SUCCEEDED(IEnumWbemClassObject_Next(en, 1500, 1, &obj, &got)) &&
+                       got == 1 && obj) {
+                    char name[128] = { 0 };
+                    VARIANT vt;
+                    VariantInit(&vt);
+                    if (SUCCEEDED(IWbemClassObject_Get(obj, L"displayName", 0, &vt, NULL, NULL))) {
+                        if (vt.vt == VT_BSTR && vt.bstrVal) {
+                            wide_to_utf8(vt.bstrVal, name, sizeof name);
+                        }
+                    }
+                    VariantClear(&vt);
+
+                    uint32_t state = 0;
+                    bool has_state = wbem_get_u32(obj, L"productState", &state);
+                    if (name[0]) {
+                        if (!qs_is_defender_product_name(name) &&
+                            has_state && qs_wsc_product_is_enabled(state)) {
+                            out->antivirus_third_party = true;
+                            snprintf(out->antivirus_product, sizeof out->antivirus_product,
+                                     "%s", name);
+                        } else if (!out->antivirus_product[0]) {
+                            snprintf(out->antivirus_product, sizeof out->antivirus_product,
+                                     "%s", name);
+                        }
+                    }
+                    IWbemClassObject_Release(obj);
+                }
+                IEnumWbemClassObject_Release(en);
+            }
+        }
+        SysFreeString(lang);
+        SysFreeString(query);
+        IWbemServices_Release(sc_svc);
+    }
+}
+
+static bool defender_set_realtime_wmi(bool disable_realtime, DWORD *ret_code_out) {
+    if (ret_code_out) *ret_code_out = 1;
+    IWbemServices *svc = NULL;
+    if (!connect_wmi_ns(L"ROOT\\Microsoft\\Windows\\Defender", &svc)) return false;
+
+    BSTR cls_name = SysAllocString(L"MSFT_MpPreference");
+    BSTR method_name = SysAllocString(L"Set");
+    bool ok = false;
+
+    if (cls_name && method_name) {
+        IWbemClassObject *cls = NULL;
+        IWbemClassObject *in_def = NULL;
+        if (SUCCEEDED(IWbemServices_GetObject(svc, cls_name, 0, NULL, &cls, NULL)) && cls) {
+            if (SUCCEEDED(IWbemClassObject_GetMethod(cls, method_name, 0, &in_def, NULL)) && in_def) {
+                IWbemClassObject *in_inst = NULL;
+                if (SUCCEEDED(IWbemClassObject_SpawnInstance(in_def, 0, &in_inst)) && in_inst) {
+                    VARIANT v_dis;
+                    VariantInit(&v_dis);
+                    v_dis.vt = VT_BOOL;
+                    v_dis.boolVal = disable_realtime ? VARIANT_TRUE : VARIANT_FALSE;
+                    if (SUCCEEDED(IWbemClassObject_Put(in_inst, L"DisableRealtimeMonitoring",
+                                                       0, &v_dis, 0))) {
+                        IWbemClassObject *out_params = NULL;
+                        HRESULT hr = IWbemServices_ExecMethod(svc, cls_name, method_name,
+                                                              0, NULL, in_inst, &out_params, NULL);
+                        if (SUCCEEDED(hr)) {
+                            uint32_t rc = 0;
+                            if (out_params && wbem_get_u32(out_params, L"ReturnValue", &rc)) {
+                                if (ret_code_out) *ret_code_out = (DWORD)rc;
+                                ok = (rc == 0);
+                            } else {
+                                if (ret_code_out) *ret_code_out = 0;
+                                ok = true;
+                            }
+                        } else if (ret_code_out) {
+                            *ret_code_out = (DWORD)hr;
+                        }
+                        if (out_params) IWbemClassObject_Release(out_params);
+                    }
+                    IWbemClassObject_Release(in_inst);
+                }
+                IWbemClassObject_Release(in_def);
+            }
+            IWbemClassObject_Release(cls);
+        }
+    }
+
+    SysFreeString(cls_name);
+    SysFreeString(method_name);
+    IWbemServices_Release(svc);
     return ok;
 }
 
@@ -1012,6 +1614,10 @@ static void collect_full_snapshot(qs_service *s, qs_snapshot *out) {
         out->numlock_on_startup = qs_parse_numlock_indicators(kbd_ind);
     }
 
+    /* Security & Remote Access */
+    read_antivirus_state(out);
+    read_rdp_state(out);
+
     /* Notifications & System */
     out->notifications_enabled =
         reg_read_dword(HKEY_CURRENT_USER,
@@ -1033,10 +1639,6 @@ static void collect_full_snapshot(qs_service *s, qs_snapshot *out) {
         reg_read_dword(HKEY_LOCAL_MACHINE,
                        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock",
                        L"AllowDevelopmentWithoutDevLicense", &dw) && (dw != 0);
-    out->rdp_enabled =
-        reg_read_dword(HKEY_LOCAL_MACHINE,
-                       L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server",
-                       L"fDenyTSConnections", &dw) && (dw == 0);
     out->long_paths_enabled =
         reg_read_dword(HKEY_LOCAL_MACHINE,
                        L"SYSTEM\\CurrentControlSet\\Control\\FileSystem",
@@ -1854,13 +2456,198 @@ static void execute_cmd(qs_service *s, const qs_cmd *c, qs_snapshot *live) {
                              L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server",
                              L"fDenyTSConnections", c->bval ? 0u : 1u);
         if (ok) {
-            (void)rdp_set_firewall_group(c->bval);
-            live->rdp_enabled = c->bval;
-            snprintf(msg, sizeof msg, "Remote Desktop (RDP) %s.", c->bval ? "enabled" : "disabled");
-            push_event(s, QS_EVENT_SUCCESS, msg);
+            read_rdp_state(live);
+            bool fw_ok = rdp_set_firewall_group(c->bval);
+            bool custom_fw_ok = rdp_sync_custom_port_firewall(live->rdp_port, c->bval);
+            if (c->bval) {
+                (void)ensure_service_started(L"TermService", true);
+            }
+            read_rdp_state(live);
+            if (c->bval) {
+                if (live->rdp_home_edition) {
+                    snprintf(msg, sizeof msg,
+                             "Remote Desktop enabled in registry (note: Windows Home does not include native RDP host support).");
+                    push_event(s, QS_EVENT_WARNING, msg);
+                } else if (fw_ok && custom_fw_ok) {
+                    snprintf(msg, sizeof msg,
+                             "Remote Desktop (RDP) enabled on port %u — Firewall rule opened and service ready.",
+                             (unsigned)live->rdp_port);
+                    push_event(s, QS_EVENT_SUCCESS, msg);
+                } else {
+                    snprintf(msg, sizeof msg,
+                             "Remote Desktop (RDP) enabled on port %u (verify Windows Firewall rules).",
+                             (unsigned)live->rdp_port);
+                    push_event(s, QS_EVENT_INFO, msg);
+                }
+            } else {
+                snprintf(msg, sizeof msg,
+                         (fw_ok && custom_fw_ok) ? "Remote Desktop (RDP) disabled and Firewall rules closed."
+                                                 : "Remote Desktop (RDP) disabled.");
+                push_event(s, QS_EVENT_SUCCESS, msg);
+            }
             winkit_history_record("Quick Settings", "quick-settings", "Remote Desktop (RDP)", msg, "", true);
         } else {
             push_event(s, QS_EVENT_ERROR, "Could not update Remote Desktop setting.");
+        }
+        break;
+    }
+
+    case QS_CMD_SET_RDP_NLA:
+        if (!s->is_admin) {
+            push_event(s, QS_EVENT_WARNING,
+                       "Administrator privileges required to change Remote Desktop NLA.");
+            break;
+        }
+        ok = reg_write_dword(HKEY_LOCAL_MACHINE,
+                             L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+                             L"UserAuthentication", c->bval ? 1u : 0u);
+        if (ok) {
+            live->rdp_nla_enabled = c->bval;
+            snprintf(msg, sizeof msg, "Remote Desktop Network Level Authentication (NLA) %s.",
+                     c->bval ? "enabled" : "disabled");
+            push_event(s, QS_EVENT_SUCCESS, msg);
+            winkit_history_record("Quick Settings", "quick-settings", "Remote Desktop NLA", msg, "", true);
+        } else {
+            push_event(s, QS_EVENT_ERROR, "Could not update Remote Desktop NLA setting.");
+        }
+        break;
+
+    case QS_CMD_SET_RDP_PORT: {
+        if (!s->is_admin) {
+            push_event(s, QS_EVENT_WARNING,
+                       "Administrator privileges required to change the Remote Desktop port.");
+            break;
+        }
+        uint32_t port = c->uval;
+        if (port < (uint32_t)QS_RDP_MIN_PORT || port > (uint32_t)QS_RDP_MAX_PORT) {
+            push_event(s, QS_EVENT_ERROR, "Invalid Remote Desktop port (must be 1–65535).");
+            break;
+        }
+        ok = reg_write_dword(HKEY_LOCAL_MACHINE,
+                             L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+                             L"PortNumber", (DWORD)port);
+        if (!ok) {
+            push_event(s, QS_EVENT_ERROR, "Could not write Remote Desktop port to registry.");
+            break;
+        }
+
+        read_rdp_state(live);
+        bool fw_ok = rdp_sync_custom_port_firewall(port, live->rdp_enabled);
+        if (live->rdp_enabled && port == (uint32_t)QS_RDP_DEFAULT_PORT) {
+            (void)rdp_set_firewall_group(true);
+        }
+
+        if (live->rdp_enabled && !live->rdp_home_edition) {
+            bool in_rdp_session = (GetSystemMetrics(SM_REMOTESESSION) != 0);
+            if (in_rdp_session) {
+                snprintf(msg, sizeof msg,
+                         "RDP port saved as %u%s. Restart TermService or reboot when ready to reconnect.",
+                         (unsigned)port, fw_ok ? " and Firewall updated" : "");
+                push_event(s, QS_EVENT_INFO, msg);
+            } else {
+                bool svc_restarted = restart_term_service();
+                read_rdp_state(live);
+                if (svc_restarted) {
+                    snprintf(msg, sizeof msg,
+                             "Remote Desktop port changed to %u (%sTermService restarted).",
+                             (unsigned)port, fw_ok ? "Firewall updated & " : "");
+                    push_event(s, QS_EVENT_SUCCESS, msg);
+                } else {
+                    snprintf(msg, sizeof msg,
+                             "RDP port saved as %u%s. Restart Remote Desktop Services or reboot to apply.",
+                             (unsigned)port, fw_ok ? " and Firewall updated" : "");
+                    push_event(s, QS_EVENT_INFO, msg);
+                }
+            }
+        } else {
+            snprintf(msg, sizeof msg,
+                     "Remote Desktop port set to %u (will apply when Remote Desktop is enabled).",
+                     (unsigned)port);
+            push_event(s, QS_EVENT_SUCCESS, msg);
+        }
+        winkit_history_record("Quick Settings", "quick-settings", "Remote Desktop Port", msg, "", true);
+        break;
+    }
+
+    case QS_CMD_SET_ANTIVIRUS: {
+        if (!s->is_admin) {
+            push_event(s, QS_EVENT_WARNING,
+                       "Administrator privileges required to change Microsoft Defender Antivirus.");
+            break;
+        }
+        read_antivirus_state(live);
+        if (!live->antivirus_available) {
+            push_event(s, QS_EVENT_ERROR,
+                       "Microsoft Defender Antivirus is not available on this system.");
+            break;
+        }
+        if (live->antivirus_third_party && !live->antivirus_service_enabled) {
+            snprintf(msg, sizeof msg,
+                     "Antivirus protection is managed by %s. Manage it in that app or Windows Security.",
+                     live->antivirus_product[0] ? live->antivirus_product : "a third-party antivirus");
+            push_event(s, QS_EVENT_WARNING, msg);
+            break;
+        }
+        if (live->antivirus_tamper_protected) {
+            push_event(s, QS_EVENT_WARNING,
+                       "Tamper Protection is active in Windows Security. Turn it off there first to toggle Defender from WinKit.");
+            break;
+        }
+
+        bool target_enable = c->bval;
+        bool cleared_policy = false;
+        if (target_enable) {
+            if (live->antivirus_policy_disabled) {
+                cleared_policy = clear_defender_realtime_policy();
+            }
+            if (!live->antivirus_service_enabled) {
+                (void)ensure_service_started(L"WinDefend", false);
+            }
+        }
+
+        DWORD wmi_rc = 0;
+        bool wmi_ok = defender_set_realtime_wmi(!target_enable, &wmi_rc);
+
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            read_antivirus_state(live);
+            if (live->antivirus_enabled == target_enable) break;
+            Sleep(150);
+        }
+
+        if (live->antivirus_enabled == target_enable) {
+            if (target_enable) {
+                snprintf(msg, sizeof msg, "%s",
+                         cleared_policy
+                             ? "Microsoft Defender Real-Time Protection enabled (local policy override cleared)."
+                             : "Microsoft Defender Real-Time Protection enabled.");
+                push_event(s, QS_EVENT_SUCCESS, msg);
+            } else {
+                snprintf(msg, sizeof msg, "Microsoft Defender Real-Time Protection disabled.");
+                push_event(s, QS_EVENT_WARNING, msg);
+            }
+            winkit_history_record("Quick Settings", "quick-settings",
+                                  "Microsoft Defender Antivirus", msg, "", true);
+        } else if (live->antivirus_tamper_protected) {
+            push_event(s, QS_EVENT_WARNING,
+                       "Tamper Protection blocked the change. Turn off Tamper Protection in Windows Security first.");
+            winkit_history_record("Quick Settings", "quick-settings",
+                                  "Microsoft Defender Antivirus",
+                                  "Blocked by Windows Security Tamper Protection", "", false);
+        } else if (live->antivirus_policy_disabled) {
+            push_event(s, QS_EVENT_WARNING,
+                       "Microsoft Defender Real-Time Protection is locked by Windows Group Policy.");
+            winkit_history_record("Quick Settings", "quick-settings",
+                                  "Microsoft Defender Antivirus",
+                                  "Blocked by Windows Group Policy", "", false);
+        } else {
+            snprintf(msg, sizeof msg,
+                     "Could not %s Microsoft Defender Real-Time Protection%s (code 0x%08lx). Check Windows Security.",
+                     target_enable ? "enable" : "disable",
+                     wmi_ok ? "" : " via WMI",
+                     (unsigned long)wmi_rc);
+            push_event(s, QS_EVENT_ERROR, msg);
+            winkit_history_record("Quick Settings", "quick-settings",
+                                  "Microsoft Defender Antivirus", msg, "", false);
         }
         break;
     }
@@ -2376,6 +3163,19 @@ bool qs_service_set_dev_mode(qs_service *svc, bool enabled) {
 }
 bool qs_service_set_rdp(qs_service *svc, bool enabled) {
     return enqueue_bool_cmd(svc, QS_CMD_SET_RDP, enabled);
+}
+bool qs_service_set_rdp_nla(qs_service *svc, bool require_nla) {
+    return enqueue_bool_cmd(svc, QS_CMD_SET_RDP_NLA, require_nla);
+}
+bool qs_service_set_rdp_port(qs_service *svc, uint32_t port) {
+    qs_cmd c;
+    memset(&c, 0, sizeof c);
+    c.kind = QS_CMD_SET_RDP_PORT;
+    c.uval = port;
+    return enqueue_cmd(svc, &c);
+}
+bool qs_service_set_antivirus(qs_service *svc, bool enabled) {
+    return enqueue_bool_cmd(svc, QS_CMD_SET_ANTIVIRUS, enabled);
 }
 bool qs_service_set_long_paths(qs_service *svc, bool enabled) {
     return enqueue_bool_cmd(svc, QS_CMD_SET_LONG_PATHS, enabled);

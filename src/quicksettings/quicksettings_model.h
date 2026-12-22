@@ -12,6 +12,7 @@ typedef enum {
     QS_CAT_POWER,
     QS_CAT_EXPLORER,
     QS_CAT_INPUT,
+    QS_CAT_SECURITY,
     QS_CAT_SYSTEM,
     QS_CAT_SHORTCUTS,
     QS_CAT_COUNT,
@@ -145,13 +146,28 @@ typedef struct {
     bool prtsc_snipping_tool;
     bool numlock_on_startup;
 
+    /* Security & Remote Access (Antivirus & RDP) */
+    bool antivirus_available;        /* Defender WMI/service detected */
+    bool antivirus_enabled;          /* Real-Time Protection currently active */
+    bool antivirus_service_enabled;  /* AMServiceEnabled (WinDefend running) */
+    bool antivirus_tamper_protected; /* Tamper Protection enabled in Windows Security */
+    bool antivirus_policy_disabled;  /* Disabled by HKLM\SOFTWARE\Policies\Microsoft\Windows Defender */
+    bool antivirus_third_party;      /* Active third-party antivirus registered in SecurityCenter2 */
+    char antivirus_product[128];     /* Active AV display name */
+
+    bool rdp_enabled;                /* fDenyTSConnections == 0 */
+    bool rdp_nla_enabled;            /* RDP-Tcp\UserAuthentication != 0 */
+    bool rdp_service_running;        /* TermService currently running */
+    bool rdp_service_installed;      /* TermService exists in SCM */
+    bool rdp_home_edition;           /* Windows Home edition (no native RDP host) */
+    uint32_t rdp_port;               /* RDP-Tcp\PortNumber (default 3389) */
+
     /* Notifications & System */
     bool notifications_enabled;
     bool lockscreen_notifications;
     bool game_mode_enabled;
     bool storage_sense_enabled;
     bool developer_mode_enabled;
-    bool rdp_enabled;
     bool long_paths_enabled;
 } qs_snapshot;
 
@@ -202,5 +218,17 @@ bool qs_matches_query(const char *query, const char *title, const char *desc, co
 
 /* Brightness backend display label */
 const char *qs_brightness_backend_label(qs_brightness_backend backend);
+
+/* Security & Remote Desktop classification helpers */
+enum {
+    QS_RDP_DEFAULT_PORT = 3389,
+    QS_RDP_MIN_PORT     = 1,
+    QS_RDP_MAX_PORT     = 65535,
+};
+
+bool qs_parse_rdp_port(const char *text, uint32_t *port_out);
+bool qs_is_windows_home_edition(const char *edition_id);
+bool qs_wsc_product_is_enabled(uint32_t product_state);
+bool qs_is_defender_product_name(const char *display_name);
 
 #endif /* WINKIT_QUICKSETTINGS_MODEL_H */

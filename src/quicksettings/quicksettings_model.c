@@ -20,6 +20,8 @@ void qs_snapshot_init(qs_snapshot *snap) {
     snap->mouse_acceleration = true;
     snap->scroll_lines = 3;
     snap->window_snapping = true;
+    snap->rdp_nla_enabled = true;
+    snap->rdp_port = 3389;
     snap->notifications_enabled = true;
     snap->lockscreen_notifications = true;
     snap->game_mode_enabled = true;
@@ -37,6 +39,7 @@ const char *qs_category_label(qs_category cat) {
     case QS_CAT_POWER:         return "Power";
     case QS_CAT_EXPLORER:      return "Taskbar";
     case QS_CAT_INPUT:         return "Input";
+    case QS_CAT_SECURITY:      return "Security";
     case QS_CAT_SYSTEM:        return "System";
     case QS_CAT_SHORTCUTS:     return "Shortcuts";
     default:                   return "Quick Settings";
@@ -51,7 +54,8 @@ const char *qs_category_icon(qs_category cat) {
     case QS_CAT_POWER:         return CUI_ICON_BATTERY;
     case QS_CAT_EXPLORER:      return CUI_ICON_FOLDER;
     case QS_CAT_INPUT:         return CUI_ICON_KEYBOARD;
-    case QS_CAT_SYSTEM:        return CUI_ICON_SHIELD;
+    case QS_CAT_SECURITY:      return CUI_ICON_SHIELD;
+    case QS_CAT_SYSTEM:        return CUI_ICON_SLIDERS_HORIZONTAL;
     case QS_CAT_SHORTCUTS:     return CUI_ICON_EXTERNAL_LINK;
     default:                   return CUI_ICON_SETTINGS;
     }
@@ -164,7 +168,9 @@ static const qs_shortcut_def k_shortcuts[] = {
     { "win_update",        "Windows Update",     "ms-settings:windowsupdate",    CUI_ICON_REFRESH_CW,   "Windows Settings", "patches security restart pause updates" },
     { "win_default_apps",  "Default Apps",       "ms-settings:defaultapps",      CUI_ICON_LAYERS,       "Windows Settings", "browser file associations open with" },
     { "win_notifications", "Notifications",      "ms-settings:notifications",    CUI_ICON_BELL,         "Windows Settings", "do not disturb focus assist banners" },
-    { "win_privacy",       "Privacy & Security", "ms-settings:privacy",          CUI_ICON_SHIELD,       "Windows Settings", "permissions camera microphone location defender" },
+    { "win_defender",      "Windows Security",   "windowsdefender://threatsettings", CUI_ICON_SHIELD,   "Windows Settings", "antivirus defender virus threat tamper protection security" },
+    { "win_rdp",           "Remote Desktop",     "ms-settings:remotedesktop",    CUI_ICON_MONITOR,      "Windows Settings", "rdp remote desktop connection mstsc terminal" },
+    { "win_privacy",       "Privacy & Security", "ms-settings:privacy",          CUI_ICON_LOCK,         "Windows Settings", "permissions camera microphone location defender" },
     { "win_storage",       "Storage",            "ms-settings:storagesense",     CUI_ICON_DATABASE,     "Windows Settings", "disk space cleanup temporary files" },
     { "win_apps",          "Installed Apps",     "ms-settings:appsfeatures",     CUI_ICON_PACKAGE,      "Windows Settings", "programs uninstall optional features" },
     { "win_personalize",   "Personalization",    "ms-settings:personalization",  CUI_ICON_PALETTE,      "Windows Settings", "wallpaper background colors themes" },
@@ -198,13 +204,26 @@ static void join_sys_path(const char *system_dir, const char *name, char *out, s
     snprintf(out, cap, "%s%s%s", system_dir, has_sep ? "" : "\\", name ? name : "");
 }
 
+static bool is_uri_scheme_prefix(const char *s, size_t len) {
+    if (!s || len < 2) return false;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z'))) return false;
+    for (size_t i = 1; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 bool qs_resolve_shortcut_target(const char *target, const char *system_dir, qs_launch_spec *out) {
     if (!target || !target[0] || !out) return false;
     memset(out, 0, sizeof *out);
 
-    /* Protocol URIs (ms-settings:*, ms-screenclip:, etc.) */
+    /* Protocol URIs (ms-settings:*, ms-screenclip:, windowsdefender://*, etc.) */
     const char *colon = strchr(target, ':');
-    if (colon && colon > target && colon[1] != '\\' && colon[1] != '/') {
+    if (colon && is_uri_scheme_prefix(target, (size_t)(colon - target))) {
         snprintf(out->file, sizeof out->file, "%s", target);
         out->is_uri = true;
         return true;
@@ -355,4 +374,53 @@ const char *qs_brightness_backend_label(qs_brightness_backend backend) {
     case QS_BRIGHTNESS_DDCCI: return "External Monitor (DDC/CI)";
     default:                  return "Unavailable";
     }
+}
+
+bool qs_parse_rdp_port(const char *text, uint32_t *port_out) {
+    if (!text) return false;
+    const unsigned char *p = (const unsigned char *)text;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p < '0' || *p > '9') return false;
+
+    uint32_t val = 0;
+    while (*p >= '0' && *p <= '9') {
+        uint32_t digit = (uint32_t)(*p - '0');
+        if (val > ((uint32_t)QS_RDP_MAX_PORT - digit) / 10u) return false;
+        val = val * 10u + digit;
+        ++p;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p != '\0') return false;
+    if (val < (uint32_t)QS_RDP_MIN_PORT || val > (uint32_t)QS_RDP_MAX_PORT) return false;
+
+    if (port_out) *port_out = val;
+    return true;
+}
+
+bool qs_is_windows_home_edition(const char *edition_id) {
+    if (!edition_id || !edition_id[0]) return false;
+    static const char *const k_home_editions[] = {
+        "Core",
+        "CoreN",
+        "CoreSingleLanguage",
+        "CoreCountrySpecific",
+        "CoreConnected",
+        "CoreConnectedN",
+        "CoreConnectedSingleLanguage",
+        "CoreConnectedCountrySpecific",
+    };
+    for (size_t i = 0; i < sizeof k_home_editions / sizeof k_home_editions[0]; ++i) {
+        if (winkit_str_eq_ci(edition_id, k_home_editions[i])) return true;
+    }
+    return false;
+}
+
+bool qs_wsc_product_is_enabled(uint32_t product_state) {
+    return ((product_state >> 12) & 0xFu) == 0x1u;
+}
+
+bool qs_is_defender_product_name(const char *display_name) {
+    if (!display_name || !display_name[0]) return false;
+    return winkit_str_contains_ci(display_name, "Windows Defender") ||
+           winkit_str_contains_ci(display_name, "Microsoft Defender");
 }

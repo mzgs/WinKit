@@ -91,6 +91,9 @@ bool qs_service_set_game_mode(qs_service *svc, bool enabled);
 bool qs_service_set_storage_sense(qs_service *svc, bool enabled);
 bool qs_service_set_dev_mode(qs_service *svc, bool enabled);
 bool qs_service_set_rdp(qs_service *svc, bool enabled);
+bool qs_service_set_rdp_nla(qs_service *svc, bool require_nla);
+bool qs_service_set_rdp_port(qs_service *svc, uint32_t port);
+bool qs_service_set_antivirus(qs_service *svc, bool enabled);
 bool qs_service_set_long_paths(qs_service *svc, bool enabled);
 
 /* Quick actions & Windows Settings / Control Panel shortcuts */

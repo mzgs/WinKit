@@ -164,6 +164,64 @@ static void test_model_catalogs_and_helpers(void) {
     CHECK(strcmp(spec.file, "ms-settings:network-status") == 0);
     CHECK(spec.params[0] == '\0');
 
+    CHECK(qs_resolve_shortcut_target("windowsdefender://threatsettings", "C:\\Windows\\System32", &spec));
+    CHECK(spec.is_uri);
+    CHECK(strcmp(spec.file, "windowsdefender://threatsettings") == 0);
+    CHECK(spec.params[0] == '\0');
+
+    CHECK(qs_resolve_shortcut_target("ms-settings:remotedesktop", "C:\\Windows\\System32", &spec));
+    CHECK(spec.is_uri);
+    CHECK(strcmp(spec.file, "ms-settings:remotedesktop") == 0);
+    CHECK(spec.params[0] == '\0');
+
+    CHECK(qs_resolve_shortcut_target("C:\\Windows\\notepad.exe", "C:\\Windows\\System32", &spec));
+    CHECK(!spec.is_uri);
+    CHECK(strcmp(spec.file, "C:\\Windows\\notepad.exe") == 0);
+
+    CHECK(qs_resolve_shortcut_target("C:/Windows/notepad.exe", "C:\\Windows\\System32", &spec));
+    CHECK(!spec.is_uri);
+    CHECK(strcmp(spec.file, "C:/Windows/notepad.exe") == 0);
+
+    /* Home edition, SecurityCenter2 state & Defender product classification */
+    uint32_t port = 0;
+    CHECK(qs_parse_rdp_port("3389", &port) && port == 3389u);
+    CHECK(qs_parse_rdp_port("1", &port) && port == 1u);
+    CHECK(qs_parse_rdp_port("65535", &port) && port == 65535u);
+    CHECK(qs_parse_rdp_port("  43389 \t", &port) && port == 43389u);
+    CHECK(!qs_parse_rdp_port("", &port));
+    CHECK(!qs_parse_rdp_port(NULL, &port));
+    CHECK(!qs_parse_rdp_port("0", &port));
+    CHECK(!qs_parse_rdp_port("65536", &port));
+    CHECK(!qs_parse_rdp_port("9999999999", &port));
+    CHECK(!qs_parse_rdp_port("-3389", &port));
+    CHECK(!qs_parse_rdp_port("+3389", &port));
+    CHECK(!qs_parse_rdp_port("3389abc", &port));
+    CHECK(!qs_parse_rdp_port("0x0D3D", &port));
+
+    CHECK(qs_is_windows_home_edition("Core"));
+    CHECK(qs_is_windows_home_edition("CoreSingleLanguage"));
+    CHECK(qs_is_windows_home_edition("corecountryspecific"));
+    CHECK(qs_is_windows_home_edition("CoreN"));
+    CHECK(!qs_is_windows_home_edition("Professional"));
+    CHECK(!qs_is_windows_home_edition("Enterprise"));
+    CHECK(!qs_is_windows_home_edition("ServerStandardCore"));
+    CHECK(!qs_is_windows_home_edition(""));
+    CHECK(!qs_is_windows_home_edition(NULL));
+
+    CHECK(qs_wsc_product_is_enabled(0x061000u));
+    CHECK(qs_wsc_product_is_enabled(0x041000u));
+    CHECK(!qs_wsc_product_is_enabled(0x060000u));
+    CHECK(!qs_wsc_product_is_enabled(0x040000u));
+    CHECK(!qs_wsc_product_is_enabled(0x042000u));
+    CHECK(!qs_wsc_product_is_enabled(0x043000u));
+
+    CHECK(qs_is_defender_product_name("Windows Defender"));
+    CHECK(qs_is_defender_product_name("Microsoft Defender Antivirus"));
+    CHECK(!qs_is_defender_product_name("Bitdefender Antivirus"));
+    CHECK(!qs_is_defender_product_name("Kaspersky Standard"));
+    CHECK(!qs_is_defender_product_name(""));
+    CHECK(!qs_is_defender_product_name(NULL));
+
     CHECK(!qs_resolve_shortcut_target("", "C:\\Windows\\System32", &spec));
     CHECK(!qs_resolve_shortcut_target(NULL, "C:\\Windows\\System32", &spec));
 
@@ -202,15 +260,21 @@ static void test_live_scan_and_keep_awake(void) {
     CHECK(snap.audio_in_volume >= 0 && snap.audio_in_volume <= 100);
     CHECK(snap.mouse_speed >= 1 && snap.mouse_speed <= 20);
     CHECK(snap.scroll_lines >= 1 && snap.scroll_lines <= 12);
+    CHECK(snap.rdp_port >= 1 && snap.rdp_port <= 65535);
     CHECK(snap.power_plan_count <= QS_MAX_POWER_PLANS);
     if (snap.power_plan_count > 0) {
         CHECK(snap.active_power_plan_idx >= -1 &&
               snap.active_power_plan_idx < (int)snap.power_plan_count);
     }
-    printf("quicksettings_service live scan: %.1f ms (plans=%zu, audio_out=%s %d%%, bright=%s)\n",
+    printf("quicksettings_service live scan: %.1f ms (plans=%zu, audio_out=%s %d%%, bright=%s, av=%s/%s tamper=%s, rdp=%s:%u)\n",
            ms, snap.power_plan_count,
            snap.audio_out_available ? "yes" : "no", snap.audio_out_volume,
-           qs_brightness_backend_label(snap.brightness_backend));
+           qs_brightness_backend_label(snap.brightness_backend),
+           snap.antivirus_available ? "yes" : "no",
+           snap.antivirus_enabled ? "on" : "off",
+           snap.antivirus_tamper_protected ? "on" : "off",
+           snap.rdp_enabled ? "on" : "off",
+           (unsigned)snap.rdp_port);
 
     /* Exercise Keep Awake on and back off cleanly (process-local execution state only) */
     CHECK(qs_service_set_keep_awake(svc, true, true));
@@ -283,6 +347,15 @@ static void test_page_headless_render(void) {
     page.snap.hibernation_supported = true;
     page.snap.hibernation_enabled = true;
     page.snap.hiberfile_bytes = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+    page.snap.antivirus_available = true;
+    page.snap.antivirus_service_enabled = true;
+    page.snap.antivirus_enabled = true;
+    snprintf(page.snap.antivirus_product, sizeof page.snap.antivirus_product, "Microsoft Defender");
+    page.snap.rdp_enabled = true;
+    page.snap.rdp_nla_enabled = true;
+    page.snap.rdp_service_installed = true;
+    page.snap.rdp_service_running = true;
+    page.snap.rdp_port = 3389;
 
     /* Render across wide/medium/narrow and Light/Dark themes */
     const float widths[] = { 1280.0f, 920.0f, 520.0f };
@@ -322,7 +395,51 @@ static void test_page_headless_render(void) {
     quicksettings_page_draw(&page, ui, NULL, false);
     cui_end_frame(ui);
 
+    /* Render Security & Remote Access edge states (Tamper Lock, Policy Disabled, 3rd-Party AV, Home RDP) */
+    page.active_category = QS_CAT_SECURITY;
+    page.snap.antivirus_tamper_protected = true;
+    page.snap.rdp_home_edition = true;
+    cui_begin_frame(ui, 0.016f);
+    quicksettings_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
+    page.snap.antivirus_tamper_protected = false;
+    page.snap.antivirus_enabled = false;
+    page.snap.antivirus_policy_disabled = true;
+    page.snap.rdp_enabled = false;
+    cui_begin_frame(ui, 0.016f);
+    quicksettings_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
+    page.snap.antivirus_third_party = true;
+    page.snap.antivirus_service_enabled = false;
+    snprintf(page.snap.antivirus_product, sizeof page.snap.antivirus_product, "Bitdefender Antivirus");
+    page.snap.rdp_enabled = true;
+    page.snap.rdp_home_edition = false;
+    page.snap.rdp_port = 3390;
+    cui_begin_frame(ui, 0.016f);
+    quicksettings_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+    CHECK(strcmp(page.rdp_port_buf, "3390") == 0);
+
+    /* Invalid port edit shows validation hint without crashing */
+    snprintf(page.rdp_port_buf, sizeof page.rdp_port_buf, "99999");
+    cui_begin_frame(ui, 0.016f);
+    quicksettings_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
     /* Render search hit and search miss states */
+    page.active_category = QS_CAT_ALL;
+    snprintf(page.filter, sizeof page.filter, "antivirus");
+    cui_begin_frame(ui, 0.016f);
+    quicksettings_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
+    snprintf(page.filter, sizeof page.filter, "remote desktop");
+    cui_begin_frame(ui, 0.016f);
+    quicksettings_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
     snprintf(page.filter, sizeof page.filter, "taskbar");
     quicksettings_page_focus_search(&page);
     cui_begin_frame(ui, 0.016f);

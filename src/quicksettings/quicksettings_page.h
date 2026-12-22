@@ -22,6 +22,11 @@ typedef struct {
     bool power_source_initialized;
     bool admin_banner_dismissed;
 
+    /* Inline RDP Port input buffer */
+    char rdp_port_buf[16];
+    uint32_t rdp_port_synced;
+    bool rdp_port_initialized;
+
     /* Synced live state */
     qs_service_status status;
     uint64_t synced_gen;

@@ -182,6 +182,30 @@ static void on_pal_clear_clipboard(cui_ctx *ui, void *user) {
     if (page && page->service) qs_service_run_action(page->service, QS_ACTION_CLEAR_CLIPBOARD);
 }
 
+static void on_pal_toggle_antivirus(cui_ctx *ui, void *user) {
+    (void)ui;
+    quicksettings_page_state *page = user;
+    if (!page || !page->service) return;
+    bool next = !page->snap.antivirus_enabled;
+    if (page->status.is_admin && page->snap.antivirus_available &&
+        !page->snap.antivirus_tamper_protected &&
+        !(page->snap.antivirus_third_party && !page->snap.antivirus_service_enabled)) {
+        page->snap.antivirus_enabled = next;
+    }
+    qs_service_set_antivirus(page->service, next);
+}
+
+static void on_pal_toggle_rdp(cui_ctx *ui, void *user) {
+    (void)ui;
+    quicksettings_page_state *page = user;
+    if (!page || !page->service) return;
+    bool next = !page->snap.rdp_enabled;
+    if (page->status.is_admin) {
+        page->snap.rdp_enabled = next;
+    }
+    qs_service_set_rdp(page->service, next);
+}
+
 void quicksettings_page_provide_palette_commands(quicksettings_page_state *page,
                                                  app_palette_builder *builder) {
     if (!page || !builder) return;
@@ -268,6 +292,24 @@ void quicksettings_page_provide_palette_commands(quicksettings_page_state *page,
         .on_trigger = on_pal_clear_clipboard,
         .user = page,
     });
+    app_palette_add(builder, &(app_palette_command){
+        .title = page->snap.antivirus_enabled
+            ? "Quick Settings: Disable Microsoft Defender Antivirus"
+            : "Quick Settings: Enable Microsoft Defender Antivirus",
+        .icon = CUI_ICON_SHIELD,
+        .group = "Quick Settings",
+        .on_trigger = on_pal_toggle_antivirus,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = page->snap.rdp_enabled
+            ? "Quick Settings: Disable Remote Desktop (RDP)"
+            : "Quick Settings: Enable Remote Desktop (RDP)",
+        .icon = CUI_ICON_MONITOR,
+        .group = "Quick Settings",
+        .on_trigger = on_pal_toggle_rdp,
+        .user = page,
+    });
 }
 
 /* ---------------- Reusable UI Building Blocks ---------------- */
@@ -298,6 +340,27 @@ static bool draw_admin_switch_row(cui_ctx *ui, const char *label, const char *de
             changed = cui_switch(ui, label, value,
                                  .description = desc,
                                  .disabled = locked || extra_disabled);
+        }
+        cui_badge(ui, "Admin", .icon = CUI_ICON_SHIELD,
+                  .tone = is_admin ? CUI_TONE_NEUTRAL : CUI_TONE_INFO,
+                  .size = CUI_SIZE_SM);
+    }
+    return changed;
+}
+
+static bool draw_status_admin_switch_row(cui_ctx *ui, const char *label, const char *desc,
+                                         bool *value, bool is_admin, bool extra_disabled,
+                                         const char *status_badge, cui_tone status_tone) {
+    bool locked = !is_admin;
+    bool changed = false;
+    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+        cui_box(ui, .width = CUI_FILL) {
+            changed = cui_switch(ui, label, value,
+                                 .description = desc,
+                                 .disabled = locked || extra_disabled);
+        }
+        if (status_badge && status_badge[0]) {
+            cui_badge(ui, status_badge, .tone = status_tone, .size = CUI_SIZE_SM);
         }
         cui_badge(ui, "Admin", .icon = CUI_ICON_SHIELD,
                   .tone = is_admin ? CUI_TONE_NEUTRAL : CUI_TONE_INFO,
@@ -1138,6 +1201,232 @@ static bool draw_input_card(quicksettings_page_state *page, cui_ctx *ui) {
     return true;
 }
 
+static bool draw_security_card(quicksettings_page_state *page, cui_ctx *ui) {
+    if (!category_visible(page, QS_CAT_SECURITY)) return false;
+    const char *q = page->filter;
+
+    bool show_av = qs_matches_query(
+        q, "Antivirus (Microsoft Defender)",
+        "Enable or disable Microsoft Defender real-time antivirus protection",
+        "antivirus defender virus malware security real-time realtime protection tamper");
+    bool show_rdp = qs_matches_query(
+        q, "Remote Desktop (RDP)",
+        "Enable or disable incoming Remote Desktop connections, port, TermService, and Firewall rules",
+        "rdp remote desktop mstsc terminal server nla firewall port 3389");
+    if (!show_av && !show_rdp) return false;
+
+    cui_card(ui, .id = "qs-card-security", .width = CUI_FILL, .pad_x = 14, .pad_y = 14,
+             .gap = 10, .radius = 10) {
+        draw_card_header(ui, CUI_ICON_SHIELD, "Security & Remote Access",
+                         "Microsoft Defender real-time antivirus and Windows Remote Desktop (RDP).",
+                         NULL, CUI_TONE_NEUTRAL);
+
+        if (show_av) {
+            bool third_party_only = page->snap.antivirus_third_party &&
+                                    !page->snap.antivirus_service_enabled;
+            const char *av_badge = NULL;
+            cui_tone av_tone = CUI_TONE_NEUTRAL;
+            char av_desc[192] = "Checking Microsoft Defender Antivirus status…";
+
+            if (page->status.loaded) {
+                if (third_party_only) {
+                    av_badge = "3rd-Party AV";
+                    av_tone = CUI_TONE_INFO;
+                    snprintf(av_desc, sizeof av_desc,
+                             "Managed by %s (Microsoft Defender is inactive)",
+                             page->snap.antivirus_product[0]
+                                 ? page->snap.antivirus_product
+                                 : "third-party antivirus");
+                } else if (!page->snap.antivirus_available) {
+                    av_badge = "Unavailable";
+                    av_tone = CUI_TONE_NEUTRAL;
+                    snprintf(av_desc, sizeof av_desc,
+                             "Microsoft Defender Antivirus was not detected on this system");
+                } else if (page->snap.antivirus_tamper_protected) {
+                    av_badge = page->snap.antivirus_enabled ? "Tamper Lock" : "Locked";
+                    av_tone = CUI_TONE_WARNING;
+                    snprintf(av_desc, sizeof av_desc,
+                             "Tamper Protection is on — disable it in Windows Security to toggle Defender here");
+                } else if (page->snap.antivirus_enabled) {
+                    av_badge = "Protected";
+                    av_tone = CUI_TONE_SUCCESS;
+                    snprintf(av_desc, sizeof av_desc,
+                             "Real-time antivirus protection is actively scanning files and downloads");
+                } else if (page->snap.antivirus_policy_disabled) {
+                    av_badge = "Disabled";
+                    av_tone = CUI_TONE_DANGER;
+                    snprintf(av_desc, sizeof av_desc,
+                             "Disabled by local Windows policy — turning on clears the override and re-enables Defender");
+                } else {
+                    av_badge = "Disabled";
+                    av_tone = CUI_TONE_DANGER;
+                    snprintf(av_desc, sizeof av_desc,
+                             "Real-time antivirus protection is turned off");
+                }
+            }
+
+            bool av_extra_disabled = !page->snap.antivirus_available ||
+                                     page->snap.antivirus_tamper_protected ||
+                                     third_party_only;
+            if (draw_status_admin_switch_row(ui, "Antivirus (Microsoft Defender)", av_desc,
+                                             &page->snap.antivirus_enabled,
+                                             page->status.is_admin, av_extra_disabled,
+                                             av_badge, av_tone)) {
+                if (page->service) {
+                    qs_service_set_antivirus(page->service, page->snap.antivirus_enabled);
+                }
+            }
+        }
+
+        if (show_av && show_rdp) cui_separator(ui);
+
+        if (show_rdp) {
+            const char *rdp_badge = NULL;
+            cui_tone rdp_tone = CUI_TONE_NEUTRAL;
+            char rdp_desc[192] = "Allow incoming Remote Desktop connections, start TermService, and toggle Firewall rules";
+
+            if (page->status.loaded) {
+                rdp_badge = page->snap.rdp_enabled ? "Enabled" : "Disabled";
+                rdp_tone = page->snap.rdp_enabled ? CUI_TONE_SUCCESS : CUI_TONE_NEUTRAL;
+                if (page->snap.rdp_enabled) {
+                    if (page->snap.rdp_home_edition) {
+                        snprintf(rdp_desc, sizeof rdp_desc,
+                                 "Registry & Firewall enabled (Windows Home has no native RDP host)");
+                    } else {
+                        snprintf(rdp_desc, sizeof rdp_desc,
+                                 "Accepting connections · Port %u · Service %s",
+                                 (unsigned)(page->snap.rdp_port ? page->snap.rdp_port : 3389u),
+                                 page->snap.rdp_service_running ? "Running" : "Stopped");
+                    }
+                } else if (page->snap.rdp_home_edition) {
+                    snprintf(rdp_desc, sizeof rdp_desc,
+                             "Windows Home edition does not include native Remote Desktop host support");
+                }
+            }
+
+            if (draw_status_admin_switch_row(ui, "Remote Desktop (RDP)", rdp_desc,
+                                             &page->snap.rdp_enabled,
+                                             page->status.is_admin, false,
+                                             rdp_badge, rdp_tone)) {
+                if (page->service) {
+                    qs_service_set_rdp(page->service, page->snap.rdp_enabled);
+                }
+            }
+            {
+                uint32_t cur_port = (page->snap.rdp_port >= (uint32_t)QS_RDP_MIN_PORT &&
+                                     page->snap.rdp_port <= (uint32_t)QS_RDP_MAX_PORT)
+                    ? page->snap.rdp_port
+                    : (uint32_t)QS_RDP_DEFAULT_PORT;
+                if (!page->rdp_port_initialized || cur_port != page->rdp_port_synced) {
+                    page->rdp_port_synced = cur_port;
+                    page->rdp_port_initialized = true;
+                    snprintf(page->rdp_port_buf, sizeof page->rdp_port_buf, "%u", (unsigned)cur_port);
+                }
+
+                uint32_t parsed_port = 0;
+                bool port_valid = qs_parse_rdp_port(page->rdp_port_buf, &parsed_port);
+                bool port_dirty = port_valid && (parsed_port != cur_port);
+
+                cui_column(ui, .width = CUI_FILL, .pad_left = 20, .gap = 8) {
+                    if (page->snap.rdp_enabled) {
+                        if (cui_checkbox(ui, "Require Network Level Authentication (NLA)",
+                                         &page->snap.rdp_nla_enabled,
+                                         .disabled = !page->status.is_admin)) {
+                            if (page->service) {
+                                qs_service_set_rdp_nla(page->service, page->snap.rdp_nla_enabled);
+                            }
+                        }
+                    }
+
+                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+                        cui_text(ui, "Port", .font = CUI_FONT_MEDIUM, .size = 12,
+                                 .color = CUI_COLOR_TEXT_SECONDARY);
+                        int port_ev = cui_input(ui, "qs-rdp-port",
+                                                page->rdp_port_buf, sizeof page->rdp_port_buf,
+                                                .placeholder = "3389",
+                                                .size = CUI_SIZE_SM,
+                                                .width = CUI_PX(86),
+                                                .disabled = !page->status.is_admin);
+                        bool trigger_apply = ((port_ev & CUI_SUBMITTED) != 0) &&
+                                             page->status.is_admin && port_valid && port_dirty;
+
+                        if (cui_button(ui, "Apply###qs-rdp-port-apply",
+                                       .variant = port_dirty ? CUI_BUTTON_PRIMARY : CUI_BUTTON_SECONDARY,
+                                       .size = CUI_SIZE_SM,
+                                       .disabled = !page->status.is_admin || !port_valid || !port_dirty,
+                                       .tooltip = "Save RDP port, update Windows Firewall, and restart TermService")) {
+                            trigger_apply = true;
+                        }
+                        if (trigger_apply) {
+                            page->snap.rdp_port = parsed_port;
+                            page->rdp_port_synced = parsed_port;
+                            snprintf(page->rdp_port_buf, sizeof page->rdp_port_buf,
+                                     "%u", (unsigned)parsed_port);
+                            if (page->service) {
+                                qs_service_set_rdp_port(page->service, parsed_port);
+                            }
+                        }
+
+                        if (cur_port != (uint32_t)QS_RDP_DEFAULT_PORT) {
+                            if (cui_button(ui, "Reset 3389###qs-rdp-port-reset",
+                                           .variant = CUI_BUTTON_GHOST,
+                                           .size = CUI_SIZE_SM,
+                                           .disabled = !page->status.is_admin,
+                                           .tooltip = "Restore default Remote Desktop port (3389)")) {
+                                page->snap.rdp_port = (uint32_t)QS_RDP_DEFAULT_PORT;
+                                page->rdp_port_synced = (uint32_t)QS_RDP_DEFAULT_PORT;
+                                snprintf(page->rdp_port_buf, sizeof page->rdp_port_buf,
+                                         "%u", (unsigned)QS_RDP_DEFAULT_PORT);
+                                if (page->service) {
+                                    qs_service_set_rdp_port(page->service, (uint32_t)QS_RDP_DEFAULT_PORT);
+                                }
+                            }
+                        }
+
+                        if (!port_valid && page->rdp_port_buf[0]) {
+                            cui_text(ui, "1–65535", .size = 11.5f, .color = CUI_COLOR_DANGER);
+                        } else if (cur_port != (uint32_t)QS_RDP_DEFAULT_PORT) {
+                            cui_text(ui, "Custom · Firewall synced", .size = 11.5f,
+                                     .color = CUI_COLOR_TEXT_MUTED);
+                        } else {
+                            cui_text(ui, "Default 3389", .size = 11.5f,
+                                     .color = CUI_COLOR_TEXT_MUTED);
+                        }
+                    }
+                }
+            }
+        }
+
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
+            if (show_av) {
+                if (cui_button(ui, "Windows Security", .icon = CUI_ICON_EXTERNAL_LINK,
+                               .variant = page->snap.antivirus_tamper_protected
+                                              ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST,
+                               .size = CUI_SIZE_SM,
+                               .tooltip = "Open Virus & threat protection settings (Tamper Protection)")) {
+                    if (page->service &&
+                        !qs_service_open_shortcut(page->service, "Windows Security",
+                                                  "windowsdefender://threatsettings")) {
+                        cui_request_redraw(ui);
+                    }
+                }
+            }
+            if (show_rdp) {
+                if (cui_button(ui, "Remote Desktop Settings", .icon = CUI_ICON_EXTERNAL_LINK,
+                               .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                               .tooltip = "Open Windows Remote Desktop settings")) {
+                    if (page->service &&
+                        !qs_service_open_shortcut(page->service, "Remote Desktop",
+                                                  "ms-settings:remotedesktop")) {
+                        cui_request_redraw(ui);
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 static bool draw_system_card(quicksettings_page_state *page, cui_ctx *ui) {
     if (!category_visible(page, QS_CAT_SYSTEM)) return false;
     const char *q = page->filter;
@@ -1157,21 +1446,18 @@ static bool draw_system_card(quicksettings_page_state *page, cui_ctx *ui) {
     bool show_dev = qs_matches_query(q, "Developer Mode",
                                      "Allow unprivileged symlinks, sideloading, and Windows dev tools",
                                      "developer mode symlink git sideload dev");
-    bool show_rdp = qs_matches_query(q, "Remote Desktop (RDP)",
-                                     "Allow incoming Remote Desktop connections and Firewall rules",
-                                     "rdp remote desktop mstsc firewall");
     bool show_long = qs_matches_query(q, "Win32 Long File Paths",
                                       "Remove the legacy 260-character MAX_PATH limit",
                                       "long paths max_path git build filesystem");
 
     bool any_user = show_notifs || show_lock_n || show_game || show_sense;
-    bool any_admin = show_dev || show_rdp || show_long;
+    bool any_admin = show_dev || show_long;
     if (!any_user && !any_admin) return false;
 
     cui_card(ui, .id = "qs-card-system", .width = CUI_FILL, .pad_x = 14, .pad_y = 14,
              .gap = 10, .radius = 10) {
-        draw_card_header(ui, CUI_ICON_SHIELD, "System & Privacy",
-                         "Notifications, Gaming, Storage Sense, Developer Mode, and Remote Desktop.",
+        draw_card_header(ui, CUI_ICON_SLIDERS_HORIZONTAL, "System & Privacy",
+                         "Notifications, Gaming, Storage Sense, Developer Mode, and Win32 Long Paths.",
                          NULL, CUI_TONE_NEUTRAL);
 
         if (show_notifs) {
@@ -1217,16 +1503,6 @@ static bool draw_system_card(quicksettings_page_state *page, cui_ctx *ui) {
                                       page->status.is_admin, false)) {
                 if (page->service) {
                     qs_service_set_dev_mode(page->service, page->snap.developer_mode_enabled);
-                }
-            }
-        }
-        if (show_rdp) {
-            if (draw_admin_switch_row(ui, "Remote Desktop (RDP)",
-                                      "Allow Remote Desktop connections and toggle its Firewall rule group",
-                                      &page->snap.rdp_enabled,
-                                      page->status.is_admin, false)) {
-                if (page->service) {
-                    qs_service_set_rdp(page->service, page->snap.rdp_enabled);
                 }
             }
         }
@@ -1385,7 +1661,7 @@ void quicksettings_page_draw(quicksettings_page_state *page, cui_ctx *ui,
                         .border_color = CUI_COLOR_BORDER_SUBTLE,
                         .align = CUI_ALIGN_CENTER, .wrap = true) {
                     cui_icon(ui, CUI_ICON_SHIELD, 15, CUI_COLOR_INFO);
-                    cui_text(ui, "Most Quick Settings apply immediately. Settings marked Admin (Fast Startup, Hibernation, Developer Mode, RDP, Long Paths) require elevation.",
+                    cui_text(ui, "Most Quick Settings apply immediately. Settings marked Admin (Antivirus, Remote Desktop, Fast Startup, Hibernation, Developer Mode, Long Paths) require elevation.",
                              .size = 12, .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL);
                     if (cui_button(ui, "Restart as Administrator", .icon = CUI_ICON_SHIELD,
                                    .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
@@ -1413,6 +1689,7 @@ void quicksettings_page_draw(quicksettings_page_state *page, cui_ctx *ui,
                 if (two_col) {
                     cui_row(ui, .width = CUI_FILL, .gap = 12, .align = CUI_ALIGN_STRETCH) {
                         cui_column(ui, .width = CUI_FILL, .gap = 12) {
+                            if (draw_security_card(page, ui)) any_shown = true;
                             if (draw_audio_display_card(page, ui)) any_shown = true;
                             if (draw_appearance_card(page, ui)) any_shown = true;
                             if (draw_power_card(page, ui)) any_shown = true;
@@ -1424,6 +1701,7 @@ void quicksettings_page_draw(quicksettings_page_state *page, cui_ctx *ui,
                         }
                     }
                 } else {
+                    if (draw_security_card(page, ui)) any_shown = true;
                     if (draw_audio_display_card(page, ui)) any_shown = true;
                     if (draw_appearance_card(page, ui)) any_shown = true;
                     if (draw_power_card(page, ui)) any_shown = true;
@@ -1440,7 +1718,7 @@ void quicksettings_page_draw(quicksettings_page_state *page, cui_ctx *ui,
                         cui_icon(ui, CUI_ICON_SEARCH, 26, CUI_COLOR_TEXT_MUTED);
                         cui_text(ui, "No quick settings match your filter.",
                                  .font = CUI_FONT_MEDIUM, .size = 14);
-                        cui_text(ui, "Try searching for volume, dark mode, taskbar, mouse, sleep, or a Windows setting.",
+                        cui_text(ui, "Try searching for antivirus, remote desktop, volume, dark mode, taskbar, mouse, or sleep.",
                                  .size = 12, .color = CUI_COLOR_TEXT_MUTED);
                         if (cui_button(ui, "Clear Filter", .variant = CUI_BUTTON_SECONDARY,
                                        .size = CUI_SIZE_SM)) {
