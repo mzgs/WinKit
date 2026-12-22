@@ -24,6 +24,7 @@ Useful options:
 
 - **Fresh Install** (`src/fresh/`): Guided post-install setup workflow for a fresh Windows PC with one-click *Everyday*, *Developer*, *Gaming*, and *Privacy & Minimal* profiles, **"Capture This PC"** profile generator (snapshots installed WinGet apps, custom extra package IDs, and applied tweaks into a portable JSON plan), live readiness scanning, System Restore Point creation, preset-based bloatware removal, Windows tweak application, curated essential runtimes, searchable essential apps picker, optional app upgrades, live terminal log drawer, and JSON plan export/import (`Ctrl+S`).
 - **Apps** (`src/apps/`): Installed app inventory with local app icons, available updates, WinGet/Store discovery search, batch install/upgrade/uninstall queue, **Pin / Ignore Updates** (`winget pin`), **Export / Import Installed Apps** JSON (`Ctrl+S`), and a **Deep Uninstall Leftover Scanner** (finds remnant AppData, ProgramData, Program Files, and Registry keys with safe Recycle Bin cleanup).
+- **Quick Settings** (`src/quicksettings/`): Instant live Windows control panel for **Audio & Display** (Core Audio speaker/microphone sliders & mute toggles, WMI/DDC-CI display brightness), **Appearance & Theme** (live Dark/Light mode for Apps & Taskbar, Acrylic/Mica transparency, accent colors, window animations), **Power & Sleep** (live power plans, **Keep Awake** execution lock, AC/Battery screen & sleep timeouts, Fast Startup, Hibernation), **Taskbar & File Explorer** (alignment, search bar style, auto-hide, clock seconds, right-click End Task, file extensions, hidden/system files, desktop icons, compact view), **Input & Productivity** (pointer speed, instant mouse acceleration toggle, scroll lines, left-handed swap, window snapping, Clipboard History, PrtSc Snipping, Num Lock), **System & Privacy** (notifications, lock screen banners, Game Mode, Storage Sense, Developer Mode, RDP, Long Paths), one-click **Quick Actions** (Lock PC, Display Off, Sleep, Restart Explorer, Empty Recycle Bin, Flush DNS, Clear Clipboard, Snip Screen), and **Windows Settings / Classic Panel** launchers.
 - **Tweak** (`src/tweak/`): 70+ categorized Privacy, AI, UI & Explorer, Performance, Gaming, and Network/Update tweaks plus an integrated **Remove Apps** card (`src/bloat/`) with live detection, staged apply/discard review, one-click **Reinforce**, automatic `tweak-backup.json`, System Restore Point integration, Explorer restart helper, and JSON profile export/import (`Ctrl+S`).
 - **Startup & Services** (`src/startup/`): Unified Windows control center for **Startup** apps (Run/RunOnce, Startup Folders, UWP StartupTasks, Task Manager `StartupApproved`, plus deeper **Winlogon**, **IFEO Debugger**, and **BHO** entries), **Scheduled Tasks** (COM), **Windows Services** (SCM), and **Running Processes** (with **Kill Process Tree**, **Priority**, and **CPU Affinity** controls), plus **Authenticode Digital Signature** badges (`WinVerifyTrust`) and an **Unsigned Only** audit filter across all tabs, slide-over detail inspector, and JSON snapshot export (`Ctrl+S`).
 - **Context Menu** (`src/ctxmenu/`): Manage Windows right-click menus across **Shell Verbs** (including cascading submenus), **Shell Extensions** (COM & Win11 MSIX), **Send To**, and **New Menu** (`ShellNew`), plus a Windows 11 Classic/Modern switcher and JSON export (`Ctrl+S`).
@@ -47,6 +48,7 @@ resources/             Windows icon (app.png, app.ico, generate_icon.ps1) & vers
 src/
   fresh/               Fresh Install profiles, runtime catalog, Capture This PC, headless plan runner
   apps/                WinGet parser/pins/export, local icon cache, Deep Uninstall leftover scanner, Apps page
+  quicksettings/       Instant Windows controls (audio, brightness, theme, power, taskbar, input, actions & shortcuts)
   tweak/               Registry/power tweak catalog, live evaluator, backup/profile service, Tweak page
   cleaner/             Cleanup targets, Disk Space Analyzer, 3-stage Duplicate Finder, Leftover AppData scanner
   disk/                Disk inventory, safe eject, USB Virus Cleaner, SMART health, Speed/USB testers, Drive Wiper
@@ -65,7 +67,7 @@ src/
   log/                 Thread-safe, size-capped file logger & Windows crash handlers (`app_log_*`)
   settings/            JSON persistence, atomic writes, keybinding dispatch & conflicts
   platform/            Windows dark mode (DWM), window positioning, UAC elevation, WinHTTP update checks
-tests/                 19 unit test suites + 2 graphical desktop smoke tests (21 CTest targets total)
+tests/                 20 unit test suites + 2 graphical desktop smoke tests (22 CTest targets total)
 ```
 
 ## App chrome & settings
@@ -73,7 +75,7 @@ tests/                 19 unit test suites + 2 graphical desktop smoke tests (21
 - **Menu bar & shortcuts**: **File**, **Edit**, **View**, and **Help** menus, **Ctrl+K** Command Palette (searchable across navigation and every tool's commands), **Ctrl+F** search focus on every page, **Ctrl+S** export on 9 exportable pages, **Ctrl+B** sidebar toggle, **Ctrl+,** Settings, **Ctrl+Q** quit, and **F11** fullscreen.
 - **General & Appearance settings**: Default startup page, automatic System Restore Point preference, silent WinGet default, auto-open output log, theme (**System** / **Light** / **Dark** with DWM dark titlebar), accent color, text scale (`85%`–`135%`), reduce motion, and rebindable keybindings.
 - **Persistence & Diagnostics**: Settings autosave atomically to `%LOCALAPPDATA%\WinKit\settings.json`; activity history persists to `history.json`; logs write to `app.log` (1 MiB rotating) alongside `settings.json` with Windows crash handlers; pre-change backups save to `tweak-backup.json`, `env-backup.json`, and `hosts.winkit.bak`.
-- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--page <slug>` (e.g. `fresh-install`, `apps`, `tweak`, `startup`, `context-menu`, `env`, `cleaner`, `dupes`, `disk-tools`, `smart`, `drive-wiper`, `network`, `drivers`, `system-info`, `repair`, `diagnostics`, `activation`), `--settings <path>`, `--software`, and headless automation flags `--apply-plan <path.json>`, `--clean-safe`, `--clean-dry-run`, and `--export-sysinfo <path.txt|md|json|html>`.
+- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--page <slug>` (e.g. `fresh-install`, `apps`, `quick-settings`, `tweak`, `startup`, `context-menu`, `env`, `cleaner`, `dupes`, `disk-tools`, `smart`, `drive-wiper`, `network`, `drivers`, `system-info`, `repair`, `diagnostics`, `activation`), `--settings <path>`, `--software`, and headless automation flags `--apply-plan <path.json>`, `--clean-safe`, `--clean-dry-run`, and `--export-sysinfo <path.txt|md|json|html>`.
 
 ## Build and test
 

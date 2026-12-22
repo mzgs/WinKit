@@ -15,14 +15,14 @@ static void setting_row_begin(cui_ctx *ui, const char *label, bool compact, bool
 
 static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) {
     static const char *const page_labels[] = {
-        "Fresh Install", "Apps", "Tweak", "Startup & Services",
+        "Fresh Install", "Apps", "Quick Settings", "Tweak", "Startup & Services",
         "Context Menu", "Environment & PATH",
         "Cleaner", "Disk Tools",
         "Network & Firewall", "Drivers", "System Info",
         "Repair", "Diagnostics", "Activation"
     };
     static const char *const page_slugs[] = {
-        "fresh-install", "apps", "tweak", "startup",
+        "fresh-install", "apps", "quick-settings", "tweak", "startup",
         "context-menu", "env",
         "cleaner", "disk-tools",
         "network", "drivers", "system-info",

@@ -186,6 +186,13 @@ add_library(app_bloat STATIC
 target_include_directories(app_bloat PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/bloat")
 target_link_libraries(app_bloat PUBLIC winkit_common app_log PRIVATE app_common yyjson advapi32 ole32 runtimeobject)
 
+add_library(app_quicksettings STATIC
+    src/quicksettings/quicksettings_model.c
+    src/quicksettings/quicksettings_service.c
+    src/quicksettings/quicksettings_page.c)
+target_include_directories(app_quicksettings PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/quicksettings")
+target_link_libraries(app_quicksettings PUBLIC app_chrome PRIVATE app_common powrprof dxva2 ole32 oleaut32 uuid wbemuuid shell32 advapi32 user32)
+
 add_library(app_tweak STATIC
     src/tweak/tweak_model.c
     src/tweak/tweak_service.c
@@ -236,7 +243,7 @@ target_include_directories(app_diag PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/diag
 target_link_libraries(app_diag PUBLIC app_chrome PRIVATE app_common yyjson wevtapi shell32 advapi32)
 
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_disk app_drivers app_startup app_ctxmenu app_repair app_activation app_sysinfo app_network app_env app_diag app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_fresh app_apps app_quicksettings app_tweak app_cleaner app_disk app_drivers app_startup app_ctxmenu app_repair app_activation app_sysinfo app_network app_env app_diag app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -325,6 +332,10 @@ if(BUILD_TESTING)
     add_executable(bloat_tests tests/bloat_tests.c)
     target_link_libraries(bloat_tests PRIVATE app_bloat app_common)
     add_test(NAME bloat_tests COMMAND bloat_tests)
+
+    add_executable(quicksettings_tests tests/quicksettings_tests.c)
+    target_link_libraries(quicksettings_tests PRIVATE app_quicksettings app_common)
+    add_test(NAME quicksettings_tests COMMAND quicksettings_tests)
 
     add_executable(tweak_tests tests/tweak_tests.c)
     target_link_libraries(tweak_tests PRIVATE app_tweak app_common)

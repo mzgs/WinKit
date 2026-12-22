@@ -8,6 +8,7 @@
 #include "winkit_history.h"
 #include "fresh_page.h"
 #include "apps_page.h"
+#include "quicksettings_page.h"
 #include "tweak_page.h"
 #include "cleaner_page.h"
 #include "disk_page.h"
@@ -26,6 +27,7 @@
 typedef enum {
     APP_PAGE_FRESH_INSTALL = 0,
     APP_PAGE_APPS,
+    APP_PAGE_QUICK_SETTINGS,
     APP_PAGE_TWEAK,
     APP_PAGE_STARTUP,
     APP_PAGE_CTXMENU,
@@ -80,6 +82,13 @@ static const app_page_info k_pages[APP_PAGE_COUNT] = {
         .icon = CUI_ICON_PACKAGE,
         .section = NAV_SEC_SETUP,
         .description = "Install, update, pin, export/import, and deep-uninstall Windows applications.",
+    },
+    {
+        .label = "Quick Settings",
+        .slug = "quick-settings",
+        .icon = CUI_ICON_SETTINGS,
+        .section = NAV_SEC_SYSTEM,
+        .description = "Instant everyday Windows controls for audio, brightness, dark mode, power, taskbar, Explorer, mouse, and quick actions.",
     },
     {
         .label = "Tweak",
@@ -178,6 +187,7 @@ struct app_state {
     app_chrome chrome;
     fresh_page_state fresh;
     apps_page_state apps;
+    quicksettings_page_state quicksettings;
     tweak_page_state tweak;
     cleaner_page_state cleaner;
     disk_page_state disk;
@@ -210,6 +220,9 @@ static app_page resolve_initial_page(const char *name) {
         winkit_str_eq_ci(name, "onboarding"))
         return APP_PAGE_FRESH_INSTALL;
     if (winkit_str_eq_ci(name, "apps")) return APP_PAGE_APPS;
+    if (winkit_str_eq_ci(name, "quick-settings") || winkit_str_eq_ci(name, "quick_settings") ||
+        winkit_str_eq_ci(name, "quicksettings") || winkit_str_eq_ci(name, "quick"))
+        return APP_PAGE_QUICK_SETTINGS;
     if (winkit_str_eq_ci(name, "tweak") || winkit_str_eq_ci(name, "bloat") ||
         winkit_str_eq_ci(name, "remove-bloat"))
         return APP_PAGE_TWEAK;
@@ -380,6 +393,9 @@ static void on_find(cui_ctx *ui, void *user) {
     case APP_PAGE_APPS:
         apps_page_focus_search(&app->apps);
         break;
+    case APP_PAGE_QUICK_SETTINGS:
+        quicksettings_page_focus_search(&app->quicksettings);
+        break;
     case APP_PAGE_TWEAK:
         tweak_page_focus_search(&app->tweak);
         break;
@@ -471,6 +487,7 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
     }
     fresh_page_provide_palette_commands(&app->fresh, builder);
     apps_page_provide_palette_commands(&app->apps, builder);
+    quicksettings_page_provide_palette_commands(&app->quicksettings, builder);
     tweak_page_provide_palette_commands(&app->tweak, builder);
     cleaner_page_provide_palette_commands(&app->cleaner, builder);
     disk_page_provide_palette_commands(&app->disk, builder);
@@ -494,9 +511,10 @@ static const char *sidebar_shortcut_label(const app_state *app, cui_ctx *ui) {
 
 static const char *page_sidebar_badge(app_state *app, app_page i) {
     switch (i) {
-    case APP_PAGE_FRESH_INSTALL: return fresh_page_sidebar_badge(&app->fresh);
-    case APP_PAGE_APPS:          return apps_page_sidebar_badge(&app->apps);
-    case APP_PAGE_TWEAK:         return tweak_page_sidebar_badge(&app->tweak);
+    case APP_PAGE_FRESH_INSTALL:  return fresh_page_sidebar_badge(&app->fresh);
+    case APP_PAGE_APPS:           return apps_page_sidebar_badge(&app->apps);
+    case APP_PAGE_QUICK_SETTINGS: return quicksettings_page_sidebar_badge(&app->quicksettings);
+    case APP_PAGE_TWEAK:          return tweak_page_sidebar_badge(&app->tweak);
     case APP_PAGE_CLEANER:       return cleaner_page_sidebar_badge(&app->cleaner);
     case APP_PAGE_DISK_TOOLS:    return disk_page_sidebar_badge(&app->disk);
     case APP_PAGE_NETWORK:       return network_page_sidebar_badge(&app->network);
@@ -566,6 +584,8 @@ static void tick_inactive_pages(app_state *app, cui_ctx *ui) {
         fresh_page_tick_background(&app->fresh, ui, &app->chrome);
     if (app->active_page != APP_PAGE_APPS)
         apps_page_tick_background(&app->apps, ui, &app->chrome);
+    if (app->active_page != APP_PAGE_QUICK_SETTINGS)
+        quicksettings_page_tick_background(&app->quicksettings, ui, &app->chrome);
     if (app->active_page != APP_PAGE_TWEAK)
         tweak_page_tick_background(&app->tweak, ui, &app->chrome);
     if (app->active_page != APP_PAGE_CLEANER)
@@ -617,6 +637,9 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
             break;
         case APP_PAGE_APPS:
             apps_page_draw(&app->apps, ui, &app->chrome, narrow);
+            break;
+        case APP_PAGE_QUICK_SETTINGS:
+            quicksettings_page_draw(&app->quicksettings, ui, &app->chrome, narrow);
             break;
         case APP_PAGE_TWEAK:
             tweak_page_draw(&app->tweak, ui, &app->chrome, narrow);
@@ -1144,6 +1167,7 @@ int main(int argc, char **argv) {
     apps_page_configure_cache(&app.apps, settings_dir);
     fresh_page_set_icon_cache(&app.fresh, app.apps.icons);
     fresh_page_set_winget_service(&app.fresh, app.apps.service);
+    quicksettings_page_init(&app.quicksettings, app.chrome.env_screenshot_mode);
     tweak_page_init(&app.tweak, app.chrome.env_screenshot_mode, settings_dir);
     cleaner_page_init(&app.cleaner, app.chrome.env_screenshot_mode);
     disk_page_init(&app.disk, app.chrome.env_screenshot_mode);
@@ -1182,6 +1206,7 @@ int main(int argc, char **argv) {
     disk_page_shutdown(&app.disk);
     cleaner_page_shutdown(&app.cleaner);
     tweak_page_shutdown(&app.tweak);
+    quicksettings_page_shutdown(&app.quicksettings);
     fresh_page_shutdown(&app.fresh);
     apps_page_shutdown(&app.apps);
     winkit_history_shutdown();
