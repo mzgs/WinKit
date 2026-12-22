@@ -235,13 +235,6 @@ add_library(app_filetools STATIC
 target_include_directories(app_filetools PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/filetools")
 target_link_libraries(app_filetools PUBLIC app_chrome PRIVATE app_common rstrtmgr shell32 advapi32)
 
-add_library(app_power STATIC
-    src/power/power_model.c
-    src/power/power_service.c
-    src/power/power_page.c)
-target_include_directories(app_power PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/power")
-target_link_libraries(app_power PUBLIC app_chrome PRIVATE app_common yyjson powrprof setupapi advapi32)
-
 add_library(app_diag STATIC
     src/diag/diag_model.c
     src/diag/diag_service.c
@@ -250,7 +243,7 @@ target_include_directories(app_diag PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/diag
 target_link_libraries(app_diag PUBLIC app_chrome PRIVATE app_common yyjson wevtapi shell32 advapi32)
 
 add_executable(winkit main.c)
-target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_disk app_drivers app_startup app_ctxmenu app_repair app_activation app_sysinfo app_network app_env app_filetools app_power app_diag app_chrome app_common)
+target_link_libraries(winkit PRIVATE app_fresh app_apps app_tweak app_cleaner app_disk app_drivers app_startup app_ctxmenu app_repair app_activation app_sysinfo app_network app_env app_filetools app_diag app_chrome app_common)
 cui_app_target(winkit)
 install(TARGETS winkit
     RUNTIME DESTINATION . COMPONENT app)
@@ -367,10 +360,6 @@ if(BUILD_TESTING)
     add_executable(filetools_tests tests/filetools_tests.c)
     target_link_libraries(filetools_tests PRIVATE app_filetools app_common)
     add_test(NAME filetools_tests COMMAND filetools_tests)
-
-    add_executable(power_tests tests/power_tests.c)
-    target_link_libraries(power_tests PRIVATE app_power app_common yyjson)
-    add_test(NAME power_tests COMMAND power_tests)
 
     add_executable(diag_tests tests/diag_tests.c)
     target_link_libraries(diag_tests PRIVATE app_diag app_common yyjson)

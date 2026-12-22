@@ -112,9 +112,21 @@ bool network_service_forget_wifi(network_service *svc, const char *interface_gui
 bool network_service_add_fw_rule(network_service *svc, const char *rule_name,
                                  const char *app_path, network_fw_action action,
                                  network_fw_dir_mode dir_mode);
+bool network_service_add_port_rule(network_service *svc, const char *rule_name,
+                                   const char *ports, network_port_proto_mode proto_mode,
+                                   network_fw_action action, network_fw_dir_mode dir_mode,
+                                   uint32_t profiles_mask);
 bool network_service_toggle_fw_rule(network_service *svc, const char *rule_name,
                                     network_fw_direction direction, const char *app_path,
                                     bool enabled);
+bool network_service_toggle_port_rule(network_service *svc, const char *raw_rule_name,
+                                      const char *display_name, network_fw_direction direction,
+                                      int protocol, const char *local_ports,
+                                      const char *app_path, bool enabled);
+bool network_service_set_fw_rule_action(network_service *svc, const char *raw_rule_name,
+                                        const char *display_name, network_fw_direction direction,
+                                        int protocol, const char *local_ports,
+                                        const char *app_path, network_fw_action action);
 bool network_service_delete_fw_rule(network_service *svc, const char *rule_name);
 
 /* Non-blocking OS/file utilities */

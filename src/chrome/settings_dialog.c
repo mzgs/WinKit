@@ -18,14 +18,14 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
         "Fresh Install", "Apps", "Tweak", "Startup & Services",
         "Context Menu", "Environment & PATH",
         "Cleaner", "Disk Tools", "File Tools",
-        "Network & Firewall", "Power & Battery", "Drivers", "System Info",
+        "Network & Firewall", "Drivers", "System Info",
         "Repair", "Diagnostics", "Activation"
     };
     static const char *const page_slugs[] = {
         "fresh-install", "apps", "tweak", "startup",
         "context-menu", "env",
         "cleaner", "disk-tools", "file-tools",
-        "network", "power", "drivers", "system-info",
+        "network", "drivers", "system-info",
         "repair", "diagnostics", "activation"
     };
     const int page_count = (int)(sizeof page_slugs / sizeof page_slugs[0]);

@@ -1195,6 +1195,328 @@ void network_fw_make_rule_name(const char *app_name_or_path, network_fw_action a
              network_fw_direction_label(dir));
 }
 
+/* ---------------- Port Validation, Matching & Well-Known Services ---------------- */
+
+static bool parse_port_u16_span(const char *s, size_t len, uint16_t *out) {
+    if (!s || len == 0 || len > 5) return false;
+    unsigned long v = 0;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char ch = (unsigned char)s[i];
+        if (!isdigit(ch)) return false;
+        v = v * 10ul + (unsigned long)(ch - '0');
+        if (v > 65535ul) return false;
+    }
+    if (v == 0ul) return false;
+    if (out) *out = (uint16_t)v;
+    return true;
+}
+
+static bool parse_port_token_range(const char *tok, size_t len, uint16_t *lo_out, uint16_t *hi_out) {
+    while (len > 0 && (*tok == ' ' || *tok == '\t')) { ++tok; --len; }
+    while (len > 0 && (tok[len - 1] == ' ' || tok[len - 1] == '\t')) { --len; }
+    if (len == 0) return false;
+
+    const char *dash = memchr(tok, '-', len);
+    if (!dash) {
+        uint16_t p = 0;
+        if (!parse_port_u16_span(tok, len, &p)) return false;
+        if (lo_out) *lo_out = p;
+        if (hi_out) *hi_out = p;
+        return true;
+    }
+
+    size_t left_len = (size_t)(dash - tok);
+    const char *right = dash + 1;
+    size_t right_len = len - left_len - 1;
+    while (left_len > 0 && (tok[left_len - 1] == ' ' || tok[left_len - 1] == '\t')) --left_len;
+    while (right_len > 0 && (*right == ' ' || *right == '\t')) { ++right; --right_len; }
+
+    uint16_t lo = 0, hi = 0;
+    if (!parse_port_u16_span(tok, left_len, &lo)) return false;
+    if (!parse_port_u16_span(right, right_len, &hi)) return false;
+    if (lo > hi) return false;
+    if (lo_out) *lo_out = lo;
+    if (hi_out) *hi_out = hi;
+    return true;
+}
+
+bool network_validate_port_spec(const char *spec, char *normalized_out, size_t norm_cap) {
+    if (normalized_out && norm_cap > 0) normalized_out[0] = '\0';
+    if (!spec || !spec[0]) return false;
+
+    char buf[128] = { 0 };
+    size_t bpos = 0;
+    size_t token_count = 0;
+
+    const char *p = spec;
+    for (;;) {
+        const char *comma = strchr(p, ',');
+        size_t tlen = comma ? (size_t)(comma - p) : strlen(p);
+        uint16_t lo = 0, hi = 0;
+        if (!parse_port_token_range(p, tlen, &lo, &hi)) return false;
+
+        ++token_count;
+        if (token_count > 32) return false;
+
+        char part[24];
+        if (lo == hi)
+            snprintf(part, sizeof part, "%u", (unsigned)lo);
+        else
+            snprintf(part, sizeof part, "%u-%u", (unsigned)lo, (unsigned)hi);
+
+        size_t plen = strlen(part);
+        size_t need = (bpos > 0 ? 1 : 0) + plen;
+        if (bpos + need >= sizeof(buf)) return false;
+        if (bpos > 0) buf[bpos++] = ',';
+        memcpy(buf + bpos, part, plen);
+        bpos += plen;
+        buf[bpos] = '\0';
+
+        if (!comma) break;
+        p = comma + 1;
+    }
+
+    if (token_count == 0) return false;
+    if (normalized_out && norm_cap > 0) {
+        if (bpos >= norm_cap) return false;
+        memcpy(normalized_out, buf, bpos + 1);
+    }
+    return true;
+}
+
+bool network_port_spec_contains(const char *spec, uint16_t port) {
+    if (!spec || !spec[0] || port == 0) return false;
+    const char *p = spec;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t tlen = comma ? (size_t)(comma - p) : strlen(p);
+        uint16_t lo = 0, hi = 0;
+        if (parse_port_token_range(p, tlen, &lo, &hi)) {
+            if (port >= lo && port <= hi) return true;
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return false;
+}
+
+uint16_t network_port_spec_first_port(const char *spec) {
+    if (!spec || !spec[0]) return 0;
+    const char *p = spec;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t tlen = comma ? (size_t)(comma - p) : strlen(p);
+        uint16_t lo = 0, hi = 0;
+        if (parse_port_token_range(p, tlen, &lo, &hi)) {
+            return lo;
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
+bool network_fw_is_port_rule(const network_fw_rule *rule) {
+    if (!rule || !rule->local_ports[0]) return false;
+    if (strcmp(rule->local_ports, "*") == 0) return false;
+    return network_port_spec_first_port(rule->local_ports) != 0;
+}
+
+bool network_conn_is_listening_port(const network_connection *conn) {
+    if (!conn || conn->local_port == 0) return false;
+    if (conn->proto == NETWORK_PROTO_UDP || conn->proto == NETWORK_PROTO_UDP6) {
+        return true;
+    }
+    return conn->state == NETWORK_TCP_STATE_LISTEN;
+}
+
+network_port_scope network_port_classify_addr(const char *local_addr) {
+    if (!local_addr || !local_addr[0]) return NETWORK_PORT_SCOPE_ALL;
+    if (strcmp(local_addr, "0.0.0.0") == 0 ||
+        strcmp(local_addr, "::") == 0 ||
+        strcmp(local_addr, "*") == 0) {
+        return NETWORK_PORT_SCOPE_ALL;
+    }
+    if (strncmp(local_addr, "127.", 4) == 0 ||
+        strcmp(local_addr, "::1") == 0 ||
+        winkit_str_eq_ci(local_addr, "0:0:0:0:0:0:0:1")) {
+        return NETWORK_PORT_SCOPE_LOOPBACK;
+    }
+    return NETWORK_PORT_SCOPE_SPECIFIC;
+}
+
+const char *network_port_scope_label(network_port_scope scope) {
+    switch (scope) {
+    case NETWORK_PORT_SCOPE_ALL:      return "All Interfaces";
+    case NETWORK_PORT_SCOPE_LOOPBACK: return "Localhost";
+    case NETWORK_PORT_SCOPE_SPECIFIC: return "Interface IP";
+    default:                          return "Unknown";
+    }
+}
+
+const char *network_port_service_name(uint16_t port, bool is_udp) {
+    switch (port) {
+    case 20:    return "FTP Data";
+    case 21:    return "FTP";
+    case 22:    return "SSH";
+    case 23:    return "Telnet";
+    case 25:    return "SMTP";
+    case 53:    return "DNS";
+    case 67:
+    case 68:    return "DHCP";
+    case 69:    return "TFTP";
+    case 80:    return "HTTP";
+    case 88:    return "Kerberos";
+    case 110:   return "POP3";
+    case 123:   return "NTP";
+    case 135:   return "RPC";
+    case 137:
+    case 138:
+    case 139:   return "NetBIOS";
+    case 143:   return "IMAP";
+    case 161:
+    case 162:   return "SNMP";
+    case 389:   return "LDAP";
+    case 443:   return is_udp ? "QUIC / HTTP3" : "HTTPS";
+    case 445:   return "SMB";
+    case 465:   return "SMTPS";
+    case 500:   return "IKE / IPsec";
+    case 587:   return "SMTP Sub";
+    case 636:   return "LDAPS";
+    case 993:   return "IMAPS";
+    case 995:   return "POP3S";
+    case 1433:  return "SQL Server";
+    case 1521:  return "Oracle DB";
+    case 1900:  return "SSDP / UPnP";
+    case 2049:  return "NFS";
+    case 2179:  return "Hyper-V";
+    case 2375:
+    case 2376:  return "Docker";
+    case 3000:  return "Dev Server";
+    case 3306:  return "MySQL";
+    case 3389:  return "RDP";
+    case 3702:  return "WS-Discovery";
+    case 4500:  return "IPsec NAT-T";
+    case 5000:  return "Dev / UPnP";
+    case 5040:  return "Windows CDP";
+    case 5173:  return "Vite Dev";
+    case 5353:  return "mDNS";
+    case 5355:  return "LLMNR";
+    case 5432:  return "PostgreSQL";
+    case 5672:  return "RabbitMQ";
+    case 5900:  return "VNC";
+    case 5985:
+    case 5986:  return "WinRM";
+    case 6379:  return "Redis";
+    case 6443:  return "Kubernetes";
+    case 7680:  return "Delivery Opt";
+    case 8000:  return "HTTP Alt";
+    case 8080:  return "HTTP Proxy";
+    case 8443:  return "HTTPS Alt";
+    case 8888:  return "HTTP Alt";
+    case 9000:  return "Dev / App";
+    case 9090:  return "Prometheus";
+    case 9200:  return "Elasticsearch";
+    case 11434: return "Ollama";
+    case 25565: return "Minecraft";
+    case 27015: return "Steam / Src";
+    case 27017: return "MongoDB";
+    case 51820: return "WireGuard";
+    default:    return "";
+    }
+}
+
+static const char *model_path_basename(const char *path) {
+    if (!path || !path[0]) return "";
+    const char *bs = strrchr(path, '\\');
+    const char *fs = strrchr(path, '/');
+    const char *sep = (bs && fs) ? (bs > fs ? bs : fs) : (bs ? bs : fs);
+    return (sep && sep[1]) ? sep + 1 : path;
+}
+
+static bool fw_rule_app_matches_process(const char *rule_app_path,
+                                        const char *process_name,
+                                        const char *image_path) {
+    if (!rule_app_path || !rule_app_path[0]) return true;
+    if ((!process_name || !process_name[0]) && (!image_path || !image_path[0])) {
+        return false;
+    }
+    if (image_path && image_path[0] && winkit_str_eq_ci(rule_app_path, image_path)) {
+        return true;
+    }
+    const char *rule_base = model_path_basename(rule_app_path);
+    const char *proc_base = (process_name && process_name[0])
+                          ? process_name
+                          : model_path_basename(image_path);
+    if (!rule_base[0] || !proc_base[0]) return false;
+
+    /* Windows built-in rules frequently use %SystemRoot%\... or bare "System",
+     * and non-admin scans may lack full image_path for elevated processes. */
+    bool rule_is_env_or_bare = (rule_app_path[0] == '%' ||
+                                (strchr(rule_app_path, '\\') == NULL && strchr(rule_app_path, '/') == NULL));
+    if (rule_is_env_or_bare || !image_path || !image_path[0]) {
+        return winkit_str_eq_ci(rule_base, proc_base);
+    }
+    return false;
+}
+
+bool network_fw_rule_matches_port(const network_fw_rule *rule,
+                                  uint16_t port,
+                                  network_conn_proto conn_proto,
+                                  const char *process_name,
+                                  const char *image_path) {
+    if (!rule || port == 0) return false;
+    int target_proto = (conn_proto == NETWORK_PROTO_UDP || conn_proto == NETWORK_PROTO_UDP6) ? 17 : 6;
+    if (rule->protocol != target_proto && rule->protocol != 256) return false;
+    if (!network_port_spec_contains(rule->local_ports, port)) return false;
+    return fw_rule_app_matches_process(rule->app_path, process_name, image_path);
+}
+
+network_port_fw_state network_port_eval_fw_state(const network_fw_rule_list *fw_rules,
+                                                 uint16_t port,
+                                                 network_conn_proto conn_proto,
+                                                 const char *process_name,
+                                                 const char *image_path,
+                                                 size_t *matching_rules_out) {
+    if (matching_rules_out) *matching_rules_out = 0;
+    if (!fw_rules || port == 0) return NETWORK_PORT_FW_NONE;
+
+    bool has_allow = false;
+    bool has_block = false;
+    size_t matches = 0;
+
+    for (size_t i = 0; i < fw_rules->count; ++i) {
+        const network_fw_rule *r = &fw_rules->items[i];
+        if (r->direction != NETWORK_FW_DIR_IN) continue;
+        if (!network_fw_rule_matches_port(r, port, conn_proto, process_name, image_path)) continue;
+        ++matches;
+        if (!r->enabled) continue;
+        if (r->action == NETWORK_FW_ACTION_BLOCK) {
+            has_block = true;
+        } else {
+            has_allow = true;
+        }
+    }
+
+    if (matching_rules_out) *matching_rules_out = matches;
+    if (has_block) return NETWORK_PORT_FW_BLOCKED;
+    if (has_allow) return NETWORK_PORT_FW_ALLOWED;
+    return NETWORK_PORT_FW_NONE;
+}
+
+void network_fw_make_port_rule_name(const char *ports, int protocol,
+                                    network_fw_action action, network_fw_direction dir,
+                                    char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    const char *verb = (action == NETWORK_FW_ACTION_BLOCK) ? "Block" : "Allow";
+    const char *pstr = (ports && ports[0]) ? ports : "Port";
+    snprintf(out, cap, "[WinKit] %s Port %s (%s %s)",
+             verb,
+             pstr,
+             network_fw_protocol_label(protocol),
+             network_fw_direction_label(dir));
+}
+
 /* ---------------- JSON Snapshot Export ---------------- */
 
 char *network_export_snapshot_json(const network_adapter_list *adapters,
@@ -1319,6 +1641,8 @@ char *network_export_snapshot_json(const network_adapter_list *adapters,
             yyjson_mut_val *o = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_str(doc, o, "name", r->name);
             yyjson_mut_obj_add_str(doc, o, "app_path", r->app_path);
+            yyjson_mut_obj_add_str(doc, o, "protocol", network_fw_protocol_label(r->protocol));
+            yyjson_mut_obj_add_str(doc, o, "local_ports", r->local_ports);
             yyjson_mut_obj_add_str(doc, o, "direction", network_fw_direction_label(r->direction));
             yyjson_mut_obj_add_str(doc, o, "action", network_fw_action_label(r->action));
             yyjson_mut_obj_add_bool(doc, o, "enabled", r->enabled);

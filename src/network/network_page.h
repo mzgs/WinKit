@@ -12,6 +12,7 @@ typedef enum {
     NETWORK_TAB_DNS = 0,
     NETWORK_TAB_HOSTS,
     NETWORK_TAB_CONNS,
+    NETWORK_TAB_PORTS,
     NETWORK_TAB_WIFI,
     NETWORK_TAB_FIREWALL,
     NETWORK_TAB_COUNT,
@@ -20,6 +21,7 @@ typedef enum {
 typedef enum {
     NETWORK_INSPECT_NONE = 0,
     NETWORK_INSPECT_CONN,
+    NETWORK_INSPECT_PORT,
     NETWORK_INSPECT_WIFI,
     NETWORK_INSPECT_FW_RULE,
 } network_inspect_kind;
@@ -56,7 +58,27 @@ typedef struct {
     double conns_last_refresh;
     cui_table_sort conns_sort;
 
-    /* Tab 3: Saved Wi-Fi */
+    /* Tab 3: Ports (Listening Ports & Firewall Port Rules) */
+    int ports_view_mode;        /* 0 = Open / Listening Ports, 1 = Firewall Port Rules */
+    char ports_filter[128];
+    int ports_listen_filter;    /* 0 = All, 1 = TCP, 2 = UDP, 3 = Exposed, 4 = Localhost */
+    int ports_rule_filter;      /* 0 = All, 1 = Allowed, 2 = Blocked, 3 = Inbound, 4 = Outbound, 5 = WinKit */
+    bool ports_auto_refresh;
+    double ports_last_refresh;
+    cui_table_sort ports_listen_sort;
+    cui_table_sort ports_rules_sort;
+    bool port_rule_dialog_open;
+    char port_dialog_ports[128];
+    char port_dialog_name[200];
+    int port_dialog_action;     /* 0 = Allow (Open), 1 = Block (Close) */
+    int port_dialog_proto;      /* 0 = TCP, 1 = UDP, 2 = TCP + UDP */
+    int port_dialog_dir;        /* 0 = Inbound, 1 = Outbound, 2 = Both (In + Out) */
+    bool port_dialog_prof_domain;
+    bool port_dialog_prof_private;
+    bool port_dialog_prof_public;
+    char port_dialog_error[192];
+
+    /* Tab 4: Saved Wi-Fi */
     char wifi_filter[128];
     cui_table_sort wifi_sort;
 

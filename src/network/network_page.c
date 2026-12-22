@@ -128,6 +128,25 @@ static void open_add_fw_dialog(network_page_state *page, const char *prefill_app
     page->add_fw_open = true;
 }
 
+static void open_port_rule_dialog(network_page_state *page, const char *prefill_ports,
+                                  int prefill_proto, bool block_mode) {
+    if (!page) return;
+    if (prefill_ports && prefill_ports[0]) {
+        snprintf(page->port_dialog_ports, sizeof page->port_dialog_ports, "%s", prefill_ports);
+    } else {
+        page->port_dialog_ports[0] = '\0';
+    }
+    page->port_dialog_name[0] = '\0';
+    page->port_dialog_action = block_mode ? 1 : 0; /* 0 = Allow (Open), 1 = Block (Close) */
+    page->port_dialog_proto = (prefill_proto >= 0 && prefill_proto <= 2) ? prefill_proto : 0;
+    page->port_dialog_dir = 0; /* Inbound */
+    page->port_dialog_prof_domain = true;
+    page->port_dialog_prof_private = true;
+    page->port_dialog_prof_public = true;
+    page->port_dialog_error[0] = '\0';
+    page->port_rule_dialog_open = true;
+}
+
 static void trigger_relaunch_admin(cui_ctx *ui, app_chrome *chrome) {
     if (chrome) {
         app_chrome_relaunch_as_admin(chrome, ui, "network");
@@ -283,6 +302,13 @@ void network_page_init(network_page_state *page, bool screenshot_mode, const cha
 
     page->conns_sort.column = 5; /* Process */
     page->conns_sort.descending = false;
+    page->ports_listen_sort.column = 0; /* Port */
+    page->ports_listen_sort.descending = false;
+    page->ports_rules_sort.column = 0;  /* Port(s) */
+    page->ports_rules_sort.descending = false;
+    page->port_dialog_prof_domain = true;
+    page->port_dialog_prof_private = true;
+    page->port_dialog_prof_public = true;
     page->wifi_sort.column = 0;
     page->wifi_sort.descending = false;
     page->fw_sort.column = 0;
@@ -421,6 +447,60 @@ static int cmp_fw_idx(const void *pa, const void *pb) {
     case 2: cmp = (int)a->direction - (int)b->direction; break;
     case 3: cmp = (int)a->action - (int)b->action; break;
     case 4: cmp = (a->enabled == b->enabled) ? 0 : (a->enabled ? -1 : 1); break;
+    default: cmp = winkit_str_cmp_ci(a->name, b->name); break;
+    }
+    if (cmp == 0) cmp = winkit_str_cmp_ci(a->name, b->name);
+    if (cmp == 0) cmp = ia - ib;
+    return g_sort.desc ? -cmp : cmp;
+}
+
+static int cmp_port_listen_idx(const void *pa, const void *pb) {
+    int ia = *(const int *)pa;
+    int ib = *(const int *)pb;
+    const network_connection *a = &g_sort.conns->items[ia];
+    const network_connection *b = &g_sort.conns->items[ib];
+    int cmp = 0;
+    switch (g_sort.col) {
+    case 0: cmp = (int)a->local_port - (int)b->local_port; break;
+    case 1: cmp = (int)a->proto - (int)b->proto; break;
+    case 2: cmp = winkit_str_cmp_ci(a->local_addr, b->local_addr); break;
+    case 3: cmp = winkit_str_cmp_ci(a->process_name, b->process_name); break;
+    case 4: cmp = (a->pid < b->pid) ? -1 : (a->pid > b->pid ? 1 : 0); break;
+    case 5: {
+        network_port_fw_state fa = network_port_eval_fw_state(g_sort.fw, a->local_port, a->proto,
+                                                              a->process_name, a->image_path, NULL);
+        network_port_fw_state fb = network_port_eval_fw_state(g_sort.fw, b->local_port, b->proto,
+                                                              b->process_name, b->image_path, NULL);
+        cmp = (int)fb - (int)fa;
+        break;
+    }
+    default: cmp = (int)a->local_port - (int)b->local_port; break;
+    }
+    if (cmp == 0) cmp = (int)a->local_port - (int)b->local_port;
+    if (cmp == 0) cmp = (int)a->proto - (int)b->proto;
+    if (cmp == 0) cmp = ia - ib;
+    return g_sort.desc ? -cmp : cmp;
+}
+
+static int cmp_port_rule_idx(const void *pa, const void *pb) {
+    int ia = *(const int *)pa;
+    int ib = *(const int *)pb;
+    const network_fw_rule *a = &g_sort.fw->items[ia];
+    const network_fw_rule *b = &g_sort.fw->items[ib];
+    int cmp = 0;
+    switch (g_sort.col) {
+    case 0: {
+        uint16_t pa_num = network_port_spec_first_port(a->local_ports);
+        uint16_t pb_num = network_port_spec_first_port(b->local_ports);
+        cmp = (int)pa_num - (int)pb_num;
+        if (cmp == 0) cmp = winkit_str_cmp_ci(a->local_ports, b->local_ports);
+        break;
+    }
+    case 1: cmp = a->protocol - b->protocol; break;
+    case 2: cmp = winkit_str_cmp_ci(a->name, b->name); break;
+    case 3: cmp = (int)a->direction - (int)b->direction; break;
+    case 4: cmp = (int)a->action - (int)b->action; break;
+    case 5: cmp = (a->enabled == b->enabled) ? 0 : (a->enabled ? -1 : 1); break;
     default: cmp = winkit_str_cmp_ci(a->name, b->name); break;
     }
     if (cmp == 0) cmp = winkit_str_cmp_ci(a->name, b->name);
@@ -1217,6 +1297,541 @@ static void draw_conns_tab(network_page_state *page, cui_ctx *ui, app_chrome *ch
     }
 }
 
+/* ---------------- Tab 3: Ports (Listening & Firewall Rules) ---------------- */
+
+static const char *port_fw_state_label(network_port_fw_state st) {
+    switch (st) {
+    case NETWORK_PORT_FW_ALLOWED: return "Allowed";
+    case NETWORK_PORT_FW_BLOCKED: return "Blocked";
+    default:                      return "Default";
+    }
+}
+
+static cui_tone port_fw_state_tone(network_port_fw_state st) {
+    switch (st) {
+    case NETWORK_PORT_FW_ALLOWED: return CUI_TONE_SUCCESS;
+    case NETWORK_PORT_FW_BLOCKED: return CUI_TONE_DANGER;
+    default:                      return CUI_TONE_NEUTRAL;
+    }
+}
+
+static bool port_spec_is_single_port(const char *spec, uint16_t *port_out) {
+    if (!spec || !spec[0]) return false;
+    if (strchr(spec, ',') != NULL || strchr(spec, '-') != NULL) return false;
+    uint16_t p = network_port_spec_first_port(spec);
+    if (p == 0) return false;
+    if (port_out) *port_out = p;
+    return true;
+}
+
+static void draw_ports_tab(network_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
+    (void)narrow;
+    /* Auto-refresh timer (every 3 seconds while Ports tab is active) */
+    if (page->ports_auto_refresh && !page->screenshot_mode && page->service) {
+        double now = cui_time(ui);
+        if (page->ports_last_refresh <= 0.0) {
+            page->ports_last_refresh = now;
+        } else if (now - page->ports_last_refresh >= 3.0 && !page->status.conns_busy) {
+            page->ports_last_refresh = now;
+            network_service_request_scan_conns(page->service);
+        }
+        cui_request_wakeup(ui, 1.0f);
+    }
+
+    size_t listening_cnt = 0, exposed_cnt = 0, loopback_cnt = 0;
+    for (size_t i = 0; i < page->conns.count; ++i) {
+        const network_connection *c = &page->conns.items[i];
+        if (!network_conn_is_listening_port(c)) continue;
+        ++listening_cnt;
+        network_port_scope sc = network_port_classify_addr(c->local_addr);
+        if (sc == NETWORK_PORT_SCOPE_ALL) ++exposed_cnt;
+        else if (sc == NETWORK_PORT_SCOPE_LOOPBACK) ++loopback_cnt;
+    }
+
+    size_t port_rules_cnt = 0, open_rules_cnt = 0, blocked_rules_cnt = 0;
+    for (size_t i = 0; i < page->fw_rules.count; ++i) {
+        const network_fw_rule *r = &page->fw_rules.items[i];
+        if (!network_fw_is_port_rule(r)) continue;
+        ++port_rules_cnt;
+        if (r->enabled) {
+            if (r->action == NETWORK_FW_ACTION_BLOCK) ++blocked_rules_cnt;
+            else ++open_rules_cnt;
+        }
+    }
+
+    /* View switcher + summary badges + auto-refresh */
+    cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
+        char v0[48], v1[48];
+        snprintf(v0, sizeof v0, "Listening Ports (%zu)", listening_cnt);
+        snprintf(v1, sizeof v1, "Firewall Port Rules (%zu)", port_rules_cnt);
+        const char *view_items[] = { v0, v1 };
+        cui_segmented(ui, "net-ports-view", view_items, 2,
+                      &page->ports_view_mode, .size = CUI_SIZE_SM);
+
+        char buf[64];
+        if (exposed_cnt > 0) {
+            snprintf(buf, sizeof buf, "%zu Exposed", exposed_cnt);
+            cui_badge(ui, buf, .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+        }
+        snprintf(buf, sizeof buf, "%zu Localhost", loopback_cnt);
+        cui_badge(ui, buf, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+        snprintf(buf, sizeof buf, "%zu Allowed Rules", open_rules_cnt);
+        cui_badge(ui, buf, .icon = CUI_ICON_UNLOCK, .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+        if (blocked_rules_cnt > 0) {
+            snprintf(buf, sizeof buf, "%zu Blocked", blocked_rules_cnt);
+            cui_badge(ui, buf, .icon = CUI_ICON_LOCK, .tone = CUI_TONE_DANGER, .size = CUI_SIZE_SM);
+        }
+        cui_spacer(ui);
+        if (cui_switch(ui, "Auto-Refresh (3s)", &page->ports_auto_refresh)) {
+            page->ports_last_refresh = cui_time(ui);
+        }
+    }
+
+    draw_admin_notice(page, ui, chrome,
+                      "Allowing or blocking ports in Windows Firewall requires Administrator privileges. You can still inspect listening ports and existing firewall port rules.");
+
+    /* Search & filter bar */
+    cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
+        cui_box(ui, .width = CUI_FILL, .min_width = 160.0f) {
+            draw_search_input(page, ui, "net-ports-search",
+                              page->ports_filter, sizeof page->ports_filter,
+                              page->ports_view_mode == 0
+                                  ? "Filter by port, service (HTTP, SSH, RDP), process, PID, or address…"
+                                  : "Filter port rules by port, rule name, protocol, or app…");
+        }
+
+        if (page->ports_view_mode == 0) {
+            static const char *const lmodes[] = { "All", "TCP", "UDP", "Exposed", "Localhost" };
+            cui_segmented(ui, "net-ports-lfilter", lmodes, 5,
+                          &page->ports_listen_filter, .size = CUI_SIZE_SM);
+        } else {
+            static const char *const rmodes[] = { "All", "Allowed", "Blocked", "Inbound", "Outbound", "WinKit" };
+            cui_segmented(ui, "net-ports-rfilter", rmodes, 6,
+                          &page->ports_rule_filter, .size = CUI_SIZE_SM);
+        }
+    }
+
+    if (page->ports_view_mode == 0) {
+        /* ---------- Sub-view 0: Open / Listening Local Ports ---------- */
+        if (page->status.conns_busy && !page->status.conns_loaded) {
+            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 10,
+                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                cui_spinner(ui, 24);
+                cui_secondary(ui, "Scanning open listening TCP/UDP ports…");
+            }
+            return;
+        }
+
+        if (!ensure_view_scratch(page, page->conns.count)) return;
+        size_t view_count = 0;
+        for (size_t i = 0; i < page->conns.count; ++i) {
+            const network_connection *c = &page->conns.items[i];
+            if (!network_conn_is_listening_port(c)) continue;
+
+            bool is_udp = (c->proto == NETWORK_PROTO_UDP || c->proto == NETWORK_PROTO_UDP6);
+            network_port_scope sc = network_port_classify_addr(c->local_addr);
+            if (page->ports_listen_filter == 1 && is_udp) continue;
+            if (page->ports_listen_filter == 2 && !is_udp) continue;
+            if (page->ports_listen_filter == 3 && sc != NETWORK_PORT_SCOPE_ALL) continue;
+            if (page->ports_listen_filter == 4 && sc != NETWORK_PORT_SCOPE_LOOPBACK) continue;
+
+            if (page->ports_filter[0]) {
+                char port_s[16], pid_s[24];
+                snprintf(port_s, sizeof port_s, "%u", (unsigned)c->local_port);
+                snprintf(pid_s, sizeof pid_s, "%u", (unsigned)c->pid);
+                const char *svc_name = network_port_service_name(c->local_port, is_udp);
+                network_port_fw_state fw_st = network_port_eval_fw_state(
+                    &page->fw_rules, c->local_port, c->proto, c->process_name, c->image_path, NULL);
+
+                if (!winkit_str_contains_ci(port_s, page->ports_filter) &&
+                    !winkit_str_contains_ci(svc_name, page->ports_filter) &&
+                    !winkit_str_contains_ci(c->process_name, page->ports_filter) &&
+                    !winkit_str_contains_ci(c->image_path, page->ports_filter) &&
+                    !winkit_str_contains_ci(c->local_endpoint, page->ports_filter) &&
+                    !winkit_str_contains_ci(network_proto_label(c->proto), page->ports_filter) &&
+                    !winkit_str_contains_ci(network_port_scope_label(sc), page->ports_filter) &&
+                    !winkit_str_contains_ci(port_fw_state_label(fw_st), page->ports_filter) &&
+                    !winkit_str_contains_ci(pid_s, page->ports_filter)) {
+                    continue;
+                }
+            }
+            page->view_indices[view_count++] = (int)i;
+        }
+
+        if (view_count > 1) {
+            g_sort.conns = &page->conns;
+            g_sort.fw = &page->fw_rules;
+            g_sort.col = page->ports_listen_sort.column;
+            g_sort.desc = page->ports_listen_sort.descending;
+            qsort(page->view_indices, view_count, sizeof(int), cmp_port_listen_idx);
+        }
+
+        if (view_count == 0) {
+            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                if (cui_empty_state(ui, "No matching listening ports",
+                                    .icon = CUI_ICON_RADIO,
+                                    .description = "Clear the search filter or add a firewall port rule manually.",
+                                    .action = "Allow Port")) {
+                    open_port_rule_dialog(page, NULL, 0, false);
+                }
+            }
+            return;
+        }
+
+        static const cui_grid_column cols[] = {
+            { "Port",         124, CUI_TEXT_LEFT,  true,  true,  0 },
+            { "Proto",        76,  CUI_TEXT_LEFT,  true,  true,  0 },
+            { "Bind Address", 158, CUI_TEXT_LEFT,  true,  false, 2 },
+            { "Process",      140, CUI_TEXT_LEFT,  true,  false, 0 },
+            { "PID",          64,  CUI_TEXT_RIGHT, true,  true,  3 },
+            { "Firewall",     96,  CUI_TEXT_LEFT,  true,  true,  1 },
+            { "Actions",      144, CUI_TEXT_END,   false, true,  0 },
+        };
+
+        int first = 0, last = 0;
+        if (cui_data_grid_begin(ui, "net-ports-listen-grid", cols, 7, (int)view_count, &first, &last,
+                                .height = CUI_FILL, .row_height = 44, .striped = true,
+                                .sort = &page->ports_listen_sort)) {
+            for (int r = first; r < last; ++r) {
+                const network_connection *c = &page->conns.items[page->view_indices[r]];
+                bool clicked_row = cui_data_grid_row(ui, r);
+                bool row_action = false;
+                bool is_udp = (c->proto == NETWORK_PROTO_UDP || c->proto == NETWORK_PROTO_UDP6);
+                const char *svc_name = network_port_service_name(c->local_port, is_udp);
+                network_port_scope sc = network_port_classify_addr(c->local_addr);
+                size_t fw_matches = 0;
+                network_port_fw_state fw_st = network_port_eval_fw_state(
+                    &page->fw_rules, c->local_port, c->proto, c->process_name, c->image_path, &fw_matches);
+
+                /* Col 0: Port + Service */
+                cui_data_grid_cell(ui);
+                char pbuf[16];
+                snprintf(pbuf, sizeof pbuf, "%u", (unsigned)c->local_port);
+                cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    cui_text(ui, pbuf, .font = CUI_FONT_MONO, .size = 12, .tabular = true);
+                    if (svc_name[0]) {
+                        cui_text(ui, svc_name, .size = 11, .color = CUI_COLOR_TEXT_MUTED,
+                                 .nowrap = true, .width = CUI_FILL);
+                    }
+                }
+
+                /* Col 1: Proto */
+                cui_data_grid_cell(ui);
+                cui_badge(ui, network_proto_label(c->proto),
+                          .tone = is_udp ? CUI_TONE_VIOLET : CUI_TONE_TEAL,
+                          .size = CUI_SIZE_SM);
+
+                /* Col 2: Bind Address + Scope */
+                cui_data_grid_cell(ui);
+                cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    cui_text(ui, c->local_addr, .font = CUI_FONT_MONO, .size = 11,
+                             .nowrap = true, .width = CUI_FILL);
+                    const char *sc_short = (sc == NETWORK_PORT_SCOPE_ALL) ? "All"
+                                         : (sc == NETWORK_PORT_SCOPE_LOOPBACK) ? "Local" : "LAN";
+                    cui_tone sc_tone = (sc == NETWORK_PORT_SCOPE_ALL) ? CUI_TONE_WARNING
+                                     : (sc == NETWORK_PORT_SCOPE_LOOPBACK) ? CUI_TONE_NEUTRAL : CUI_TONE_INFO;
+                    cui_badge(ui, sc_short, .tone = sc_tone, .size = CUI_SIZE_SM);
+                }
+
+                /* Col 3: Process */
+                cui_data_grid_cell(ui);
+                cui_text(ui, c->process_name[0] ? c->process_name : "Unknown",
+                         .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true, .width = CUI_FILL);
+                if (c->image_path[0]) {
+                    cui_tooltip(ui, c->image_path);
+                }
+
+                /* Col 4: PID */
+                cui_data_grid_cell(ui);
+                char pid_s[24];
+                snprintf(pid_s, sizeof pid_s, "%u", (unsigned)c->pid);
+                cui_text(ui, pid_s, .font = CUI_FONT_MONO, .size = 11, .tabular = true,
+                         .color = CUI_COLOR_TEXT_SECONDARY);
+
+                /* Col 5: Firewall status */
+                cui_data_grid_cell(ui);
+                cui_badge(ui, port_fw_state_label(fw_st),
+                          .tone = port_fw_state_tone(fw_st),
+                          .dot = (fw_st != NETWORK_PORT_FW_NONE),
+                          .size = CUI_SIZE_SM);
+                if (fw_matches > 0) {
+                    char tip[96];
+                    snprintf(tip, sizeof tip, "%zu matching inbound firewall port rule%s (click row to inspect)",
+                             fw_matches, fw_matches == 1 ? "" : "s");
+                    cui_tooltip(ui, tip);
+                } else {
+                    cui_tooltip(ui, "No explicit inbound port rule (uses Windows Firewall default / app rules)");
+                }
+
+                /* Col 6: Actions */
+                cui_data_grid_cell(ui);
+                cui_push_id(ui, c->id);
+                network_port_proto_mode pm = is_udp ? NETWORK_PORT_PROTO_UDP : NETWORK_PORT_PROTO_TCP;
+                if (cui_icon_button(ui, CUI_ICON_UNLOCK, .size = CUI_SIZE_SM,
+                                    .disabled = (!page->status.is_admin || fw_st == NETWORK_PORT_FW_ALLOWED),
+                                    .tooltip = !page->status.is_admin
+                                        ? "Requires Administrator privileges to allow port in Firewall"
+                                        : (fw_st == NETWORK_PORT_FW_ALLOWED
+                                            ? "Port is already allowed by an inbound firewall rule"
+                                            : "Allow port in Windows Firewall (Inbound Allow)"))) {
+                    row_action = true;
+                    network_service_add_port_rule(page->service, "", pbuf, pm,
+                                                  NETWORK_FW_ACTION_ALLOW, NETWORK_FW_DIR_MODE_IN,
+                                                  NETWORK_FW_PROFILE_ALL);
+                }
+                if (cui_icon_button(ui, CUI_ICON_LOCK, .size = CUI_SIZE_SM,
+                                    .disabled = (!page->status.is_admin || fw_st == NETWORK_PORT_FW_BLOCKED),
+                                    .tooltip = !page->status.is_admin
+                                        ? "Requires Administrator privileges to block port in Firewall"
+                                        : (fw_st == NETWORK_PORT_FW_BLOCKED
+                                            ? "Port is already blocked by an inbound firewall rule"
+                                            : "Block port in Windows Firewall (Inbound Block)"))) {
+                    row_action = true;
+                    network_service_add_port_rule(page->service, "", pbuf, pm,
+                                                  NETWORK_FW_ACTION_BLOCK, NETWORK_FW_DIR_MODE_IN,
+                                                  NETWORK_FW_PROFILE_ALL);
+                }
+                if (cui_icon_button(ui, CUI_ICON_COPY, .size = CUI_SIZE_SM,
+                                    .tooltip = "Copy listening endpoint")) {
+                    row_action = true;
+                    copy_with_toast(ui, chrome, c->local_endpoint, "listening endpoint");
+                }
+                if (c->is_protected) {
+                    cui_icon_button(ui, CUI_ICON_SHIELD, .size = CUI_SIZE_SM, .disabled = true,
+                                    .tooltip = "Protected Windows system process");
+                } else {
+                    if (cui_confirm_button(ui, CUI_ICON_X,
+                                           .confirm_label = "End",
+                                           .variant = CUI_BUTTON_GHOST,
+                                           .size = CUI_SIZE_SM)) {
+                        row_action = true;
+                        network_service_kill_process(page->service, c->pid, c->process_name);
+                    }
+                    cui_tooltip(ui, "End process to release port (click twice to confirm)");
+                }
+                cui_pop_id(ui);
+
+                if (clicked_row && !row_action) {
+                    open_inspect(page, NETWORK_INSPECT_PORT, c->id);
+                }
+            }
+            cui_data_grid_end(ui);
+        }
+    } else {
+        /* ---------- Sub-view 1: Windows Firewall Port Rules ---------- */
+        if (page->status.fw_error[0] && !page->fw_status.com_available && page->status.fw_loaded) {
+            cui_alert(ui, "Windows Firewall COM Interface Unavailable",
+                      .description = page->status.fw_error, .tone = CUI_TONE_WARNING);
+            return;
+        }
+
+        if (page->status.fw_busy && !page->status.fw_loaded) {
+            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 10,
+                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                cui_spinner(ui, 24);
+                cui_secondary(ui, "Reading Windows Firewall port rules…");
+            }
+            return;
+        }
+
+        if (!ensure_view_scratch(page, page->fw_rules.count)) return;
+        size_t view_count = 0;
+        for (size_t i = 0; i < page->fw_rules.count; ++i) {
+            const network_fw_rule *r = &page->fw_rules.items[i];
+            if (!network_fw_is_port_rule(r)) continue;
+
+            if (page->ports_rule_filter == 1 && r->action != NETWORK_FW_ACTION_ALLOW) continue;
+            if (page->ports_rule_filter == 2 && r->action != NETWORK_FW_ACTION_BLOCK) continue;
+            if (page->ports_rule_filter == 3 && r->direction != NETWORK_FW_DIR_IN) continue;
+            if (page->ports_rule_filter == 4 && r->direction != NETWORK_FW_DIR_OUT) continue;
+            if (page->ports_rule_filter == 5 && !r->is_winkit_rule) continue;
+
+            if (page->ports_filter[0]) {
+                uint16_t sp = 0;
+                const char *svc_name = port_spec_is_single_port(r->local_ports, &sp)
+                    ? network_port_service_name(sp, r->protocol == 17) : "";
+                if (!winkit_str_contains_ci(r->local_ports, page->ports_filter) &&
+                    !winkit_str_contains_ci(svc_name, page->ports_filter) &&
+                    !winkit_str_contains_ci(r->name, page->ports_filter) &&
+                    !winkit_str_contains_ci(r->app_path, page->ports_filter) &&
+                    !winkit_str_contains_ci(r->grouping, page->ports_filter) &&
+                    !winkit_str_contains_ci(network_fw_protocol_label(r->protocol), page->ports_filter)) {
+                    continue;
+                }
+            }
+            page->view_indices[view_count++] = (int)i;
+        }
+
+        if (view_count > 1) {
+            g_sort.fw = &page->fw_rules;
+            g_sort.col = page->ports_rules_sort.column;
+            g_sort.desc = page->ports_rules_sort.descending;
+            qsort(page->view_indices, view_count, sizeof(int), cmp_port_rule_idx);
+        }
+
+        if (view_count == 0) {
+            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                if (page->ports_rule_filter == 5) {
+                    if (cui_empty_state(ui, "No WinKit port rules yet",
+                                        .icon = CUI_ICON_RADIO,
+                                        .description = "Allow or block a TCP/UDP port to create tracked [WinKit] firewall port rules.",
+                                        .action = "Allow Port")) {
+                        open_port_rule_dialog(page, NULL, 0, false);
+                    }
+                } else {
+                    if (cui_empty_state(ui, "No matching firewall port rules",
+                                        .icon = CUI_ICON_FILTER,
+                                        .description = "Clear the search filter or create a new firewall port rule.",
+                                        .action = "Allow Port")) {
+                        open_port_rule_dialog(page, NULL, 0, false);
+                    }
+                }
+            }
+            return;
+        }
+
+        static const cui_grid_column cols[] = {
+            { "Port(s)",   120, CUI_TEXT_LEFT, true,  true,  0 },
+            { "Proto",     76,  CUI_TEXT_LEFT, true,  true,  0 },
+            { "Rule Name", 190, CUI_TEXT_LEFT, true,  false, 0 },
+            { "Direction", 98,  CUI_TEXT_LEFT, true,  true,  2 },
+            { "Access",    92,  CUI_TEXT_LEFT, true,  true,  1 },
+            { "Enabled",   76,  CUI_TEXT_LEFT, true,  true,  0 },
+            { "Actions",   124, CUI_TEXT_END,  false, true,  0 },
+        };
+
+        int first = 0, last = 0;
+        if (cui_data_grid_begin(ui, "net-ports-rules-grid", cols, 7, (int)view_count, &first, &last,
+                                .height = CUI_FILL, .row_height = 44, .striped = true,
+                                .sort = &page->ports_rules_sort)) {
+            for (int row = first; row < last; ++row) {
+                const network_fw_rule *r = &page->fw_rules.items[page->view_indices[row]];
+                bool clicked_row = cui_data_grid_row(ui, row);
+                bool row_action = false;
+                uint16_t sp = 0;
+                const char *svc_name = port_spec_is_single_port(r->local_ports, &sp)
+                    ? network_port_service_name(sp, r->protocol == 17) : "";
+
+                /* Col 0: Port(s) */
+                cui_data_grid_cell(ui);
+                cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    cui_text(ui, r->local_ports, .font = CUI_FONT_MONO, .size = 12,
+                             .nowrap = true);
+                    if (svc_name[0]) {
+                        cui_text(ui, svc_name, .size = 11, .color = CUI_COLOR_TEXT_MUTED,
+                                 .nowrap = true, .width = CUI_FILL);
+                    }
+                }
+
+                /* Col 1: Proto */
+                cui_data_grid_cell(ui);
+                cui_badge(ui, network_fw_protocol_label(r->protocol),
+                          .tone = (r->protocol == 17) ? CUI_TONE_VIOLET
+                                : (r->protocol == 6) ? CUI_TONE_TEAL : CUI_TONE_NEUTRAL,
+                          .size = CUI_SIZE_SM);
+
+                /* Col 2: Rule Name */
+                cui_data_grid_cell(ui);
+                cui_column(ui, .width = CUI_FILL, .gap = 1) {
+                    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                        if (r->is_winkit_rule) {
+                            cui_badge(ui, "WinKit", .tone = CUI_TONE_ACCENT, .size = CUI_SIZE_SM);
+                        }
+                        cui_text(ui, r->name[0] ? r->name : "(Unnamed Rule)",
+                                 .font = CUI_FONT_MEDIUM, .size = 12, .nowrap = true, .width = CUI_FILL);
+                    }
+                    const char *sub = r->app_path[0] ? path_basename(r->app_path)
+                                    : (r->grouping[0] ? r->grouping : "Any Program");
+                    cui_text(ui, sub, .size = 11, .color = CUI_COLOR_TEXT_MUTED,
+                             .nowrap = true, .width = CUI_FILL);
+                }
+
+                /* Col 3: Direction */
+                cui_data_grid_cell(ui);
+                bool is_out = (r->direction == NETWORK_FW_DIR_OUT);
+                cui_badge(ui, network_fw_direction_label(r->direction),
+                          .icon = is_out ? CUI_ICON_ARROW_UP : CUI_ICON_ARROW_DOWN,
+                          .tone = is_out ? CUI_TONE_INFO : CUI_TONE_VIOLET,
+                          .size = CUI_SIZE_SM);
+
+                /* Col 4: Access (Allowed / Blocked) */
+                cui_data_grid_cell(ui);
+                bool is_block = (r->action == NETWORK_FW_ACTION_BLOCK);
+                cui_badge(ui, is_block ? "Blocked" : "Allowed",
+                          .icon = is_block ? CUI_ICON_LOCK : CUI_ICON_UNLOCK,
+                          .tone = is_block ? CUI_TONE_DANGER : CUI_TONE_SUCCESS,
+                          .size = CUI_SIZE_SM);
+
+                /* Col 5: Enabled toggle */
+                cui_data_grid_cell(ui);
+                cui_push_id(ui, r->id);
+                bool sw = r->enabled;
+                if (cui_switch(ui, "##port-fw-en", &sw, .disabled = !page->status.is_admin)) {
+                    row_action = true;
+                    const char *key_name = r->raw_name[0] ? r->raw_name : r->name;
+                    network_service_toggle_port_rule(page->service, key_name, r->name,
+                                                     r->direction, r->protocol,
+                                                     r->local_ports, r->app_path, sw);
+                }
+                if (!page->status.is_admin) {
+                    cui_tooltip(ui, "Requires Administrator privileges");
+                }
+                cui_pop_id(ui);
+
+                /* Col 6: Actions */
+                cui_data_grid_cell(ui);
+                cui_push_id(ui, r->id);
+                bool can_manage = page->status.is_admin && (r->is_winkit_rule || !r->grouping[0]);
+                const char *key_name = r->raw_name[0] ? r->raw_name : r->name;
+                if (cui_icon_button(ui, is_block ? CUI_ICON_UNLOCK : CUI_ICON_LOCK,
+                                    .size = CUI_SIZE_SM,
+                                    .disabled = !can_manage,
+                                    .tooltip = !page->status.is_admin
+                                        ? "Requires Administrator privileges"
+                                        : (!can_manage
+                                            ? "Built-in grouped Windows rule (use Enabled switch to toggle)"
+                                            : (is_block ? "Switch rule to Allow (open port)"
+                                                        : "Switch rule to Block (close port)")))) {
+                    row_action = true;
+                    network_service_set_fw_rule_action(page->service, key_name, r->name,
+                                                       r->direction, r->protocol,
+                                                       r->local_ports, r->app_path,
+                                                       is_block ? NETWORK_FW_ACTION_ALLOW
+                                                                : NETWORK_FW_ACTION_BLOCK);
+                }
+                if (cui_icon_button(ui, CUI_ICON_INFO, .size = CUI_SIZE_SM,
+                                    .tooltip = "Inspect rule details")) {
+                    row_action = true;
+                    open_inspect(page, NETWORK_INSPECT_FW_RULE, r->id);
+                }
+                if (!can_manage) {
+                    cui_icon_button(ui, CUI_ICON_TRASH_2, .size = CUI_SIZE_SM, .disabled = true,
+                                    .tooltip = !page->status.is_admin
+                                        ? "Requires Administrator privileges"
+                                        : "Built-in grouped Windows rule (disable instead of deleting)");
+                } else {
+                    if (cui_confirm_button(ui, CUI_ICON_TRASH_2,
+                                           .confirm_label = "Delete",
+                                           .variant = CUI_BUTTON_GHOST,
+                                           .size = CUI_SIZE_SM)) {
+                        row_action = true;
+                        network_service_delete_fw_rule(page->service, key_name);
+                    }
+                    cui_tooltip(ui, "Delete custom port rule");
+                }
+                cui_pop_id(ui);
+
+                if (clicked_row && !row_action) {
+                    open_inspect(page, NETWORK_INSPECT_FW_RULE, r->id);
+                }
+            }
+            cui_data_grid_end(ui);
+        }
+    }
+}
+
 /* ---------------- Tab 3: Saved Wi-Fi ---------------- */
 
 static void draw_wifi_tab(network_page_state *page, cui_ctx *ui, app_chrome *chrome, bool narrow) {
@@ -1724,6 +2339,170 @@ static void draw_inspector_sheet(network_page_state *page, cui_ctx *ui, app_chro
                 }
             }
         }
+    } else if (page->inspect_kind == NETWORK_INSPECT_PORT) {
+        const network_connection *c = find_conn_by_id(page, page->inspect_id);
+        if (!c) {
+            page->inspector_open = false;
+            return;
+        }
+        bool is_udp = (c->proto == NETWORK_PROTO_UDP || c->proto == NETWORK_PROTO_UDP6);
+        const char *svc_name = network_port_service_name(c->local_port, is_udp);
+        network_port_scope sc = network_port_classify_addr(c->local_addr);
+        size_t match_cnt = 0;
+        network_port_fw_state fw_st = network_port_eval_fw_state(
+            &page->fw_rules, c->local_port, c->proto, c->process_name, c->image_path, &match_cnt);
+
+        char title[96];
+        if (svc_name[0])
+            snprintf(title, sizeof title, "Port %u (%s)", (unsigned)c->local_port, svc_name);
+        else
+            snprintf(title, sizeof title, "Port %u", (unsigned)c->local_port);
+
+        cui_sheet(ui, title, &page->inspector_open, .side = CUI_SIDE_RIGHT, .size = sheet_w,
+                  .description = "Open local listening port & firewall rules") {
+            cui_scroll(ui, .id = "net-insp-port", .width = CUI_FILL, .height = CUI_FILL, .gap = 12) {
+                char port_s[16], pid_s[32];
+                snprintf(port_s, sizeof port_s, "%u", (unsigned)c->local_port);
+                snprintf(pid_s, sizeof pid_s, "%u", (unsigned)c->pid);
+
+                cui_row(ui, .gap = 6, .wrap = true) {
+                    cui_badge(ui, network_proto_label(c->proto),
+                              .tone = is_udp ? CUI_TONE_VIOLET : CUI_TONE_TEAL, .size = CUI_SIZE_SM);
+                    cui_badge(ui, network_port_scope_label(sc),
+                              .tone = (sc == NETWORK_PORT_SCOPE_ALL) ? CUI_TONE_WARNING
+                                    : (sc == NETWORK_PORT_SCOPE_LOOPBACK) ? CUI_TONE_NEUTRAL : CUI_TONE_INFO,
+                              .size = CUI_SIZE_SM);
+                    cui_badge(ui, port_fw_state_label(fw_st),
+                              .tone = port_fw_state_tone(fw_st),
+                              .dot = (fw_st != NETWORK_PORT_FW_NONE), .size = CUI_SIZE_SM);
+                    if (c->is_protected) {
+                        cui_badge(ui, "Protected Process", .icon = CUI_ICON_SHIELD,
+                                  .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                    }
+                }
+
+                cui_separator(ui);
+                draw_kv_row(ui, "Port Number", port_s, true);
+                if (svc_name[0]) {
+                    draw_kv_row(ui, "Service", svc_name, false);
+                }
+                draw_kv_row(ui, "Local Endpoint", c->local_endpoint, true);
+                draw_kv_row(ui, "Exposure",
+                            sc == NETWORK_PORT_SCOPE_ALL ? "All Interfaces (LAN / network reachable if allowed)"
+                            : sc == NETWORK_PORT_SCOPE_LOOPBACK ? "Localhost only (not reachable externally)"
+                            : "Specific network interface",
+                            false);
+                draw_kv_row(ui, "Process Name", c->process_name, false);
+                draw_kv_row(ui, "PID", pid_s, true);
+                draw_kv_row(ui, "Executable Path", c->image_path, true);
+
+                cui_separator(ui);
+                cui_column(ui, .width = CUI_FILL, .gap = 8) {
+                    network_port_proto_mode pm = is_udp ? NETWORK_PORT_PROTO_UDP : NETWORK_PORT_PROTO_TCP;
+                    cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true) {
+                        if (cui_button(ui, "Allow Port (Inbound)", .icon = CUI_ICON_UNLOCK,
+                                       .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
+                                       .disabled = !page->status.is_admin,
+                                       .tooltip = !page->status.is_admin
+                                           ? "Requires Administrator privileges"
+                                           : "Create an Inbound Allow rule for this port in Windows Firewall (open port)")) {
+                            network_service_add_port_rule(page->service, "", port_s, pm,
+                                                          NETWORK_FW_ACTION_ALLOW, NETWORK_FW_DIR_MODE_IN,
+                                                          NETWORK_FW_PROFILE_ALL);
+                        }
+                        if (cui_button(ui, "Block Port (Inbound)", .icon = CUI_ICON_LOCK,
+                                       .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM,
+                                       .disabled = !page->status.is_admin,
+                                       .tooltip = !page->status.is_admin
+                                           ? "Requires Administrator privileges"
+                                           : "Create an Inbound Block rule for this port in Windows Firewall (close port)")) {
+                            network_service_add_port_rule(page->service, "", port_s, pm,
+                                                          NETWORK_FW_ACTION_BLOCK, NETWORK_FW_DIR_MODE_IN,
+                                                          NETWORK_FW_PROFILE_ALL);
+                        }
+                    }
+                    cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true) {
+                        if (cui_button(ui, "Custom Rule…", .icon = CUI_ICON_SLIDERS_HORIZONTAL,
+                                       .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
+                            open_port_rule_dialog(page, port_s, is_udp ? 1 : 0, false);
+                        }
+                        if (cui_button(ui, "Copy Endpoint", .icon = CUI_ICON_COPY,
+                                       .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
+                            copy_with_toast(ui, chrome, c->local_endpoint, "listening endpoint");
+                        }
+                        if (c->image_path[0]) {
+                            if (cui_button(ui, "Reveal App", .icon = CUI_ICON_FOLDER_OPEN,
+                                           .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
+                                network_service_reveal_in_explorer(c->image_path);
+                            }
+                        }
+                    }
+                    if (!c->is_protected) {
+                        if (cui_confirm_button(ui, "End Process (Release Port)",
+                                               .confirm_label = "Confirm End Process",
+                                               .icon = CUI_ICON_X,
+                                               .variant = CUI_BUTTON_SECONDARY,
+                                               .size = CUI_SIZE_SM)) {
+                            network_service_kill_process(page->service, c->pid, c->process_name);
+                            page->inspector_open = false;
+                        }
+                    }
+                }
+
+                /* Matching Windows Firewall port rules */
+                cui_separator(ui);
+                cui_text(ui, "Matching Firewall Port Rules", .font = CUI_FONT_MEDIUM, .size = 12);
+                size_t shown = 0;
+                for (size_t i = 0; i < page->fw_rules.count; ++i) {
+                    const network_fw_rule *r = &page->fw_rules.items[i];
+                    if (!network_fw_rule_matches_port(r, c->local_port, c->proto,
+                                                      c->process_name, c->image_path)) {
+                        continue;
+                    }
+                    ++shown;
+                    cui_push_id(ui, r->id);
+                    cui_card(ui, .width = CUI_FILL, .pad = 10, .gap = 6, .muted = true) {
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                            cui_text(ui, r->name[0] ? r->name : "(Unnamed Rule)",
+                                     .font = CUI_FONT_MEDIUM, .size = 11.5f,
+                                     .nowrap = true, .width = CUI_FILL);
+                            bool sw = r->enabled;
+                            const char *key_name = r->raw_name[0] ? r->raw_name : r->name;
+                            if (cui_switch(ui, "##insp-pr-en", &sw, .disabled = !page->status.is_admin)) {
+                                network_service_toggle_port_rule(page->service, key_name, r->name,
+                                                                 r->direction, r->protocol,
+                                                                 r->local_ports, r->app_path, sw);
+                            }
+                        }
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER, .wrap = true) {
+                            bool is_blk = (r->action == NETWORK_FW_ACTION_BLOCK);
+                            cui_badge(ui, is_blk ? "Blocked" : "Allowed",
+                                      .tone = is_blk ? CUI_TONE_DANGER : CUI_TONE_SUCCESS,
+                                      .size = CUI_SIZE_SM);
+                            cui_badge(ui, network_fw_direction_label(r->direction),
+                                      .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                            cui_text(ui, r->local_ports, .font = CUI_FONT_MONO, .size = 10.5f,
+                                     .color = CUI_COLOR_TEXT_MUTED);
+                            cui_spacer(ui);
+                            if (page->status.is_admin && (r->is_winkit_rule || !r->grouping[0])) {
+                                const char *key_name = r->raw_name[0] ? r->raw_name : r->name;
+                                if (cui_confirm_button(ui, CUI_ICON_TRASH_2,
+                                                       .confirm_label = "Delete",
+                                                       .variant = CUI_BUTTON_GHOST,
+                                                       .size = CUI_SIZE_SM)) {
+                                    network_service_delete_fw_rule(page->service, key_name);
+                                }
+                            }
+                        }
+                    }
+                    cui_pop_id(ui);
+                    if (shown >= 12) break;
+                }
+                if (shown == 0) {
+                    cui_muted(ui, "No explicit Windows Firewall port rules target this port.");
+                }
+            }
+        }
     } else if (page->inspect_kind == NETWORK_INSPECT_WIFI) {
         network_wifi_profile *w = NULL;
         for (size_t i = 0; i < page->wifi.count; ++i) {
@@ -1832,8 +2611,21 @@ static void draw_inspector_sheet(network_page_state *page, cui_ctx *ui, app_chro
                     if (cui_button(ui, r->enabled ? "Disable Rule" : "Enable Rule",
                                    .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
                                    .disabled = !page->status.is_admin)) {
-                        network_service_toggle_fw_rule(page->service, key_name, r->direction,
-                                                       r->app_path, !r->enabled);
+                        network_service_toggle_port_rule(page->service, key_name, r->name,
+                                                         r->direction, r->protocol,
+                                                         r->local_ports, r->app_path, !r->enabled);
+                    }
+                    if (page->status.is_admin && (r->is_winkit_rule || !r->grouping[0])) {
+                        bool is_blk = (r->action == NETWORK_FW_ACTION_BLOCK);
+                        if (cui_button(ui, is_blk ? "Switch to Allow" : "Switch to Block",
+                                       .icon = is_blk ? CUI_ICON_UNLOCK : CUI_ICON_LOCK,
+                                       .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
+                            network_service_set_fw_rule_action(page->service, key_name, r->name,
+                                                               r->direction, r->protocol,
+                                                               r->local_ports, r->app_path,
+                                                               is_blk ? NETWORK_FW_ACTION_ALLOW
+                                                                      : NETWORK_FW_ACTION_BLOCK);
+                        }
                     }
                     if (r->app_path[0]) {
                         if (cui_button(ui, "Reveal App", .icon = CUI_ICON_FOLDER_OPEN,
@@ -2022,6 +2814,141 @@ static void draw_add_fw_dialog(network_page_state *page, cui_ctx *ui, app_chrome
     }
 }
 
+static void draw_port_rule_dialog(network_page_state *page, cui_ctx *ui, app_chrome *chrome) {
+    if (!page->port_rule_dialog_open) return;
+    float max_h = dialog_body_max_height(ui);
+
+    bool is_block = (page->port_dialog_action == 1);
+    cui_dialog(ui, is_block ? "Block Port in Windows Firewall" : "Allow Port in Windows Firewall",
+               &page->port_rule_dialog_open, .width = 510,
+               .description = "Allow (open) or block (close) TCP/UDP ports via [WinKit] Windows Defender Firewall rules.") {
+        cui_column(ui, .id = "net-port-rule-body", .width = CUI_FILL,
+                   .max_height = max_h, .scroll_y = true, .gap = 10) {
+            cui_column(ui, .width = CUI_FILL, .gap = 5) {
+                cui_text(ui, "Action", .font = CUI_FONT_MEDIUM, .size = 12);
+                static const char *const act_items[] = { "Allow Port (Open)", "Block Port (Close)" };
+                cui_segmented(ui, "net-port-dlg-act", act_items, 2,
+                              &page->port_dialog_action, .full_width = true);
+            }
+
+            /* Quick common port presets */
+            cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true, .align = CUI_ALIGN_CENTER) {
+                cui_text(ui, "Common:", .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+                static const struct { const char *label; const char *port; int proto; } k_quick[] = {
+                    { "80 HTTP",   "80",    0 },
+                    { "443 HTTPS", "443",   0 },
+                    { "22 SSH",    "22",    0 },
+                    { "3000 Dev",  "3000",  0 },
+                    { "3389 RDP",  "3389",  0 },
+                    { "8080 Alt",  "8080",  0 },
+                    { "25565 MC",  "25565", 2 },
+                };
+                for (size_t i = 0; i < sizeof(k_quick) / sizeof(k_quick[0]); ++i) {
+                    if (cui_button(ui, k_quick[i].label, .variant = CUI_BUTTON_SECONDARY,
+                                   .size = CUI_SIZE_SM)) {
+                        snprintf(page->port_dialog_ports, sizeof page->port_dialog_ports,
+                                 "%s", k_quick[i].port);
+                        page->port_dialog_proto = k_quick[i].proto;
+                        page->port_dialog_error[0] = '\0';
+                    }
+                }
+            }
+
+            char port_hint[96] = "Single port (8080), range (8000-8010), or list (80,443)";
+            uint16_t sp = 0;
+            if (port_spec_is_single_port(page->port_dialog_ports, &sp)) {
+                const char *sn = network_port_service_name(sp, page->port_dialog_proto == 1);
+                if (sn[0]) {
+                    snprintf(port_hint, sizeof port_hint, "Recognized well-known service: %s", sn);
+                }
+            }
+            cui_input(ui, "net-port-dlg-ports", page->port_dialog_ports, sizeof page->port_dialog_ports,
+                      .label = "Port Number, Range, or List",
+                      .placeholder = "e.g. 8080, 8000-8010, or 80,443",
+                      .hint = port_hint,
+                      .width = CUI_FILL);
+
+            cui_column(ui, .width = CUI_FILL, .gap = 5) {
+                cui_text(ui, "Protocol", .font = CUI_FONT_MEDIUM, .size = 12);
+                static const char *const proto_items[] = { "TCP", "UDP", "TCP + UDP" };
+                cui_segmented(ui, "net-port-dlg-proto", proto_items, 3,
+                              &page->port_dialog_proto, .full_width = true);
+            }
+
+            cui_column(ui, .width = CUI_FILL, .gap = 5) {
+                cui_text(ui, "Traffic Direction", .font = CUI_FONT_MEDIUM, .size = 12);
+                static const char *const dir_items[] = { "Inbound", "Outbound", "Both (In + Out)" };
+                cui_segmented(ui, "net-port-dlg-dir", dir_items, 3,
+                              &page->port_dialog_dir, .full_width = true);
+            }
+
+            cui_column(ui, .width = CUI_FILL, .gap = 5) {
+                cui_text(ui, "Firewall Profiles", .font = CUI_FONT_MEDIUM, .size = 12);
+                cui_row(ui, .width = CUI_FILL, .gap = 14, .wrap = true, .align = CUI_ALIGN_CENTER) {
+                    cui_checkbox(ui, "Domain", &page->port_dialog_prof_domain);
+                    cui_checkbox(ui, "Private", &page->port_dialog_prof_private);
+                    cui_checkbox(ui, "Public", &page->port_dialog_prof_public);
+                }
+            }
+
+            cui_input(ui, "net-port-dlg-name", page->port_dialog_name, sizeof page->port_dialog_name,
+                      .label = "Custom Rule Name (optional — auto-prefixed [WinKit])",
+                      .placeholder = "Leave blank to auto-name (e.g. [WinKit] Allow Port 8080)",
+                      .width = CUI_FILL);
+
+            if (!page->status.is_admin) {
+                cui_alert(ui, "Administrator privileges required",
+                          .description = "Restart WinKit as Administrator to allow or block Windows Firewall ports.",
+                          .tone = CUI_TONE_WARNING);
+            }
+
+            if (page->port_dialog_error[0]) {
+                cui_alert(ui, page->port_dialog_error, .tone = CUI_TONE_DANGER);
+            }
+        }
+
+        cui_dialog_footer(ui) {
+            if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_SECONDARY)) {
+                page->port_rule_dialog_open = false;
+            }
+            bool blk_now = (page->port_dialog_action == 1);
+            if (cui_button(ui, blk_now ? "Block Port" : "Allow Port",
+                           .icon = blk_now ? CUI_ICON_LOCK : CUI_ICON_UNLOCK,
+                           .variant = blk_now ? CUI_BUTTON_DANGER : CUI_BUTTON_PRIMARY,
+                           .disabled = !page->status.is_admin)) {
+                char norm[128] = { 0 };
+                uint32_t profs = 0;
+                if (page->port_dialog_prof_domain)  profs |= NETWORK_FW_PROFILE_DOMAIN;
+                if (page->port_dialog_prof_private) profs |= NETWORK_FW_PROFILE_PRIVATE;
+                if (page->port_dialog_prof_public)  profs |= NETWORK_FW_PROFILE_PUBLIC;
+
+                if (!network_validate_port_spec(page->port_dialog_ports, norm, sizeof norm)) {
+                    snprintf(page->port_dialog_error, sizeof page->port_dialog_error,
+                             "Enter valid port numbers (1–65535), e.g. 8080, 8000-8010, or 80,443.");
+                } else if (profs == 0) {
+                    snprintf(page->port_dialog_error, sizeof page->port_dialog_error,
+                             "Select at least one Windows Firewall profile (Domain, Private, or Public).");
+                } else {
+                    page->port_dialog_error[0] = '\0';
+                    network_port_proto_mode pm = (page->port_dialog_proto == 1) ? NETWORK_PORT_PROTO_UDP
+                                               : (page->port_dialog_proto == 2) ? NETWORK_PORT_PROTO_BOTH
+                                                                                : NETWORK_PORT_PROTO_TCP;
+                    network_fw_dir_mode dm = (page->port_dialog_dir == 1) ? NETWORK_FW_DIR_MODE_OUT
+                                           : (page->port_dialog_dir == 2) ? NETWORK_FW_DIR_MODE_BOTH
+                                                                          : NETWORK_FW_DIR_MODE_IN;
+                    network_fw_action act = blk_now ? NETWORK_FW_ACTION_BLOCK : NETWORK_FW_ACTION_ALLOW;
+                    if (network_service_add_port_rule(page->service, page->port_dialog_name,
+                                                      norm, pm, act, dm, profs)) {
+                        page->port_rule_dialog_open = false;
+                    } else if (chrome) {
+                        app_chrome_notify(chrome, ui, "Could not queue port firewall rule action.", CUI_TONE_DANGER);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /* ---------------- Bottom Activity Bar ---------------- */
 
 static void draw_activity_bar(network_page_state *page, cui_ctx *ui, float pad_x) {
@@ -2056,42 +2983,64 @@ void network_page_draw(network_page_state *page, cui_ctx *ui, app_chrome *chrome
 
     float pad_x = narrow ? 14.0f : 22.0f;
     float vp_w = cui_viewport_size(ui).x;
-    bool compact_bar = narrow || vp_w < 1120.0f;
+    bool compact_bar = narrow || vp_w < 1340.0f;
+    bool ultra_compact = narrow || vp_w < 920.0f;
+
+    size_t open_port_cnt = 0;
+    for (size_t i = 0; i < page->conns.count; ++i) {
+        if (network_conn_is_listening_port(&page->conns.items[i])) ++open_port_cnt;
+    }
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL) {
         /* Top tab bar + contextual actions */
         cui_row(ui, .width = CUI_FILL, .pad_x = pad_x, .pad_y = 8,
                 .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
-            char t_dns[32], t_hosts[32], t_conns[32], t_wifi[32], t_fw[32];
+            char t_dns[32], t_hosts[32], t_conns[32], t_ports[32], t_wifi[32], t_fw[32];
 
             snprintf(t_dns, sizeof t_dns, compact_bar ? "DNS" : "DNS & Adapters");
             if (page->hosts_dirty)
                 snprintf(t_hosts, sizeof t_hosts, "Hosts *");
             else
-                snprintf(t_hosts, sizeof t_hosts, "Hosts File");
+                snprintf(t_hosts, sizeof t_hosts, compact_bar ? "Hosts" : "Hosts File");
 
-            if (page->status.conns_loaded)
+            if (ultra_compact)
+                snprintf(t_conns, sizeof t_conns, "Conns");
+            else if (page->status.conns_loaded)
                 snprintf(t_conns, sizeof t_conns, "Connections (%zu)", page->conns.count);
             else
                 snprintf(t_conns, sizeof t_conns, "Connections");
 
-            if (page->status.wifi_loaded && page->status.wifi_available)
+            if (ultra_compact)
+                snprintf(t_ports, sizeof t_ports, "Ports");
+            else if (page->status.conns_loaded)
+                snprintf(t_ports, sizeof t_ports, "Ports (%zu)", open_port_cnt);
+            else
+                snprintf(t_ports, sizeof t_ports, "Ports");
+
+            if (ultra_compact)
+                snprintf(t_wifi, sizeof t_wifi, "Wi-Fi");
+            else if (page->status.wifi_loaded && page->status.wifi_available)
                 snprintf(t_wifi, sizeof t_wifi, "Wi-Fi (%zu)", page->wifi.count);
             else
-                snprintf(t_wifi, sizeof t_wifi, "Saved Wi-Fi");
+                snprintf(t_wifi, sizeof t_wifi, compact_bar ? "Wi-Fi" : "Saved Wi-Fi");
 
-            if (page->status.fw_loaded && page->fw_status.com_available)
+            if (ultra_compact)
+                snprintf(t_fw, sizeof t_fw, "Firewall");
+            else if (page->status.fw_loaded && page->fw_status.com_available)
                 snprintf(t_fw, sizeof t_fw, "Firewall (%zu)", page->fw_rules.count);
             else
-                snprintf(t_fw, sizeof t_fw, "App Firewall");
+                snprintf(t_fw, sizeof t_fw, compact_bar ? "Firewall" : "App Firewall");
 
-            const char *tab_labels[NETWORK_TAB_COUNT] = { t_dns, t_hosts, t_conns, t_wifi, t_fw };
+            const char *tab_labels[NETWORK_TAB_COUNT] = {
+                t_dns, t_hosts, t_conns, t_ports, t_wifi, t_fw
+            };
             static const char *const tab_icons[NETWORK_TAB_COUNT] = {
-                CUI_ICON_GLOBE, CUI_ICON_FILE_TEXT, CUI_ICON_ACTIVITY, CUI_ICON_WIFI, CUI_ICON_SHIELD
+                CUI_ICON_GLOBE, CUI_ICON_FILE_TEXT, CUI_ICON_ACTIVITY,
+                CUI_ICON_RADIO, CUI_ICON_WIFI, CUI_ICON_SHIELD
             };
 
             cui_tabs(ui, "network-tabs", tab_labels, NETWORK_TAB_COUNT, &page->active_tab,
-                     .variant = CUI_TABS_PILL, .icons = tab_icons);
+                     .variant = CUI_TABS_PILL, .icons = ultra_compact ? NULL : tab_icons);
 
             cui_spacer(ui);
 
@@ -2100,6 +3049,7 @@ void network_page_draw(network_page_state *page, cui_ctx *ui, app_chrome *chrome
                     (page->active_tab == NETWORK_TAB_DNS && page->status.adapters_busy) ||
                     (page->active_tab == NETWORK_TAB_HOSTS && page->status.hosts_busy) ||
                     (page->active_tab == NETWORK_TAB_CONNS && page->status.conns_busy) ||
+                    (page->active_tab == NETWORK_TAB_PORTS && (page->status.conns_busy || page->status.fw_busy)) ||
                     (page->active_tab == NETWORK_TAB_WIFI && page->status.wifi_busy) ||
                     (page->active_tab == NETWORK_TAB_FIREWALL && page->status.fw_busy);
 
@@ -2125,6 +3075,19 @@ void network_page_draw(network_page_state *page, cui_ctx *ui, app_chrome *chrome
                             free(serialized);
                         }
                     }
+                } else if (page->active_tab == NETWORK_TAB_PORTS) {
+                    if (cui_button(ui, compact_bar ? "Allow" : "Allow Port",
+                                   .icon = CUI_ICON_UNLOCK,
+                                   .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
+                                   .tooltip = "Allow a TCP/UDP port in Windows Firewall (open port)")) {
+                        open_port_rule_dialog(page, NULL, 0, false);
+                    }
+                    if (cui_button(ui, compact_bar ? "Block" : "Block Port",
+                                   .icon = CUI_ICON_LOCK,
+                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                   .tooltip = "Block a TCP/UDP port in Windows Firewall (close port)")) {
+                        open_port_rule_dialog(page, NULL, 0, true);
+                    }
                 } else if (page->active_tab == NETWORK_TAB_FIREWALL) {
                     if (cui_button(ui, compact_bar ? "Add Rule" : "Block / Allow App",
                                    .icon = CUI_ICON_PLUS,
@@ -2144,7 +3107,10 @@ void network_page_draw(network_page_state *page, cui_ctx *ui, app_chrome *chrome
                             network_service_request_scan_hosts(page->service);
                         else if (page->active_tab == NETWORK_TAB_CONNS)
                             network_service_request_scan_conns(page->service);
-                        else if (page->active_tab == NETWORK_TAB_WIFI)
+                        else if (page->active_tab == NETWORK_TAB_PORTS) {
+                            network_service_request_scan_conns(page->service);
+                            network_service_request_scan_firewall(page->service);
+                        } else if (page->active_tab == NETWORK_TAB_WIFI)
                             network_service_request_scan_wifi(page->service);
                         else
                             network_service_request_scan_firewall(page->service);
@@ -2160,7 +3126,10 @@ void network_page_draw(network_page_state *page, cui_ctx *ui, app_chrome *chrome
                             network_service_request_scan_hosts(page->service);
                         else if (page->active_tab == NETWORK_TAB_CONNS)
                             network_service_request_scan_conns(page->service);
-                        else if (page->active_tab == NETWORK_TAB_WIFI)
+                        else if (page->active_tab == NETWORK_TAB_PORTS) {
+                            network_service_request_scan_conns(page->service);
+                            network_service_request_scan_firewall(page->service);
+                        } else if (page->active_tab == NETWORK_TAB_WIFI)
                             network_service_request_scan_wifi(page->service);
                         else
                             network_service_request_scan_firewall(page->service);
@@ -2188,6 +3157,9 @@ void network_page_draw(network_page_state *page, cui_ctx *ui, app_chrome *chrome
             case NETWORK_TAB_CONNS:
                 draw_conns_tab(page, ui, chrome, narrow);
                 break;
+            case NETWORK_TAB_PORTS:
+                draw_ports_tab(page, ui, chrome, narrow);
+                break;
             case NETWORK_TAB_WIFI:
                 draw_wifi_tab(page, ui, chrome, narrow);
                 break;
@@ -2207,6 +3179,7 @@ void network_page_draw(network_page_state *page, cui_ctx *ui, app_chrome *chrome
     draw_inspector_sheet(page, ui, chrome, narrow);
     draw_add_host_dialog(page, ui, chrome);
     draw_add_fw_dialog(page, ui, chrome);
+    draw_port_rule_dialog(page, ui, chrome);
 }
 
 /* ---------------- Command Palette Integration ---------------- */
@@ -2247,6 +3220,27 @@ static void cmd_open_conns(cui_ctx *ui, void *user) {
     if (page) {
         page->active_tab = NETWORK_TAB_CONNS;
         if (page->service) network_service_request_scan_conns(page->service);
+    }
+}
+
+static void cmd_open_ports(cui_ctx *ui, void *user) {
+    (void)ui;
+    network_page_state *page = user;
+    if (page) {
+        page->active_tab = NETWORK_TAB_PORTS;
+        if (page->service) {
+            network_service_request_scan_conns(page->service);
+            network_service_request_scan_firewall(page->service);
+        }
+    }
+}
+
+static void cmd_manage_port(cui_ctx *ui, void *user) {
+    (void)ui;
+    network_page_state *page = user;
+    if (page) {
+        page->active_tab = NETWORK_TAB_PORTS;
+        open_port_rule_dialog(page, NULL, 0, false);
     }
 }
 
@@ -2308,6 +3302,20 @@ void network_page_provide_palette_commands(network_page_state *page, app_palette
         .icon = CUI_ICON_ACTIVITY,
         .group = "Network",
         .on_trigger = cmd_open_conns,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Network: View Open & Listening Ports",
+        .icon = CUI_ICON_RADIO,
+        .group = "Network",
+        .on_trigger = cmd_open_ports,
+        .user = page,
+    });
+    app_palette_add(builder, &(app_palette_command){
+        .title = "Network: Allow / Block Port in Firewall…",
+        .icon = CUI_ICON_UNLOCK,
+        .group = "Network",
+        .on_trigger = cmd_manage_port,
         .user = page,
     });
     app_palette_add(builder, &(app_palette_command){

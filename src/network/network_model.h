@@ -186,6 +186,24 @@ typedef enum {
     NETWORK_FW_ACTION_ALLOW = 1,
 } network_fw_action;
 
+typedef enum {
+    NETWORK_PORT_PROTO_TCP = 0,
+    NETWORK_PORT_PROTO_UDP = 1,
+    NETWORK_PORT_PROTO_BOTH = 2,
+} network_port_proto_mode;
+
+typedef enum {
+    NETWORK_PORT_SCOPE_ALL = 0,      /* 0.0.0.0 or :: (all interfaces) */
+    NETWORK_PORT_SCOPE_LOOPBACK = 1, /* 127.0.0.0/8 or ::1 (localhost only) */
+    NETWORK_PORT_SCOPE_SPECIFIC = 2, /* Specific interface / LAN IP */
+} network_port_scope;
+
+typedef enum {
+    NETWORK_PORT_FW_NONE = 0,    /* No explicit enabled inbound port rule */
+    NETWORK_PORT_FW_ALLOWED = 1, /* Enabled inbound Allow port rule matches */
+    NETWORK_PORT_FW_BLOCKED = 2, /* Enabled inbound Block port rule matches (takes precedence) */
+} network_port_fw_state;
+
 enum {
     NETWORK_FW_PROFILE_DOMAIN  = 0x1,
     NETWORK_FW_PROFILE_PRIVATE = 0x2,
@@ -294,7 +312,7 @@ void network_format_endpoint(const char *addr, uint16_t port, bool is_v6, char *
 bool network_parse_wifi_profile_xml(const char *xml, network_wifi_profile *out);
 const char *network_wifi_auth_label(const char *raw_auth);
 
-/* ---------------- App Firewall Helpers ---------------- */
+/* ---------------- App Firewall & Port Helpers ---------------- */
 
 const char *network_fw_direction_label(network_fw_direction dir);
 const char *network_fw_action_label(network_fw_action action);
@@ -303,6 +321,29 @@ void network_fw_format_profiles(uint32_t mask, char *out, size_t cap);
 bool network_fw_is_winkit_rule_name(const char *name);
 void network_fw_make_rule_name(const char *app_name_or_path, network_fw_action action,
                                network_fw_direction dir, char *out, size_t cap);
+
+bool network_validate_port_spec(const char *spec, char *normalized_out, size_t norm_cap);
+bool network_port_spec_contains(const char *spec, uint16_t port);
+uint16_t network_port_spec_first_port(const char *spec);
+bool network_fw_is_port_rule(const network_fw_rule *rule);
+bool network_conn_is_listening_port(const network_connection *conn);
+network_port_scope network_port_classify_addr(const char *local_addr);
+const char *network_port_scope_label(network_port_scope scope);
+const char *network_port_service_name(uint16_t port, bool is_udp);
+network_port_fw_state network_port_eval_fw_state(const network_fw_rule_list *fw_rules,
+                                                 uint16_t port,
+                                                 network_conn_proto conn_proto,
+                                                 const char *process_name,
+                                                 const char *image_path,
+                                                 size_t *matching_rules_out);
+bool network_fw_rule_matches_port(const network_fw_rule *rule,
+                                  uint16_t port,
+                                  network_conn_proto conn_proto,
+                                  const char *process_name,
+                                  const char *image_path);
+void network_fw_make_port_rule_name(const char *ports, int protocol,
+                                    network_fw_action action, network_fw_direction dir,
+                                    char *out, size_t cap);
 
 /* ---------------- JSON Snapshot Export ---------------- */
 

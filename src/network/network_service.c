@@ -92,7 +92,9 @@ typedef enum {
     ACT_WIFI_REVEAL,
     ACT_WIFI_FORGET,
     ACT_FW_ADD_RULE,
+    ACT_FW_ADD_PORT_RULE,
     ACT_FW_TOGGLE_RULE,
+    ACT_FW_SET_ACTION,
     ACT_FW_DELETE_RULE,
 } network_action_kind;
 
@@ -104,11 +106,15 @@ typedef struct {
     char secondary[64];
     char extra[256];
     char path[512];
+    char ports[128];
     char *heap_text;
     uint32_t pid;
     network_fw_action fw_action;
     network_fw_direction fw_dir;
     network_fw_dir_mode fw_dir_mode;
+    network_port_proto_mode port_proto_mode;
+    int fw_protocol;
+    uint32_t fw_profiles;
     bool flag;
 } network_action;
 
@@ -1903,6 +1909,401 @@ static void exec_fw_add_rule(network_service *svc, const network_action *act) {
     LeaveCriticalSection(&svc->mu);
 }
 
+static long map_fw_profiles_com(uint32_t mask) {
+    uint32_t m = mask & NETWORK_FW_PROFILE_ALL;
+    if (m == 0 || m == NETWORK_FW_PROFILE_ALL) {
+        return NET_FW_PROFILE2_ALL;
+    }
+    long out = 0;
+    if (m & NETWORK_FW_PROFILE_DOMAIN)  out |= NET_FW_PROFILE2_DOMAIN;
+    if (m & NETWORK_FW_PROFILE_PRIVATE) out |= NET_FW_PROFILE2_PRIVATE;
+    if (m & NETWORK_FW_PROFILE_PUBLIC)  out |= NET_FW_PROFILE2_PUBLIC;
+    return out ? out : NET_FW_PROFILE2_ALL;
+}
+
+static void remove_conflicting_winkit_port_rules(INetFwRules *rules, int proto,
+                                                 network_fw_direction dir,
+                                                 const char *norm_ports,
+                                                 const char *target_name) {
+    char to_remove[16][256];
+    size_t rem_count = 0;
+
+    IUnknown *punk = NULL;
+    if (SUCCEEDED(INetFwRules_get__NewEnum(rules, &punk)) && punk) {
+        IEnumVARIANT *penum = NULL;
+        if (SUCCEEDED(IUnknown_QueryInterface(punk, &k_iid_enum_variant, (void **)&penum)) && penum) {
+            VARIANT var;
+            VariantInit(&var);
+            ULONG fetched = 0;
+            while (rem_count < 16 &&
+                   IEnumVARIANT_Next(penum, 1, &var, &fetched) == S_OK && fetched == 1) {
+                if (var.vt == VT_DISPATCH && var.pdispVal) {
+                    INetFwRule *rule = NULL;
+                    if (SUCCEEDED(IDispatch_QueryInterface(var.pdispVal, &k_iid_netfw_rule, (void **)&rule)) && rule) {
+                        char rname[256] = { 0 };
+                        char rapp[512] = { 0 };
+                        char rports[128] = { 0 };
+                        BSTR bn = NULL, ba = NULL, bp = NULL;
+                        if (SUCCEEDED(INetFwRule_get_Name(rule, &bn)) && bn) {
+                            wide_to_utf8(bn, rname, sizeof rname);
+                            SysFreeString(bn);
+                        }
+                        if (network_fw_is_winkit_rule_name(rname)) {
+                            if (SUCCEEDED(INetFwRule_get_ApplicationName(rule, &ba)) && ba) {
+                                wide_to_utf8(ba, rapp, sizeof rapp);
+                                SysFreeString(ba);
+                            }
+                            if (SUCCEEDED(INetFwRule_get_LocalPorts(rule, &bp)) && bp) {
+                                wide_to_utf8(bp, rports, sizeof rports);
+                                SysFreeString(bp);
+                            }
+                            long rproto = NET_FW_IP_PROTOCOL_ANY;
+                            INetFwRule_get_Protocol(rule, &rproto);
+                            NET_FW_RULE_DIRECTION rdir_com = NET_FW_RULE_DIR_IN;
+                            INetFwRule_get_Direction(rule, &rdir_com);
+                            network_fw_direction rdir = (rdir_com == NET_FW_RULE_DIR_OUT)
+                                ? NETWORK_FW_DIR_OUT : NETWORK_FW_DIR_IN;
+
+                            bool match = (target_name && target_name[0] && winkit_str_eq_ci(rname, target_name));
+                            if (!match && !rapp[0] && (int)rproto == proto && rdir == dir) {
+                                char rports_norm[128] = { 0 };
+                                if (network_validate_port_spec(rports, rports_norm, sizeof rports_norm) &&
+                                    strcmp(rports_norm, norm_ports) == 0) {
+                                    match = true;
+                                }
+                            }
+                            if (match) {
+                                bool dup = false;
+                                for (size_t k = 0; k < rem_count; ++k) {
+                                    if (winkit_str_eq_ci(to_remove[k], rname)) { dup = true; break; }
+                                }
+                                if (!dup) {
+                                    snprintf(to_remove[rem_count], sizeof to_remove[rem_count], "%s", rname);
+                                    ++rem_count;
+                                }
+                            }
+                        }
+                        INetFwRule_Release(rule);
+                    }
+                }
+                VariantClear(&var);
+            }
+            IEnumVARIANT_Release(penum);
+        }
+        IUnknown_Release(punk);
+    }
+
+    for (size_t k = 0; k < rem_count; ++k) {
+        wchar_t *wname = utf8_to_wide_alloc(to_remove[k]);
+        BSTR bname = wname ? SysAllocString(wname) : NULL;
+        free(wname);
+        if (bname) {
+            INetFwRules_Remove(rules, bname);
+            SysFreeString(bname);
+        }
+    }
+}
+
+static bool add_single_port_rule_com(INetFwRules *rules, const char *rule_name,
+                                     const char *ports, int protocol,
+                                     network_fw_action action, network_fw_direction dir,
+                                     uint32_t profiles_mask, HRESULT *hr_out) {
+    if (hr_out) *hr_out = E_FAIL;
+    INetFwRule *rule = NULL;
+    HRESULT hr = CoCreateInstance(&k_clsid_netfw_rule, NULL, CLSCTX_INPROC_SERVER,
+                                  &k_iid_netfw_rule, (void **)&rule);
+    if (FAILED(hr) || !rule) {
+        if (hr_out) *hr_out = hr;
+        return false;
+    }
+
+    wchar_t *wname  = utf8_to_wide_alloc(rule_name);
+    wchar_t *wports = utf8_to_wide_alloc(ports);
+    BSTR bname  = wname ? SysAllocString(wname) : NULL;
+    BSTR bports = wports ? SysAllocString(wports) : NULL;
+    BSTR bdesc  = SysAllocString(L"Port rule created by WinKit Network & Firewall Manager");
+    BSTR bgrp   = SysAllocString(L"WinKit");
+    free(wname);
+    free(wports);
+
+    bool ok = false;
+    if (bname && bports) {
+        INetFwRule_put_Name(rule, bname);
+        if (bdesc) INetFwRule_put_Description(rule, bdesc);
+        if (bgrp)  INetFwRule_put_Grouping(rule, bgrp);
+
+        /* Windows Firewall COM requires Protocol (TCP=6 / UDP=17) to be set
+         * BEFORE LocalPorts, otherwise put_LocalPorts returns E_INVALIDARG. */
+        hr = INetFwRule_put_Protocol(rule, (long)protocol);
+        if (SUCCEEDED(hr)) {
+            hr = INetFwRule_put_LocalPorts(rule, bports);
+        }
+        if (SUCCEEDED(hr)) {
+            INetFwRule_put_Direction(rule, dir == NETWORK_FW_DIR_OUT ? NET_FW_RULE_DIR_OUT : NET_FW_RULE_DIR_IN);
+            INetFwRule_put_Action(rule, action == NETWORK_FW_ACTION_BLOCK ? NET_FW_ACTION_BLOCK : NET_FW_ACTION_ALLOW);
+            INetFwRule_put_Profiles(rule, map_fw_profiles_com(profiles_mask));
+            INetFwRule_put_Enabled(rule, VARIANT_TRUE);
+            hr = INetFwRules_Add(rules, rule);
+            ok = SUCCEEDED(hr);
+        }
+        if (hr_out) *hr_out = hr;
+    }
+
+    if (bname)  SysFreeString(bname);
+    if (bports) SysFreeString(bports);
+    if (bdesc)  SysFreeString(bdesc);
+    if (bgrp)   SysFreeString(bgrp);
+    INetFwRule_Release(rule);
+    return ok;
+}
+
+static void exec_fw_add_port_rule(network_service *svc, const network_action *act) {
+    const char *verb = (act->fw_action == NETWORK_FW_ACTION_BLOCK) ? "Block Port" : "Allow Port";
+    if (!svc->is_admin) {
+        push_event(svc, NETWORK_EVENT_WARN,
+                   "Administrator privileges are required to allow or block ports in Windows Firewall.");
+        winkit_history_record("Network", "ports", verb,
+                              act->ports, "Restart WinKit as Administrator", false);
+        return;
+    }
+
+    char norm_ports[128] = { 0 };
+    if (!network_validate_port_spec(act->ports, norm_ports, sizeof norm_ports)) {
+        push_event(svc, NETWORK_EVENT_ERROR,
+                   "Invalid port specification. Use a port (8080), range (8000-8010), or list (80,443).");
+        return;
+    }
+
+    INetFwPolicy2 *policy = NULL;
+    HRESULT hr = CoCreateInstance(&k_clsid_netfw_policy2, NULL, CLSCTX_INPROC_SERVER,
+                                  &k_iid_netfw_policy2, (void **)&policy);
+    if (FAILED(hr) || !policy) {
+        push_event(svc, NETWORK_EVENT_ERROR, "Could not connect to Windows Firewall COM policy.");
+        return;
+    }
+
+    INetFwRules *rules = NULL;
+    hr = INetFwPolicy2_get_Rules(policy, &rules);
+    bool ok = false;
+    char detail[256] = { 0 };
+
+    if (SUCCEEDED(hr) && rules) {
+        int protos[2];
+        int proto_count = 0;
+        if (act->port_proto_mode == NETWORK_PORT_PROTO_TCP) {
+            protos[proto_count++] = NET_FW_IP_PROTOCOL_TCP;
+        } else if (act->port_proto_mode == NETWORK_PORT_PROTO_UDP) {
+            protos[proto_count++] = NET_FW_IP_PROTOCOL_UDP;
+        } else {
+            protos[proto_count++] = NET_FW_IP_PROTOCOL_TCP;
+            protos[proto_count++] = NET_FW_IP_PROTOCOL_UDP;
+        }
+
+        network_fw_direction dirs[2];
+        int dir_count = 0;
+        if (act->fw_dir_mode == NETWORK_FW_DIR_MODE_OUT) {
+            dirs[dir_count++] = NETWORK_FW_DIR_OUT;
+        } else if (act->fw_dir_mode == NETWORK_FW_DIR_MODE_IN) {
+            dirs[dir_count++] = NETWORK_FW_DIR_IN;
+        } else {
+            dirs[dir_count++] = NETWORK_FW_DIR_IN;
+            dirs[dir_count++] = NETWORK_FW_DIR_OUT;
+        }
+
+        int total = proto_count * dir_count;
+        int added = 0;
+        for (int p = 0; p < proto_count; ++p) {
+            for (int d = 0; d < dir_count; ++d) {
+                char rname[256];
+                if (act->name[0]) {
+                    const char *prefix = network_fw_is_winkit_rule_name(act->name) ? "" : "[WinKit] ";
+                    if (total > 1) {
+                        snprintf(rname, sizeof rname, "%s%s (%s %s)",
+                                 prefix, act->name,
+                                 network_fw_protocol_label(protos[p]),
+                                 network_fw_direction_label(dirs[d]));
+                    } else {
+                        snprintf(rname, sizeof rname, "%s%s", prefix, act->name);
+                    }
+                } else {
+                    network_fw_make_port_rule_name(norm_ports, protos[p],
+                                                   act->fw_action, dirs[d],
+                                                   rname, sizeof rname);
+                }
+                remove_conflicting_winkit_port_rules(rules, protos[p], dirs[d], norm_ports, rname);
+                if (add_single_port_rule_com(rules, rname, norm_ports, protos[p],
+                                             act->fw_action, dirs[d], act->fw_profiles, &hr)) {
+                    ++added;
+                }
+            }
+        }
+        ok = (added == total && total > 0);
+        const char *p_lbl = (act->port_proto_mode == NETWORK_PORT_PROTO_TCP) ? "TCP"
+                          : (act->port_proto_mode == NETWORK_PORT_PROTO_UDP) ? "UDP" : "TCP+UDP";
+        const char *d_lbl = (act->fw_dir_mode == NETWORK_FW_DIR_MODE_IN) ? "Inbound"
+                          : (act->fw_dir_mode == NETWORK_FW_DIR_MODE_OUT) ? "Outbound" : "In+Out";
+        snprintf(detail, sizeof detail, "Port %s (%s %s)", norm_ports, p_lbl, d_lbl);
+        INetFwRules_Release(rules);
+    }
+    INetFwPolicy2_Release(policy);
+
+    char msg[256];
+    if (ok) {
+        snprintf(msg, sizeof msg, "%s %s in Windows Firewall.",
+                 act->fw_action == NETWORK_FW_ACTION_BLOCK ? "Blocked" : "Allowed",
+                 detail);
+        push_event(svc, NETWORK_EVENT_OK, msg);
+    } else {
+        snprintf(msg, sizeof msg, "Could not update firewall rule for %s (HRESULT 0x%08lX).",
+                 norm_ports, (unsigned long)hr);
+        push_event(svc, NETWORK_EVENT_ERROR, msg);
+    }
+
+    winkit_history_record("Network", "ports", verb,
+                          detail, "Manage or delete [WinKit] port rule in Network > Ports", ok);
+
+    EnterCriticalSection(&svc->mu);
+    svc->scan_fw_req = true;
+    svc->scan_conns_req = true;
+    LeaveCriticalSection(&svc->mu);
+}
+
+static bool fw_rule_matches_action_target(INetFwRule *rule, const network_action *act) {
+    char rname[256] = { 0 };
+    char rapp[512] = { 0 };
+    BSTR bn = NULL, ba = NULL;
+    if (SUCCEEDED(INetFwRule_get_Name(rule, &bn)) && bn) {
+        wide_to_utf8(bn, rname, sizeof rname);
+        SysFreeString(bn);
+    }
+    if (SUCCEEDED(INetFwRule_get_ApplicationName(rule, &ba)) && ba) {
+        wide_to_utf8(ba, rapp, sizeof rapp);
+        SysFreeString(ba);
+    }
+    NET_FW_RULE_DIRECTION dir = NET_FW_RULE_DIR_IN;
+    INetFwRule_get_Direction(rule, &dir);
+    network_fw_direction rdir = (dir == NET_FW_RULE_DIR_OUT)
+        ? NETWORK_FW_DIR_OUT : NETWORK_FW_DIR_IN;
+
+    if (!winkit_str_eq_ci(rname, act->name) ||
+        rdir != act->fw_dir ||
+        !winkit_str_eq_ci(rapp, act->path)) {
+        return false;
+    }
+    if (act->fw_protocol != 0) {
+        long rproto = NET_FW_IP_PROTOCOL_ANY;
+        INetFwRule_get_Protocol(rule, &rproto);
+        if ((int)rproto != act->fw_protocol) return false;
+    }
+    if (act->ports[0]) {
+        char rports[128] = { 0 };
+        BSTR bp = NULL;
+        if (SUCCEEDED(INetFwRule_get_LocalPorts(rule, &bp)) && bp) {
+            wide_to_utf8(bp, rports, sizeof rports);
+            SysFreeString(bp);
+        }
+        if (!winkit_str_eq_ci(rports, act->ports)) return false;
+    }
+    return true;
+}
+
+static void exec_fw_set_rule_action(network_service *svc, const network_action *act) {
+    if (!svc->is_admin) {
+        push_event(svc, NETWORK_EVENT_WARN,
+                   "Administrator privileges are required to modify firewall rules.");
+        return;
+    }
+
+    INetFwPolicy2 *policy = NULL;
+    HRESULT hr = CoCreateInstance(&k_clsid_netfw_policy2, NULL, CLSCTX_INPROC_SERVER,
+                                  &k_iid_netfw_policy2, (void **)&policy);
+    if (FAILED(hr) || !policy) {
+        push_event(svc, NETWORK_EVENT_ERROR, "Could not connect to Windows Firewall COM policy.");
+        return;
+    }
+
+    bool ok = false;
+    INetFwRules *rules = NULL;
+    if (SUCCEEDED(INetFwPolicy2_get_Rules(policy, &rules)) && rules) {
+        IUnknown *punk = NULL;
+        if (SUCCEEDED(INetFwRules_get__NewEnum(rules, &punk)) && punk) {
+            IEnumVARIANT *penum = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface(punk, &k_iid_enum_variant, (void **)&penum)) && penum) {
+                VARIANT var;
+                VariantInit(&var);
+                ULONG fetched = 0;
+                while (IEnumVARIANT_Next(penum, 1, &var, &fetched) == S_OK && fetched == 1) {
+                    if (var.vt == VT_DISPATCH && var.pdispVal) {
+                        INetFwRule *rule = NULL;
+                        if (SUCCEEDED(IDispatch_QueryInterface(var.pdispVal, &k_iid_netfw_rule, (void **)&rule)) && rule) {
+                            if (fw_rule_matches_action_target(rule, act)) {
+                                NET_FW_ACTION target_act = (act->fw_action == NETWORK_FW_ACTION_BLOCK)
+                                    ? NET_FW_ACTION_BLOCK : NET_FW_ACTION_ALLOW;
+                                hr = INetFwRule_put_Action(rule, target_act);
+                                if (SUCCEEDED(hr)) {
+                                    INetFwRule_put_Enabled(rule, VARIANT_TRUE);
+                                    char new_name[256] = { 0 };
+                                    if (act->fw_action == NETWORK_FW_ACTION_BLOCK) {
+                                        if (winkit_str_starts_with_ci(act->name, "[WinKit] Allow Port ")) {
+                                            snprintf(new_name, sizeof new_name, "[WinKit] Block Port %s",
+                                                     act->name + 20);
+                                        } else if (winkit_str_starts_with_ci(act->name, "[WinKit] Open Port ")) {
+                                            snprintf(new_name, sizeof new_name, "[WinKit] Block Port %s",
+                                                     act->name + 19);
+                                        }
+                                    } else if (act->fw_action == NETWORK_FW_ACTION_ALLOW &&
+                                               winkit_str_starts_with_ci(act->name, "[WinKit] Block Port ")) {
+                                        snprintf(new_name, sizeof new_name, "[WinKit] Allow Port %s",
+                                                 act->name + 20);
+                                    }
+                                    if (new_name[0]) {
+                                        wchar_t *wn = utf8_to_wide_alloc(new_name);
+                                        BSTR bn = wn ? SysAllocString(wn) : NULL;
+                                        free(wn);
+                                        if (bn) {
+                                            INetFwRule_put_Name(rule, bn);
+                                            SysFreeString(bn);
+                                        }
+                                    }
+                                    ok = true;
+                                }
+                                INetFwRule_Release(rule);
+                                VariantClear(&var);
+                                break;
+                            }
+                            INetFwRule_Release(rule);
+                        }
+                    }
+                    VariantClear(&var);
+                }
+                IEnumVARIANT_Release(penum);
+            }
+            IUnknown_Release(punk);
+        }
+        INetFwRules_Release(rules);
+    }
+    INetFwPolicy2_Release(policy);
+
+    const char *disp = act->extra[0] ? act->extra : act->name;
+    char msg[256];
+    if (ok) {
+        snprintf(msg, sizeof msg, "Switched firewall rule \"%s\" to %s.",
+                 disp, act->fw_action == NETWORK_FW_ACTION_BLOCK ? "Block" : "Allow");
+        push_event(svc, NETWORK_EVENT_OK, msg);
+    } else {
+        snprintf(msg, sizeof msg, "Could not update firewall rule \"%s\".", disp);
+        push_event(svc, NETWORK_EVENT_ERROR, msg);
+    }
+
+    winkit_history_record("Network", "ports",
+                          act->fw_action == NETWORK_FW_ACTION_BLOCK ? "Block Port Rule" : "Allow Port Rule",
+                          disp, "Switch back in Network > Ports", ok);
+
+    EnterCriticalSection(&svc->mu);
+    svc->scan_fw_req = true;
+    LeaveCriticalSection(&svc->mu);
+}
+
 static void exec_fw_toggle_rule(network_service *svc, const network_action *act) {
     if (!svc->is_admin) {
         push_event(svc, NETWORK_EVENT_WARN,
@@ -1932,25 +2333,7 @@ static void exec_fw_toggle_rule(network_service *svc, const network_action *act)
                     if (var.vt == VT_DISPATCH && var.pdispVal) {
                         INetFwRule *rule = NULL;
                         if (SUCCEEDED(IDispatch_QueryInterface(var.pdispVal, &k_iid_netfw_rule, (void **)&rule)) && rule) {
-                            char rname[256] = { 0 };
-                            char rapp[512] = { 0 };
-                            BSTR bn = NULL, ba = NULL;
-                            if (SUCCEEDED(INetFwRule_get_Name(rule, &bn)) && bn) {
-                                wide_to_utf8(bn, rname, sizeof rname);
-                                SysFreeString(bn);
-                            }
-                            if (SUCCEEDED(INetFwRule_get_ApplicationName(rule, &ba)) && ba) {
-                                wide_to_utf8(ba, rapp, sizeof rapp);
-                                SysFreeString(ba);
-                            }
-                            NET_FW_RULE_DIRECTION dir = NET_FW_RULE_DIR_IN;
-                            INetFwRule_get_Direction(rule, &dir);
-                            network_fw_direction rdir = (dir == NET_FW_RULE_DIR_OUT)
-                                ? NETWORK_FW_DIR_OUT : NETWORK_FW_DIR_IN;
-
-                            if (winkit_str_eq_ci(rname, act->name) &&
-                                rdir == act->fw_dir &&
-                                winkit_str_eq_ci(rapp, act->path)) {
+                            if (fw_rule_matches_action_target(rule, act)) {
                                 hr = INetFwRule_put_Enabled(rule, act->flag ? VARIANT_TRUE : VARIANT_FALSE);
                                 if (SUCCEEDED(hr)) ok = true;
                                 INetFwRule_Release(rule);
@@ -2103,9 +2486,11 @@ static DWORD WINAPI network_worker_main(LPVOID param) {
             case ACT_KILL_PROCESS:   exec_kill_process(svc, &act); break;
             case ACT_WIFI_REVEAL:    exec_wifi_reveal(svc, &act); break;
             case ACT_WIFI_FORGET:    exec_wifi_forget(svc, &act); break;
-            case ACT_FW_ADD_RULE:    exec_fw_add_rule(svc, &act); break;
-            case ACT_FW_TOGGLE_RULE: exec_fw_toggle_rule(svc, &act); break;
-            case ACT_FW_DELETE_RULE: exec_fw_delete_rule(svc, &act); break;
+            case ACT_FW_ADD_RULE:      exec_fw_add_rule(svc, &act); break;
+            case ACT_FW_ADD_PORT_RULE: exec_fw_add_port_rule(svc, &act); break;
+            case ACT_FW_TOGGLE_RULE:   exec_fw_toggle_rule(svc, &act); break;
+            case ACT_FW_SET_ACTION:    exec_fw_set_rule_action(svc, &act); break;
+            case ACT_FW_DELETE_RULE:   exec_fw_delete_rule(svc, &act); break;
             default: break;
             }
             free(act.heap_text);
@@ -2667,6 +3052,29 @@ bool network_service_add_fw_rule(network_service *svc, const char *rule_name,
     return enqueue_action(svc, &act);
 }
 
+bool network_service_add_port_rule(network_service *svc, const char *rule_name,
+                                   const char *ports, network_port_proto_mode proto_mode,
+                                   network_fw_action action, network_fw_dir_mode dir_mode,
+                                   uint32_t profiles_mask) {
+    if (!svc || !ports || !ports[0]) return false;
+    char norm_ports[128] = { 0 };
+    if (!network_validate_port_spec(ports, norm_ports, sizeof norm_ports)) return false;
+
+    network_action act;
+    memset(&act, 0, sizeof act);
+    act.kind = ACT_FW_ADD_PORT_RULE;
+    if (rule_name) snprintf(act.name, sizeof act.name, "%s", rule_name);
+    snprintf(act.ports, sizeof act.ports, "%s", norm_ports);
+    act.port_proto_mode = proto_mode;
+    act.fw_action = action;
+    act.fw_dir_mode = dir_mode;
+    act.fw_profiles = profiles_mask ? profiles_mask : NETWORK_FW_PROFILE_ALL;
+    snprintf(act.label, sizeof act.label, "%s port %s",
+             action == NETWORK_FW_ACTION_BLOCK ? "Blocking" : "Allowing",
+             norm_ports);
+    return enqueue_action(svc, &act);
+}
+
 bool network_service_toggle_fw_rule(network_service *svc, const char *rule_name,
                                     network_fw_direction direction, const char *app_path,
                                     bool enabled) {
@@ -2680,6 +3088,47 @@ bool network_service_toggle_fw_rule(network_service *svc, const char *rule_name,
     act.fw_dir = direction;
     act.flag = enabled;
     snprintf(act.label, sizeof act.label, "%s firewall rule", enabled ? "Enabling" : "Disabling");
+    return enqueue_action(svc, &act);
+}
+
+bool network_service_toggle_port_rule(network_service *svc, const char *raw_rule_name,
+                                      const char *display_name, network_fw_direction direction,
+                                      int protocol, const char *local_ports,
+                                      const char *app_path, bool enabled) {
+    if (!svc || !raw_rule_name || !raw_rule_name[0]) return false;
+    network_action act;
+    memset(&act, 0, sizeof act);
+    act.kind = ACT_FW_TOGGLE_RULE;
+    snprintf(act.name, sizeof act.name, "%s", raw_rule_name);
+    snprintf(act.extra, sizeof act.extra, "%s",
+             (display_name && display_name[0]) ? display_name : raw_rule_name);
+    if (app_path) snprintf(act.path, sizeof act.path, "%s", app_path);
+    if (local_ports) snprintf(act.ports, sizeof act.ports, "%s", local_ports);
+    act.fw_dir = direction;
+    act.fw_protocol = protocol;
+    act.flag = enabled;
+    snprintf(act.label, sizeof act.label, "%s port rule", enabled ? "Enabling" : "Disabling");
+    return enqueue_action(svc, &act);
+}
+
+bool network_service_set_fw_rule_action(network_service *svc, const char *raw_rule_name,
+                                        const char *display_name, network_fw_direction direction,
+                                        int protocol, const char *local_ports,
+                                        const char *app_path, network_fw_action action) {
+    if (!svc || !raw_rule_name || !raw_rule_name[0]) return false;
+    network_action act;
+    memset(&act, 0, sizeof act);
+    act.kind = ACT_FW_SET_ACTION;
+    snprintf(act.name, sizeof act.name, "%s", raw_rule_name);
+    snprintf(act.extra, sizeof act.extra, "%s",
+             (display_name && display_name[0]) ? display_name : raw_rule_name);
+    if (app_path) snprintf(act.path, sizeof act.path, "%s", app_path);
+    if (local_ports) snprintf(act.ports, sizeof act.ports, "%s", local_ports);
+    act.fw_dir = direction;
+    act.fw_protocol = protocol;
+    act.fw_action = action;
+    snprintf(act.label, sizeof act.label, "%s port rule",
+             action == NETWORK_FW_ACTION_BLOCK ? "Blocking" : "Allowing");
     return enqueue_action(svc, &act);
 }
 

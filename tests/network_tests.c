@@ -390,6 +390,179 @@ static void test_tcp_states_and_fw_helpers(void) {
     CHECK(!network_fw_is_winkit_rule_name("Core Networking"));
 }
 
+static void test_ports_model_validation_and_eval(void) {
+    char norm[128];
+
+    /* Valid port specs & normalization */
+    CHECK(network_validate_port_spec("80", norm, sizeof norm) && strcmp(norm, "80") == 0);
+    CHECK(network_validate_port_spec(" 8080 ", norm, sizeof norm) && strcmp(norm, "8080") == 0);
+    CHECK(network_validate_port_spec("65535", norm, sizeof norm) && strcmp(norm, "65535") == 0);
+    CHECK(network_validate_port_spec("8000-8010", norm, sizeof norm) && strcmp(norm, "8000-8010") == 0);
+    CHECK(network_validate_port_spec("8000 - 8010", norm, sizeof norm) && strcmp(norm, "8000-8010") == 0);
+    CHECK(network_validate_port_spec("443-443", norm, sizeof norm) && strcmp(norm, "443") == 0);
+    CHECK(network_validate_port_spec("80, 443, 8000-8010", norm, sizeof norm) &&
+          strcmp(norm, "80,443,8000-8010") == 0);
+
+    /* Invalid port specs */
+    CHECK(!network_validate_port_spec(NULL, norm, sizeof norm));
+    CHECK(!network_validate_port_spec("", norm, sizeof norm));
+    CHECK(!network_validate_port_spec("0", norm, sizeof norm));
+    CHECK(!network_validate_port_spec("65536", norm, sizeof norm));
+    CHECK(!network_validate_port_spec("999999", norm, sizeof norm));
+    CHECK(!network_validate_port_spec("8010-8000", norm, sizeof norm));
+    CHECK(!network_validate_port_spec("80,", norm, sizeof norm));
+    CHECK(!network_validate_port_spec(",80", norm, sizeof norm));
+    CHECK(!network_validate_port_spec("80,,443", norm, sizeof norm));
+    CHECK(!network_validate_port_spec("-80", norm, sizeof norm));
+    CHECK(!network_validate_port_spec("80-81-82", norm, sizeof norm));
+    CHECK(!network_validate_port_spec("*", norm, sizeof norm));
+    CHECK(!network_validate_port_spec("RPC", norm, sizeof norm));
+    CHECK(!network_validate_port_spec("abc", norm, sizeof norm));
+
+    /* Spec contains & first port */
+    CHECK(network_port_spec_contains("80", 80));
+    CHECK(!network_port_spec_contains("80", 443));
+    CHECK(network_port_spec_contains("80, 443, 8000-8010", 443));
+    CHECK(network_port_spec_contains("80, 443, 8000-8010", 8000));
+    CHECK(network_port_spec_contains("80, 443, 8000-8010", 8005));
+    CHECK(network_port_spec_contains("80, 443, 8000-8010", 8010));
+    CHECK(!network_port_spec_contains("80, 443, 8000-8010", 8011));
+    CHECK(network_port_spec_contains("RPC, 5353", 5353));
+    CHECK(!network_port_spec_contains("*", 80));
+    CHECK(!network_port_spec_contains("RPC,", 80));
+    CHECK(network_port_spec_first_port("8000-8010,80") == 8000);
+    CHECK(network_port_spec_first_port("RPC,") == 0);
+    CHECK(network_port_spec_first_port("*") == 0);
+
+    /* Port rule detection */
+    network_fw_rule pr_yes = { .local_ports = "8080", .protocol = 6 };
+    network_fw_rule pr_range = { .local_ports = "8000-8010", .protocol = 17 };
+    network_fw_rule pr_star = { .local_ports = "*", .protocol = 256 };
+    network_fw_rule pr_rpc = { .local_ports = "RPC,", .protocol = 6 };
+    network_fw_rule pr_empty = { .local_ports = "", .protocol = 6 };
+    CHECK(network_fw_is_port_rule(&pr_yes));
+    CHECK(network_fw_is_port_rule(&pr_range));
+    CHECK(!network_fw_is_port_rule(&pr_star));
+    CHECK(!network_fw_is_port_rule(&pr_rpc));
+    CHECK(!network_fw_is_port_rule(&pr_empty));
+
+    /* Listening socket detection */
+    network_connection c_listen = { .proto = NETWORK_PROTO_TCP, .state = NETWORK_TCP_STATE_LISTEN, .local_port = 80 };
+    network_connection c_estab  = { .proto = NETWORK_PROTO_TCP, .state = NETWORK_TCP_STATE_ESTABLISHED, .local_port = 51000 };
+    network_connection c_udp    = { .proto = NETWORK_PROTO_UDP, .state = NETWORK_TCP_STATE_NONE, .local_port = 5353 };
+    network_connection c_udp0   = { .proto = NETWORK_PROTO_UDP, .state = NETWORK_TCP_STATE_NONE, .local_port = 0 };
+    CHECK(network_conn_is_listening_port(&c_listen));
+    CHECK(!network_conn_is_listening_port(&c_estab));
+    CHECK(network_conn_is_listening_port(&c_udp));
+    CHECK(!network_conn_is_listening_port(&c_udp0));
+
+    /* Bind scope classification & service names */
+    CHECK(network_port_classify_addr("0.0.0.0") == NETWORK_PORT_SCOPE_ALL);
+    CHECK(network_port_classify_addr("::") == NETWORK_PORT_SCOPE_ALL);
+    CHECK(network_port_classify_addr("127.0.0.1") == NETWORK_PORT_SCOPE_LOOPBACK);
+    CHECK(network_port_classify_addr("127.0.1.5") == NETWORK_PORT_SCOPE_LOOPBACK);
+    CHECK(network_port_classify_addr("::1") == NETWORK_PORT_SCOPE_LOOPBACK);
+    CHECK(network_port_classify_addr("192.168.1.42") == NETWORK_PORT_SCOPE_SPECIFIC);
+    CHECK(strcmp(network_port_service_name(80, false), "HTTP") == 0);
+    CHECK(strcmp(network_port_service_name(443, false), "HTTPS") == 0);
+    CHECK(strcmp(network_port_service_name(443, true), "QUIC / HTTP3") == 0);
+    CHECK(strcmp(network_port_service_name(3389, false), "RDP") == 0);
+    CHECK(strcmp(network_port_service_name(5432, false), "PostgreSQL") == 0);
+    CHECK(network_port_service_name(54321, false)[0] == '\0');
+
+    /* Port rule naming */
+    char prname[128];
+    network_fw_make_port_rule_name("8080", 6, NETWORK_FW_ACTION_ALLOW, NETWORK_FW_DIR_IN,
+                                   prname, sizeof prname);
+    CHECK(strcmp(prname, "[WinKit] Allow Port 8080 (TCP Inbound)") == 0);
+    CHECK(network_fw_is_winkit_rule_name(prname));
+    network_fw_make_port_rule_name("5000-5010", 17, NETWORK_FW_ACTION_BLOCK, NETWORK_FW_DIR_OUT,
+                                   prname, sizeof prname);
+    CHECK(strcmp(prname, "[WinKit] Block Port 5000-5010 (UDP Outbound)") == 0);
+    CHECK(network_fw_is_winkit_rule_name(prname));
+
+    /* Firewall state evaluation (including Block precedence, protocol & app matching) */
+    network_fw_rule_list fw;
+    network_fw_rule_list_init(&fw);
+
+    size_t matches = 99;
+    CHECK(network_port_eval_fw_state(&fw, 8080, NETWORK_PROTO_TCP, "node.exe",
+                                     "C:\\Program Files\\nodejs\\node.exe", &matches) == NETWORK_PORT_FW_NONE);
+    CHECK(matches == 0);
+
+    /* Disabled Allow rule counts as matching rule but state stays NONE */
+    network_fw_rule r1 = {
+        .name = "[WinKit] Allow Port 8080 (TCP Inbound)",
+        .local_ports = "8080",
+        .protocol = 6,
+        .direction = NETWORK_FW_DIR_IN,
+        .action = NETWORK_FW_ACTION_ALLOW,
+        .enabled = false,
+    };
+    network_fw_rule_list_push(&fw, &r1);
+    CHECK(network_port_eval_fw_state(&fw, 8080, NETWORK_PROTO_TCP, "node.exe", "", &matches) == NETWORK_PORT_FW_NONE);
+    CHECK(matches == 1);
+
+    /* Outbound Allow rule does not mark Inbound listening port as Allowed */
+    network_fw_rule r_out = {
+        .name = "Allow Out 8080",
+        .local_ports = "8080",
+        .protocol = 6,
+        .direction = NETWORK_FW_DIR_OUT,
+        .action = NETWORK_FW_ACTION_ALLOW,
+        .enabled = true,
+    };
+    network_fw_rule_list_push(&fw, &r_out);
+    CHECK(network_port_eval_fw_state(&fw, 8080, NETWORK_PROTO_TCP, "node.exe", "", &matches) == NETWORK_PORT_FW_NONE);
+
+    /* Enable inbound allow -> ALLOWED for TCP, still NONE for UDP */
+    fw.items[0].enabled = true;
+    CHECK(network_port_eval_fw_state(&fw, 8080, NETWORK_PROTO_TCP, "node.exe", "", &matches) == NETWORK_PORT_FW_ALLOWED);
+    CHECK(network_port_eval_fw_state(&fw, 8080, NETWORK_PROTO_UDP, "node.exe", "", &matches) == NETWORK_PORT_FW_NONE);
+
+    /* Add enabled inbound Block rule -> BLOCKED overrides ALLOWED */
+    network_fw_rule r_blk = {
+        .name = "[WinKit] Block Port 8000-8100 (TCP Inbound)",
+        .local_ports = "8000-8100",
+        .protocol = 6,
+        .direction = NETWORK_FW_DIR_IN,
+        .action = NETWORK_FW_ACTION_BLOCK,
+        .enabled = true,
+    };
+    network_fw_rule_list_push(&fw, &r_blk);
+    CHECK(network_port_eval_fw_state(&fw, 8080, NETWORK_PROTO_TCP, "node.exe", "", &matches) == NETWORK_PORT_FW_BLOCKED);
+    CHECK(matches == 2);
+
+    /* App-scoped built-in Windows rules: SMB (System) & Chrome mDNS (5353) */
+    network_fw_rule r_smb = {
+        .name = "File and Printer Sharing (SMB-In)",
+        .app_path = "System",
+        .local_ports = "445",
+        .protocol = 6,
+        .direction = NETWORK_FW_DIR_IN,
+        .action = NETWORK_FW_ACTION_ALLOW,
+        .enabled = true,
+    };
+    network_fw_rule r_mdns = {
+        .name = "Google Chrome (mDNS-In)",
+        .app_path = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        .local_ports = "5353",
+        .protocol = 17,
+        .direction = NETWORK_FW_DIR_IN,
+        .action = NETWORK_FW_ACTION_ALLOW,
+        .enabled = true,
+    };
+    network_fw_rule_list_push(&fw, &r_smb);
+    network_fw_rule_list_push(&fw, &r_mdns);
+    CHECK(network_port_eval_fw_state(&fw, 445, NETWORK_PROTO_TCP, "System", "", &matches) == NETWORK_PORT_FW_ALLOWED);
+    CHECK(network_port_eval_fw_state(&fw, 5353, NETWORK_PROTO_UDP, "chrome.exe",
+                                     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", &matches) == NETWORK_PORT_FW_ALLOWED);
+    CHECK(network_port_eval_fw_state(&fw, 5353, NETWORK_PROTO_UDP, "other.exe",
+                                     "C:\\Apps\\other.exe", &matches) == NETWORK_PORT_FW_NONE);
+
+    network_fw_rule_list_free(&fw);
+}
+
 static void test_json_snapshot_export(void) {
     network_adapter_list adapters;
     network_hosts_doc hosts;
@@ -536,6 +709,17 @@ static void test_live_readonly_service_scan(void) {
     CHECK(conns.count > 0);
     network_conn_list_free(&conns);
 
+    /* Invalid port specs must be rejected synchronously before queuing */
+    CHECK(!network_service_add_port_rule(svc, "", "0", NETWORK_PORT_PROTO_TCP,
+                                         NETWORK_FW_ACTION_ALLOW, NETWORK_FW_DIR_MODE_IN,
+                                         NETWORK_FW_PROFILE_ALL));
+    CHECK(!network_service_add_port_rule(svc, "", "99999", NETWORK_PORT_PROTO_TCP,
+                                         NETWORK_FW_ACTION_ALLOW, NETWORK_FW_DIR_MODE_IN,
+                                         NETWORK_FW_PROFILE_ALL));
+    CHECK(!network_service_add_port_rule(svc, "", "bad-port", NETWORK_PORT_PROTO_UDP,
+                                         NETWORK_FW_ACTION_BLOCK, NETWORK_FW_DIR_MODE_IN,
+                                         NETWORK_FW_PROFILE_ALL));
+
     network_service_destroy(svc);
 }
 
@@ -580,13 +764,45 @@ static void test_network_page_headless_render(void) {
         .id = "tcp:sample",
         .proto = NETWORK_PROTO_TCP,
         .state = NETWORK_TCP_STATE_ESTABLISHED,
+        .local_addr = "192.168.1.10",
+        .local_port = 50000,
         .local_endpoint = "192.168.1.10:50000",
+        .remote_addr = "93.184.216.34",
+        .remote_port = 443,
         .remote_endpoint = "93.184.216.34:443",
         .pid = 8888,
         .process_name = "browser.exe",
         .image_path = "C:\\Program Files\\Browser\\browser.exe",
     };
     network_conn_list_push(&page.conns, &c);
+    network_connection c_listen = {
+        .id = "tcp:listen:3000",
+        .proto = NETWORK_PROTO_TCP,
+        .state = NETWORK_TCP_STATE_LISTEN,
+        .local_addr = "0.0.0.0",
+        .local_port = 3000,
+        .local_endpoint = "0.0.0.0:3000",
+        .remote_addr = "*",
+        .remote_endpoint = "*:*",
+        .pid = 4242,
+        .process_name = "node.exe",
+        .image_path = "C:\\Program Files\\nodejs\\node.exe",
+    };
+    network_conn_list_push(&page.conns, &c_listen);
+    network_connection c_udp = {
+        .id = "udp:listen:5353",
+        .proto = NETWORK_PROTO_UDP,
+        .state = NETWORK_TCP_STATE_NONE,
+        .local_addr = "127.0.0.1",
+        .local_port = 5353,
+        .local_endpoint = "127.0.0.1:5353",
+        .remote_addr = "*",
+        .remote_endpoint = "*:*",
+        .pid = 4,
+        .process_name = "System",
+        .is_protected = true,
+    };
+    network_conn_list_push(&page.conns, &c_udp);
     page.status.conns_loaded = true;
 
     network_wifi_profile w = {
@@ -622,6 +838,19 @@ static void test_network_page_headless_render(void) {
         .is_winkit_rule = true,
     };
     network_fw_rule_list_push(&page.fw_rules, &fwr);
+    network_fw_rule fwr_port = {
+        .id = "fw:port:3000",
+        .name = "[WinKit] Allow Port 3000 (TCP Inbound)",
+        .raw_name = "[WinKit] Allow Port 3000 (TCP Inbound)",
+        .local_ports = "3000",
+        .protocol = 6,
+        .direction = NETWORK_FW_DIR_IN,
+        .action = NETWORK_FW_ACTION_ALLOW,
+        .profiles_mask = NETWORK_FW_PROFILE_ALL,
+        .enabled = true,
+        .is_winkit_rule = true,
+    };
+    network_fw_rule_list_push(&page.fw_rules, &fwr_port);
     page.status.fw_loaded = true;
 
     cui_ctx *ui = cui_create(&(cui_ctx_desc){ .theme = CUI_THEME_DARK });
@@ -645,11 +874,26 @@ static void test_network_page_headless_render(void) {
         cui_end_frame(ui);
     }
 
+    /* Render Ports tab in Firewall Port Rules sub-view as well */
+    page.active_tab = NETWORK_TAB_PORTS;
+    page.ports_view_mode = 1;
+    cui_set_viewport(ui, 1180.0f, 760.0f, 1.0f);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    network_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+    page.ports_view_mode = 0;
+
     /* Render inspector sheets */
     cui_set_viewport(ui, 1180.0f, 760.0f, 1.0f);
     page.inspector_open = true;
     page.inspect_kind = NETWORK_INSPECT_CONN;
     snprintf(page.inspect_id, sizeof page.inspect_id, "%s", c.id);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    network_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
+    page.inspect_kind = NETWORK_INSPECT_PORT;
+    snprintf(page.inspect_id, sizeof page.inspect_id, "%s", c_listen.id);
     cui_begin_frame(ui, 1.0f / 60.0f);
     network_page_draw(&page, ui, NULL, false);
     cui_end_frame(ui);
@@ -683,6 +927,20 @@ static void test_network_page_headless_render(void) {
     cui_end_frame(ui);
     page.add_fw_open = false;
 
+    /* Render Allow / Block Port modal in both modes */
+    page.port_rule_dialog_open = true;
+    snprintf(page.port_dialog_ports, sizeof page.port_dialog_ports, "8080");
+    page.port_dialog_action = 0;
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    network_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+
+    page.port_dialog_action = 1;
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    network_page_draw(&page, ui, NULL, false);
+    cui_end_frame(ui);
+    page.port_rule_dialog_open = false;
+
     cui_destroy(ui);
     network_page_shutdown(&page);
 }
@@ -693,6 +951,7 @@ int main(void) {
     test_hosts_roundtrip_and_presets();
     test_wifi_xml_parser();
     test_tcp_states_and_fw_helpers();
+    test_ports_model_validation_and_eval();
     test_json_snapshot_export();
     test_live_readonly_service_scan();
     test_network_page_headless_render();

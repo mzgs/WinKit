@@ -14,7 +14,6 @@
 #include "filetools_page.h"
 #include "network_page.h"
 #include "env_page.h"
-#include "power_page.h"
 #include "drivers_page.h"
 #include "startup_page.h"
 #include "ctxmenu_page.h"
@@ -36,7 +35,6 @@ typedef enum {
     APP_PAGE_DISK_TOOLS,
     APP_PAGE_FILE_TOOLS,
     APP_PAGE_NETWORK,
-    APP_PAGE_POWER,
     APP_PAGE_DRIVERS,
     APP_PAGE_SYSTEM_INFO,
     APP_PAGE_REPAIR,
@@ -139,14 +137,7 @@ static const app_page_info k_pages[APP_PAGE_COUNT] = {
         .slug = "network",
         .icon = CUI_ICON_GLOBE,
         .section = NAV_SEC_HARDWARE,
-        .description = "Benchmark & switch DNS, edit hosts file, inspect live TCP/UDP connections, saved Wi-Fi, and Firewall rules.",
-    },
-    {
-        .label = "Power & Battery",
-        .slug = "power",
-        .icon = CUI_ICON_BATTERY,
-        .section = NAV_SEC_HARDWARE,
-        .description = "Manage Windows power plans, battery health & wear, and sleep/wake troubleshooting.",
+        .description = "Benchmark & switch DNS, edit hosts file, inspect connections, manage listening & firewall ports, Wi-Fi, and Firewall rules.",
     },
     {
         .label = "Drivers",
@@ -202,7 +193,6 @@ struct app_state {
     filetools_page_state filetools;
     network_page_state network;
     env_page_state env;
-    power_page_state power;
     drivers_page_state drivers;
     startup_page_state startup;
     ctxmenu_page_state ctxmenu;
@@ -249,14 +239,12 @@ static app_page resolve_initial_page(const char *name) {
         return APP_PAGE_FILE_TOOLS;
     if (winkit_str_eq_ci(name, "network") || winkit_str_eq_ci(name, "dns") ||
         winkit_str_eq_ci(name, "hosts") || winkit_str_eq_ci(name, "firewall") ||
-        winkit_str_eq_ci(name, "wifi") || winkit_str_eq_ci(name, "connections"))
+        winkit_str_eq_ci(name, "wifi") || winkit_str_eq_ci(name, "connections") ||
+        winkit_str_eq_ci(name, "ports") || winkit_str_eq_ci(name, "port"))
         return APP_PAGE_NETWORK;
     if (winkit_str_eq_ci(name, "env") || winkit_str_eq_ci(name, "environment") ||
         winkit_str_eq_ci(name, "path"))
         return APP_PAGE_ENV;
-    if (winkit_str_eq_ci(name, "power") || winkit_str_eq_ci(name, "battery") ||
-        winkit_str_eq_ci(name, "sleep") || winkit_str_eq_ci(name, "wake"))
-        return APP_PAGE_POWER;
     if (winkit_str_eq_ci(name, "drivers")) return APP_PAGE_DRIVERS;
     if (winkit_str_eq_ci(name, "startup") || winkit_str_eq_ci(name, "startup-services") ||
         winkit_str_eq_ci(name, "startup_services") || winkit_str_eq_ci(name, "autoruns") ||
@@ -303,14 +291,12 @@ static void apply_initial_subtab(app_state *app, const char *slug) {
         app->network.active_tab = NETWORK_TAB_HOSTS;
     } else if (winkit_str_eq_ci(slug, "connections")) {
         app->network.active_tab = NETWORK_TAB_CONNS;
+    } else if (winkit_str_eq_ci(slug, "ports") || winkit_str_eq_ci(slug, "port")) {
+        app->network.active_tab = NETWORK_TAB_PORTS;
     } else if (winkit_str_eq_ci(slug, "wifi")) {
         app->network.active_tab = NETWORK_TAB_WIFI;
     } else if (winkit_str_eq_ci(slug, "firewall")) {
         app->network.active_tab = NETWORK_TAB_FIREWALL;
-    } else if (winkit_str_eq_ci(slug, "battery")) {
-        app->power.active_tab = POWER_TAB_BATTERY;
-    } else if (winkit_str_eq_ci(slug, "sleep") || winkit_str_eq_ci(slug, "wake")) {
-        app->power.active_tab = POWER_TAB_WAKE;
     } else if (winkit_str_eq_ci(slug, "events") || winkit_str_eq_ci(slug, "event-log")) {
         app->diag.active_tab = DIAG_TAB_EVENTS;
     } else if (winkit_str_eq_ci(slug, "restore-points")) {
@@ -343,7 +329,6 @@ static bool page_supports_save(app_page page) {
            page == APP_PAGE_CTXMENU ||
            page == APP_PAGE_ENV ||
            page == APP_PAGE_NETWORK ||
-           page == APP_PAGE_POWER ||
            page == APP_PAGE_DIAG ||
            page == APP_PAGE_SYSTEM_INFO;
 }
@@ -388,9 +373,6 @@ static void on_save(cui_ctx *ui, void *user) {
     case APP_PAGE_NETWORK:
         network_page_trigger_export(&app->network, ui, &app->chrome);
         break;
-    case APP_PAGE_POWER:
-        power_page_trigger_export(&app->power, ui, &app->chrome);
-        break;
     case APP_PAGE_DIAG:
         diag_page_trigger_export(&app->diag, ui, &app->chrome);
         break;
@@ -429,9 +411,6 @@ static void on_find(cui_ctx *ui, void *user) {
         break;
     case APP_PAGE_ENV:
         env_page_focus_search(&app->env);
-        break;
-    case APP_PAGE_POWER:
-        power_page_focus_search(&app->power);
         break;
     case APP_PAGE_DRIVERS:
         drivers_page_focus_search(&app->drivers);
@@ -515,7 +494,6 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
     filetools_page_provide_palette_commands(&app->filetools, builder);
     network_page_provide_palette_commands(&app->network, builder);
     env_page_provide_palette_commands(&app->env, builder);
-    power_page_provide_palette_commands(&app->power, builder);
     drivers_page_provide_palette_commands(&app->drivers, builder);
     startup_page_provide_palette_commands(&app->startup, builder);
     ctxmenu_page_provide_palette_commands(&app->ctxmenu, builder);
@@ -542,7 +520,6 @@ static const char *page_sidebar_badge(app_state *app, app_page i) {
     case APP_PAGE_FILE_TOOLS:    return filetools_page_sidebar_badge(&app->filetools);
     case APP_PAGE_NETWORK:       return network_page_sidebar_badge(&app->network);
     case APP_PAGE_ENV:           return env_page_sidebar_badge(&app->env);
-    case APP_PAGE_POWER:         return power_page_sidebar_badge(&app->power);
     case APP_PAGE_DRIVERS:       return drivers_page_sidebar_badge(&app->drivers);
     case APP_PAGE_STARTUP:       return startup_page_sidebar_badge(&app->startup);
     case APP_PAGE_CTXMENU:       return ctxmenu_page_sidebar_badge(&app->ctxmenu);
@@ -620,8 +597,6 @@ static void tick_inactive_pages(app_state *app, cui_ctx *ui) {
         network_page_tick_background(&app->network, ui, &app->chrome);
     if (app->active_page != APP_PAGE_ENV)
         env_page_tick_background(&app->env, ui, &app->chrome);
-    if (app->active_page != APP_PAGE_POWER)
-        power_page_tick_background(&app->power, ui, &app->chrome);
     if (app->active_page != APP_PAGE_DRIVERS)
         drivers_page_tick_background(&app->drivers, ui, &app->chrome);
     if (app->active_page != APP_PAGE_STARTUP)
@@ -681,9 +656,6 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
             break;
         case APP_PAGE_ENV:
             env_page_draw(&app->env, ui, &app->chrome, narrow);
-            break;
-        case APP_PAGE_POWER:
-            power_page_draw(&app->power, ui, &app->chrome, narrow);
             break;
         case APP_PAGE_DRIVERS:
             drivers_page_draw(&app->drivers, ui, &app->chrome, narrow);
@@ -848,11 +820,6 @@ static bool check_active_jobs(char *summary, size_t summary_cap, void *user) {
     if (app->env.service && env_service_is_busy(app->env.service)) {
         busy = true;
         append_busy_line(summary, summary_cap, &pos, "Environment & PATH (saving environment variables)");
-    }
-
-    if (app->power.service && power_service_is_busy(app->power.service)) {
-        busy = true;
-        append_busy_line(summary, summary_cap, &pos, "Power & Battery (applying power plan settings)");
     }
 
     if (app->drivers.service) {
@@ -1213,7 +1180,6 @@ int main(int argc, char **argv) {
     filetools_page_init(&app.filetools, app.chrome.env_screenshot_mode, settings_dir);
     network_page_init(&app.network, app.chrome.env_screenshot_mode, settings_dir);
     env_page_init(&app.env, app.chrome.env_screenshot_mode, settings_dir);
-    power_page_init(&app.power, app.chrome.env_screenshot_mode, settings_dir);
     drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);
     startup_page_init(&app.startup, app.chrome.env_screenshot_mode);
     ctxmenu_page_init(&app.ctxmenu, app.chrome.env_screenshot_mode, settings_dir);
@@ -1241,7 +1207,6 @@ int main(int argc, char **argv) {
     ctxmenu_page_shutdown(&app.ctxmenu);
     startup_page_shutdown(&app.startup);
     drivers_page_shutdown(&app.drivers);
-    power_page_shutdown(&app.power);
     env_page_shutdown(&app.env);
     network_page_shutdown(&app.network);
     filetools_page_shutdown(&app.filetools);
