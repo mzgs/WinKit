@@ -17,14 +17,14 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
     static const char *const page_labels[] = {
         "Fresh Install", "Apps", "Tweak", "Startup & Services",
         "Context Menu", "Environment & PATH",
-        "Cleaner", "Disk Tools", "File Tools",
+        "Cleaner", "Disk Tools",
         "Network & Firewall", "Drivers", "System Info",
         "Repair", "Diagnostics", "Activation"
     };
     static const char *const page_slugs[] = {
         "fresh-install", "apps", "tweak", "startup",
         "context-menu", "env",
-        "cleaner", "disk-tools", "file-tools",
+        "cleaner", "disk-tools",
         "network", "drivers", "system-info",
         "repair", "diagnostics", "activation"
     };

@@ -14,7 +14,6 @@ or dependencies.
 - `src/tweak/`: Windows Registry/power tweak catalog, live state scanner, automatic backup snapshot, JSON profile export/import, and Tweak page with integrated Remove Apps card (`tweak_model.*`, `tweak_service.*`, `tweak_page.*`).
 - `src/cleaner/`: Windows cleanup targets & path guards, Disk Space Analyzer drilldown, 3-stage Duplicate File Finder, Leftover AppData & Empty Folders scanner, async service, and Cleaner page (`cleaner_model.*`, `cleaner_analyzer.*`, `cleaner_dupes.*`, `cleaner_leftovers.*`, `cleaner_service.*`, `cleaner_page.*`).
 - `src/disk/`: Physical disk & volume inventory, Safe Eject, USB Virus Cleaner & Defender scan, Fix & Restore Full Capacity, native NVMe/ATA S.M.A.R.T. health, Speed Benchmark & Fake USB Capacity Tester, irreversible Drive Wiper engine, and Disk Tools page (`disk_model.*`, `disk_virus.*`, `disk_smart.*`, `disk_bench.*`, `disk_service.*`, `disk_page.*`).
-- `src/filetools/`: Restart Manager File Lock Finder (`filetools_model.*`, `filetools_service.*`, `filetools_page.*`).
 - `src/network/`: DNS switcher & UDP latency benchmark, lossless Hosts file editor, active TCP/UDP connections, dynamic `wlanapi` Wi-Fi profiles, and COM `INetFwPolicy2` App Firewall (`network_model.*`, `network_service.*`, `network_page.*`).
 - `src/env/`: User/System PATH Manager & Environment Variables editor with `WM_SETTINGCHANGE` broadcast and JSON backup/import (`env_model.*`, `env_service.*`, `env_page.*`).
 - `src/drivers/`: PnP device & Driver Store inventory, WUA updates, backup/restore service, and Drivers page (`drivers_model.*`, `drivers_service.*`, `drivers_page.*`).
@@ -77,5 +76,5 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-CTest runs `common_tests`, `log_tests`, `updater_tests`, `actions_tests`, `fresh_tests`, `apps_tests`, `drivers_tests`, `startup_tests`, `ctxmenu_tests`, `sysinfo_tests`, `cleaner_tests`, `disk_tests`, `bloat_tests`, `tweak_tests`, `repair_tests`, `activation_tests`, `network_tests`, `env_tests`, `filetools_tests`, `diag_tests`, `window_smoke`, and `run_script_smoke`. The smoke tests need a graphical Windows desktop, save `build\window-smoke.png` and `build\run-smoke.png`, and check startup, rendering, and exit.
+CTest runs `common_tests`, `log_tests`, `updater_tests`, `actions_tests`, `fresh_tests`, `apps_tests`, `drivers_tests`, `startup_tests`, `ctxmenu_tests`, `sysinfo_tests`, `cleaner_tests`, `disk_tests`, `bloat_tests`, `tweak_tests`, `repair_tests`, `activation_tests`, `network_tests`, `env_tests`, `diag_tests`, `window_smoke`, and `run_script_smoke`. The smoke tests need a graphical Windows desktop, save `build\window-smoke.png` and `build\run-smoke.png`, and check startup, rendering, and exit.
 For UI changes, also run `.\run.ps1` and exercise the changed interactions, keyboard navigation, resizing, and light/dark themes. Report checks performed and any interaction left untested.

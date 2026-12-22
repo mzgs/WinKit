@@ -30,7 +30,6 @@ Useful options:
 - **Environment & PATH** (`src/env/`): Dedicated **PATH Manager** (User & System PATH split into reorderable rows, dead/missing folder detection, case-insensitive deduplication, length meter, staged atomic save) plus structured **User Variables** and **System Variables** editors preserving `REG_SZ`/`REG_EXPAND_SZ`, automatic `env-backup.json`, immediate `WM_SETTINGCHANGE` broadcast, and JSON export/import (`Ctrl+S`).
 - **Cleaner** (`src/cleaner/`): Async cleanup across Temp, Recycle Bin, Windows Update, GPU shader caches, browser caches, and app caches; **Disk Space Analyzer** folder-size drilldown & treemap; 3-stage **Duplicate File Finder** (size → head/tail hash → full CNG SHA-256 with smart Keep Oldest/Newest/Shortest auto-select); and **Leftover AppData & Empty Folders** scanner with safe Recycle Bin deletion.
 - **Disk Tools** (`src/disk/`): Physical storage inventory, Safe USB Eject, **USB Virus Cleaner** & Defender scan, **Fix & Restore Full Capacity**, irreversible **Drive Wiper** (Entire Drive & Free Space, 1/3/7-pass), plus **Health & Tests**: native NVMe/ATA **S.M.A.R.T. Health Inspector**, unbuffered **Quick Speed Benchmark** (Seq/4K R/W), and **Fake USB Capacity Tester** (spot-check & full free-space wrap-around detection).
-- **File Tools** (`src/filetools/`): **File Lock Finder** (Win32 Restart Manager API — find processes locking a file or folder, end blockers with critical-process guards, or schedule delete-on-reboot).
 - **Network & Firewall** (`src/network/`): **DNS & Adapters** (curated DNS presets + live concurrent UDP latency benchmark), lossless **Hosts File Editor** (toggle/add/backup/restore + telemetry/ad block presets), live **Active Connections** (TCP/UDP sockets mapped to PIDs with Kill & Block in Firewall), **Saved Wi-Fi** (dynamic `wlanapi.dll` profile viewer, password reveal, XML export, forget), and **App Firewall** (native `INetFwPolicy2` COM per-app inbound/outbound rules) with JSON export (`Ctrl+S`).
 - **Drivers** (`src/drivers/`): PnP hardware & Driver Store inventory, WUA WHQL driver updates, driver backup/restore/cleanup via `pnputil`, and Hardware IDs & vendor links.
 - **System Info** (`src/sysinfo/`): Detailed OS, CPU, RAM DIMM, motherboard/BIOS, GPU, display, storage, network, **Battery Health**, and masked **OEM Motherboard Key (ACPI MSDM)** specs with live telemetry, PawnIO thermal sensors, global search (`Ctrl+F`), **Copy Markdown Specs**, and `.txt`/`.md`/`.json`/`.html` report export (`Ctrl+S`).
@@ -51,7 +50,6 @@ src/
   tweak/               Registry/power tweak catalog, live evaluator, backup/profile service, Tweak page
   cleaner/             Cleanup targets, Disk Space Analyzer, 3-stage Duplicate Finder, Leftover AppData scanner
   disk/                Disk inventory, safe eject, USB Virus Cleaner, SMART health, Speed/USB testers, Drive Wiper
-  filetools/           Restart Manager File Lock Finder (find/end locking processes, delete on reboot)
   network/             DNS switcher & UDP benchmark, Hosts editor, TCP/UDP connections, Wi-Fi, COM App Firewall
   env/                 User/System PATH Manager & Environment Variables editor with WM_SETTINGCHANGE
   drivers/             PnP/WUA/Driver Store model, service, and Drivers page
@@ -67,7 +65,7 @@ src/
   log/                 Thread-safe, size-capped file logger & Windows crash handlers (`app_log_*`)
   settings/            JSON persistence, atomic writes, keybinding dispatch & conflicts
   platform/            Windows dark mode (DWM), window positioning, UAC elevation, WinHTTP update checks
-tests/                 20 unit test suites + 2 graphical desktop smoke tests (22 CTest targets total)
+tests/                 19 unit test suites + 2 graphical desktop smoke tests (21 CTest targets total)
 ```
 
 ## App chrome & settings
@@ -75,7 +73,7 @@ tests/                 20 unit test suites + 2 graphical desktop smoke tests (22
 - **Menu bar & shortcuts**: **File**, **Edit**, **View**, and **Help** menus, **Ctrl+K** Command Palette (searchable across navigation and every tool's commands), **Ctrl+F** search focus on every page, **Ctrl+S** export on 9 exportable pages, **Ctrl+B** sidebar toggle, **Ctrl+,** Settings, **Ctrl+Q** quit, and **F11** fullscreen.
 - **General & Appearance settings**: Default startup page, automatic System Restore Point preference, silent WinGet default, auto-open output log, theme (**System** / **Light** / **Dark** with DWM dark titlebar), accent color, text scale (`85%`–`135%`), reduce motion, and rebindable keybindings.
 - **Persistence & Diagnostics**: Settings autosave atomically to `%LOCALAPPDATA%\WinKit\settings.json`; activity history persists to `history.json`; logs write to `app.log` (1 MiB rotating) alongside `settings.json` with Windows crash handlers; pre-change backups save to `tweak-backup.json`, `env-backup.json`, and `hosts.winkit.bak`.
-- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--page <slug>` (e.g. `fresh-install`, `apps`, `tweak`, `startup`, `context-menu`, `env`, `cleaner`, `dupes`, `disk-tools`, `smart`, `drive-wiper`, `file-tools`, `network`, `drivers`, `system-info`, `repair`, `diagnostics`, `activation`), `--settings <path>`, `--software`, and headless automation flags `--apply-plan <path.json>`, `--clean-safe`, `--clean-dry-run`, and `--export-sysinfo <path.txt|md|json|html>`.
+- **CLI flags**: `--help` (`-h`), `--version` (`-v`), `--page <slug>` (e.g. `fresh-install`, `apps`, `tweak`, `startup`, `context-menu`, `env`, `cleaner`, `dupes`, `disk-tools`, `smart`, `drive-wiper`, `network`, `drivers`, `system-info`, `repair`, `diagnostics`, `activation`), `--settings <path>`, `--software`, and headless automation flags `--apply-plan <path.json>`, `--clean-safe`, `--clean-dry-run`, and `--export-sysinfo <path.txt|md|json|html>`.
 
 ## Build and test
 

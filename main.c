@@ -11,7 +11,6 @@
 #include "tweak_page.h"
 #include "cleaner_page.h"
 #include "disk_page.h"
-#include "filetools_page.h"
 #include "network_page.h"
 #include "env_page.h"
 #include "drivers_page.h"
@@ -33,7 +32,6 @@ typedef enum {
     APP_PAGE_ENV,
     APP_PAGE_CLEANER,
     APP_PAGE_DISK_TOOLS,
-    APP_PAGE_FILE_TOOLS,
     APP_PAGE_NETWORK,
     APP_PAGE_DRIVERS,
     APP_PAGE_SYSTEM_INFO,
@@ -126,13 +124,6 @@ static const app_page_info k_pages[APP_PAGE_COUNT] = {
         .description = "Inspect drives, S.M.A.R.T. health, speed benchmarks, fake USB tester, USB virus cleaner, and Drive Wiper.",
     },
     {
-        .label = "File Tools",
-        .slug = "file-tools",
-        .icon = CUI_ICON_LOCK,
-        .section = NAV_SEC_STORAGE,
-        .description = "Find processes locking files or folders, end blockers, or schedule delete on reboot.",
-    },
-    {
         .label = "Network & Firewall",
         .slug = "network",
         .icon = CUI_ICON_GLOBE,
@@ -190,7 +181,6 @@ struct app_state {
     tweak_page_state tweak;
     cleaner_page_state cleaner;
     disk_page_state disk;
-    filetools_page_state filetools;
     network_page_state network;
     env_page_state env;
     drivers_page_state drivers;
@@ -233,10 +223,6 @@ static app_page resolve_initial_page(const char *name) {
         winkit_str_eq_ci(name, "drive_wiper") || winkit_str_eq_ci(name, "smart") ||
         winkit_str_eq_ci(name, "benchmark"))
         return APP_PAGE_DISK_TOOLS;
-    if (winkit_str_eq_ci(name, "file-tools") || winkit_str_eq_ci(name, "file_tools") ||
-        winkit_str_eq_ci(name, "filetools") || winkit_str_eq_ci(name, "locks") ||
-        winkit_str_eq_ci(name, "unlocker"))
-        return APP_PAGE_FILE_TOOLS;
     if (winkit_str_eq_ci(name, "network") || winkit_str_eq_ci(name, "dns") ||
         winkit_str_eq_ci(name, "hosts") || winkit_str_eq_ci(name, "firewall") ||
         winkit_str_eq_ci(name, "wifi") || winkit_str_eq_ci(name, "connections") ||
@@ -403,9 +389,6 @@ static void on_find(cui_ctx *ui, void *user) {
     case APP_PAGE_DISK_TOOLS:
         disk_page_focus_search(&app->disk);
         break;
-    case APP_PAGE_FILE_TOOLS:
-        filetools_page_focus_search(&app->filetools);
-        break;
     case APP_PAGE_NETWORK:
         network_page_focus_search(&app->network);
         break;
@@ -491,7 +474,6 @@ static void provide_palette_commands(app_palette_builder *builder, void *user) {
     tweak_page_provide_palette_commands(&app->tweak, builder);
     cleaner_page_provide_palette_commands(&app->cleaner, builder);
     disk_page_provide_palette_commands(&app->disk, builder);
-    filetools_page_provide_palette_commands(&app->filetools, builder);
     network_page_provide_palette_commands(&app->network, builder);
     env_page_provide_palette_commands(&app->env, builder);
     drivers_page_provide_palette_commands(&app->drivers, builder);
@@ -517,7 +499,6 @@ static const char *page_sidebar_badge(app_state *app, app_page i) {
     case APP_PAGE_TWEAK:         return tweak_page_sidebar_badge(&app->tweak);
     case APP_PAGE_CLEANER:       return cleaner_page_sidebar_badge(&app->cleaner);
     case APP_PAGE_DISK_TOOLS:    return disk_page_sidebar_badge(&app->disk);
-    case APP_PAGE_FILE_TOOLS:    return filetools_page_sidebar_badge(&app->filetools);
     case APP_PAGE_NETWORK:       return network_page_sidebar_badge(&app->network);
     case APP_PAGE_ENV:           return env_page_sidebar_badge(&app->env);
     case APP_PAGE_DRIVERS:       return drivers_page_sidebar_badge(&app->drivers);
@@ -591,8 +572,6 @@ static void tick_inactive_pages(app_state *app, cui_ctx *ui) {
         cleaner_page_tick_background(&app->cleaner, ui, &app->chrome);
     if (app->active_page != APP_PAGE_DISK_TOOLS)
         disk_page_tick_background(&app->disk, ui, &app->chrome);
-    if (app->active_page != APP_PAGE_FILE_TOOLS)
-        filetools_page_tick_background(&app->filetools, ui, &app->chrome);
     if (app->active_page != APP_PAGE_NETWORK)
         network_page_tick_background(&app->network, ui, &app->chrome);
     if (app->active_page != APP_PAGE_ENV)
@@ -647,9 +626,6 @@ static void draw_main_content(cui_ctx *ui, app_state *app, bool narrow) {
             break;
         case APP_PAGE_DISK_TOOLS:
             disk_page_draw(&app->disk, ui, &app->chrome, narrow);
-            break;
-        case APP_PAGE_FILE_TOOLS:
-            filetools_page_draw(&app->filetools, ui, &app->chrome, narrow);
             break;
         case APP_PAGE_NETWORK:
             network_page_draw(&app->network, ui, &app->chrome, narrow);
@@ -805,11 +781,6 @@ static bool check_active_jobs(char *summary, size_t summary_cap, void *user) {
             busy = true;
             append_busy_line(summary, summary_cap, &pos, "Disk Tools (running USB capacity verification)");
         }
-    }
-
-    if (app->filetools.service && filetools_service_is_busy(app->filetools.service)) {
-        busy = true;
-        append_busy_line(summary, summary_cap, &pos, "File Tools (file operation in progress)");
     }
 
     if (app->network.service && network_service_is_busy(app->network.service)) {
@@ -1177,7 +1148,6 @@ int main(int argc, char **argv) {
     cleaner_page_init(&app.cleaner, app.chrome.env_screenshot_mode);
     disk_page_init(&app.disk, app.chrome.env_screenshot_mode);
     disk_page_set_navigator(&app.disk, on_navigate_slug, &app);
-    filetools_page_init(&app.filetools, app.chrome.env_screenshot_mode, settings_dir);
     network_page_init(&app.network, app.chrome.env_screenshot_mode, settings_dir);
     env_page_init(&app.env, app.chrome.env_screenshot_mode, settings_dir);
     drivers_page_init(&app.drivers, app.chrome.env_screenshot_mode);
@@ -1209,7 +1179,6 @@ int main(int argc, char **argv) {
     drivers_page_shutdown(&app.drivers);
     env_page_shutdown(&app.env);
     network_page_shutdown(&app.network);
-    filetools_page_shutdown(&app.filetools);
     disk_page_shutdown(&app.disk);
     cleaner_page_shutdown(&app.cleaner);
     tweak_page_shutdown(&app.tweak);
